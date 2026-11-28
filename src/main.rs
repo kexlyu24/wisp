@@ -1569,11 +1569,29 @@ impl State {
         let playing_something = !(self.media.title == media::IDLE_TITLE
             && self.media.artist == media::IDLE_ARTIST)
             && !self.media.title.is_empty();
-        let key = if playing_something {
-            format!("{}\0{}", self.media.title, self.media.artist)
-        } else {
-            String::new()
-        };
+        if playing_something && !self.media.lyrics_allowed {
+            if !self.lyrics_key.is_empty() || !matches!(self.lyrics, lyrics::Status::Unsupported) {
+                self.lyrics_key.clear();
+                self.lyric_scroll = -1.;
+                self.lyric_vel = 0.;
+                self.lyric_heights.borrow_mut().clear();
+                self.lyric_hits.borrow_mut().clear();
+                self.lyrics = lyrics::Status::Unsupported;
+            }
+            return;
+        }
+        if !playing_something {
+            if !self.lyrics_key.is_empty() || !matches!(self.lyrics, lyrics::Status::NotFound) {
+                self.lyrics_key.clear();
+                self.lyric_scroll = -1.;
+                self.lyric_vel = 0.;
+                self.lyric_heights.borrow_mut().clear();
+                self.lyric_hits.borrow_mut().clear();
+                self.lyrics = lyrics::Status::NotFound;
+            }
+            return;
+        }
+        let key = format!("{}\0{}", self.media.title, self.media.artist);
         if key == self.lyrics_key {
             return;
         }
@@ -1583,9 +1601,6 @@ impl State {
         self.lyric_heights.borrow_mut().clear();
         self.lyric_hits.borrow_mut().clear();
         self.lyrics = lyrics::Status::NotFound;
-        if !playing_something {
-            return;
-        }
         if let Some(tx) = &self.lyrics_tx {
             let request = lyrics::Request {
                 key: self.lyrics_key.clone(),
@@ -5103,6 +5118,7 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         )
     };
     let lines = match &s.lyrics {
+        lyrics::Status::Unsupported => return message("Lyrics aren't shown for this site"),
         _ if s.lyrics_key.is_empty() => return message("Play a song on Spotify to see lyrics"),
         lyrics::Status::Loading => return message("Loading lyrics…"),
         lyrics::Status::Busy => return message("LRCLIB is busy · Retrying…"),
@@ -11805,5 +11821,72 @@ mod tests {
         // Bell bounce moves toward 0.0, badge_t moves toward 1.0
         assert!(state.notif_bell_bounce < 1.0);
         assert!(state.notif_badge_t > 0.0);
+    }
+
+    #[test]
+    fn browser_lyrics_gate_skips_excluded_sites_and_resumes_when_allowed() {
+        let mut s = create_test_state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.lyrics_tx = Some(tx);
+        s.lyrics_on = true;
+        s.settings.collapsed_lyrics = true;
+
+        // 1. Excluded browser video (e.g. Facebook/IG/TikTok): no request sent, Unsupported set, lyrics_on kept.
+        s.media = media::Media {
+            title: "Funny Reel".into(),
+            artist: "@creator".into(),
+            app: "chrome".into(),
+            playing: true,
+            lyrics_allowed: false,
+            ..Default::default()
+        };
+        s.request_lyrics();
+        assert!(
+            rx.try_recv().is_err(),
+            "must not send lyrics request for excluded site"
+        );
+        assert!(matches!(s.lyrics, lyrics::Status::Unsupported));
+        assert!(s.lyrics_key.is_empty());
+        assert!(s.lyrics_on, "lyrics_on preference must be preserved");
+        assert!(!s.collapsed_lyrics_active());
+        assert!(!s.lyrics_retryable());
+
+        // Even a forced retry must not send a request when disallowed.
+        s.retry_lyrics();
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(s.lyrics, lyrics::Status::Unsupported));
+
+        // 2. Same browser track becomes allowed (e.g. user returns to YouTube tab) -> immediately fetches.
+        s.media.lyrics_allowed = true;
+        s.request_lyrics();
+        let req = rx.try_recv().expect("expected lyrics request once allowed");
+        assert_eq!(req.title, "Funny Reel");
+        assert!(matches!(s.lyrics, lyrics::Status::Loading));
+
+        // 3. Switch back to an excluded site, then go idle -> Unsupported resets to NotFound when idle.
+        s.media = media::Media {
+            title: "Another Reel".into(),
+            artist: "@creator".into(),
+            app: "msedge".into(),
+            playing: true,
+            lyrics_allowed: false,
+            ..Default::default()
+        };
+        s.request_lyrics();
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(s.lyrics, lyrics::Status::Unsupported));
+        assert!(s.lyrics_on);
+
+        s.media = media::Media {
+            title: media::IDLE_TITLE.into(),
+            artist: media::IDLE_ARTIST.into(),
+            lyrics_allowed: false,
+            ..Default::default()
+        };
+        s.request_lyrics();
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(s.lyrics, lyrics::Status::NotFound));
+        assert!(s.lyrics_key.is_empty());
+        assert!(s.lyrics_on);
     }
 }
