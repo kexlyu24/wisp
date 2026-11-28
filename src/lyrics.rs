@@ -187,7 +187,7 @@ fn lrclib_urls(req: &Request) -> Vec<String> {
             encode(&format!("{} {}", artist, title))
         ),
     );
-    if let Some((parsed_artist, parsed_title)) = split_title_artist(&req.title) {
+    for (parsed_artist, parsed_title) in split_fallback_pairs(&req.title) {
         if parsed_artist != artist || parsed_title != title {
             push_unique(
                 &mut urls,
@@ -241,8 +241,10 @@ fn netease(client: &HttpClient, req: &Request) -> Option<Status> {
     if let Some(status) = netease_search(client, req) {
         return Some(status);
     }
-    if let Some((parsed_artist, parsed_title)) = split_title_artist(&req.title) {
-        if parsed_title != clean_title(&req.title) || parsed_artist != primary_artist(&req.artist) {
+    let clean = clean_title(&req.title);
+    let primary = primary_artist(&req.artist);
+    for (parsed_artist, parsed_title) in split_fallback_pairs(&req.title) {
+        if parsed_title != clean || parsed_artist != primary {
             let fallback = Request {
                 key: req.key.clone(),
                 title: parsed_title,
@@ -251,7 +253,9 @@ fn netease(client: &HttpClient, req: &Request) -> Option<Status> {
                 duration: req.duration,
                 fresh: req.fresh,
             };
-            return netease_search(client, &fallback);
+            if let Some(status) = netease_search(client, &fallback) {
+                return Some(status);
+            }
         }
     }
     None
@@ -455,6 +459,37 @@ fn has_noise_keyword(lower: &str) -> bool {
         "full audio",
         "video clip",
         "clip officiel",
+        "vidéo officielle",
+        "video musik resmi",
+        "video musik",
+        "musik video",
+        "video klip resmi",
+        "video klip",
+        "video lirik resmi",
+        "video lirik",
+        "lirik video",
+        "lirik lagu",
+        "dengan lirik",
+        "audio resmi",
+        "video resmi",
+        "official video klip",
+        "official lirik video",
+        "official lirik",
+        "lirik",
+        "video oficial",
+        "video musical oficial",
+        "video musical",
+        "audio oficial",
+        "video letra",
+        "lyric oficial",
+        "letra oficial",
+        "letra",
+        "offizielles video",
+        "offizielles musikvideo",
+        "performance video",
+        "special clip",
+        "live clip",
+        "music clip",
         "live",
         "edit",
         "version",
@@ -495,7 +530,17 @@ fn is_dash_noise_tail(lower: &str) -> bool {
     }
     if matches!(
         lower,
-        "lyrics" | "live" | "visualizer" | "mv" | "m/v" | "4k" | "hd" | "hq" | "topic"
+        "lyrics"
+            | "lirik"
+            | "letra"
+            | "live"
+            | "visualizer"
+            | "mv"
+            | "m/v"
+            | "4k"
+            | "hd"
+            | "hq"
+            | "topic"
     ) {
         return true;
     }
@@ -524,6 +569,35 @@ fn is_dash_noise_tail(lower: &str) -> bool {
         "full audio",
         "video clip",
         "clip officiel",
+        "vidéo officielle",
+        "video musik resmi",
+        "video musik",
+        "musik video",
+        "video klip resmi",
+        "video klip",
+        "video lirik resmi",
+        "video lirik",
+        "lirik video",
+        "lirik lagu",
+        "dengan lirik",
+        "audio resmi",
+        "video resmi",
+        "official video klip",
+        "official lirik video",
+        "official lirik",
+        "video oficial",
+        "video musical oficial",
+        "video musical",
+        "audio oficial",
+        "video letra",
+        "lyric oficial",
+        "letra oficial",
+        "offizielles video",
+        "offizielles musikvideo",
+        "performance video",
+        "special clip",
+        "live clip",
+        "music clip",
         "live session",
         "live performance",
         "live version",
@@ -746,6 +820,35 @@ pub fn split_title_artist(title: &str) -> Option<(String, String)> {
         return None;
     }
     Some((artist, track))
+}
+
+/// Returns ordered `(artist, track)` fallback candidates from a YouTube-style title.
+/// Includes the full split first, followed by the leading track segment when a third
+/// trailing metadata segment remains (e.g. `"Artist - Song - Album Name"` or `"Artist - Song | Extra"`).
+fn split_fallback_pairs(title: &str) -> Vec<(String, String)> {
+    let Some((artist, track)) = split_title_artist(title) else {
+        return Vec::new();
+    };
+    let mut pairs = vec![(artist.clone(), track.clone())];
+    if !has_tempo_variant(&track.to_ascii_lowercase()) {
+        if let Some(i) = [" - ", " – ", " — ", " | "]
+            .iter()
+            .filter_map(|sep| track.find(sep))
+            .min()
+        {
+            let head = clean_title(track[..i].trim());
+            let head_stripped = strip_title_tags(&head, true).to_ascii_lowercase();
+            if !head.is_empty()
+                && head != track
+                && !head_stripped.is_empty()
+                && !has_tempo_variant(&head_stripped)
+                && !is_dash_noise_tail(&head_stripped)
+            {
+                pairs.push((artist, head));
+            }
+        }
+    }
+    pairs
 }
 
 /// `%APPDATA%\Wisp\lyrics\<hash>.lrc`, keyed by title and artist.
@@ -1399,5 +1502,95 @@ mod tests {
         assert_eq!(split_title_artist("Yellow (8D Audio)"), None);
         assert_eq!(clean_title("Track - Remix"), "Track");
         assert_eq!(split_title_artist("Track - Remix"), None);
+    }
+
+    #[test]
+    fn cleans_localized_youtube_suffixes_and_multi_segment_fallbacks() {
+        let cases = [
+            (
+                "FSTVLST - JEFFERSON - Video Musik Resmi",
+                "FSTVLST - JEFFERSON",
+                Some(("FSTVLST", "JEFFERSON")),
+            ),
+            (
+                "Hindia - Evaluasi (Video Musik Resmi)",
+                "Hindia - Evaluasi",
+                Some(("Hindia", "Evaluasi")),
+            ),
+            (
+                "Tulus - Monokrom | Video Lirik Resmi",
+                "Tulus - Monokrom",
+                Some(("Tulus", "Monokrom")),
+            ),
+            (
+                "Nadin Amizah - Bertaut [Video Klip]",
+                "Nadin Amizah - Bertaut",
+                Some(("Nadin Amizah", "Bertaut")),
+            ),
+            (
+                "Pamungkas - To The Bone - Audio Resmi",
+                "Pamungkas - To The Bone",
+                Some(("Pamungkas", "To The Bone")),
+            ),
+            (
+                "Artist - Song (Video Oficial)",
+                "Artist - Song",
+                Some(("Artist", "Song")),
+            ),
+            (
+                "Artist - Song - Performance Video",
+                "Artist - Song",
+                Some(("Artist", "Song")),
+            ),
+        ];
+        for (raw, expected_clean, expected_split) in cases {
+            assert_eq!(clean_title(raw), expected_clean, "clean_title for '{raw}'");
+            assert_eq!(
+                split_title_artist(raw),
+                expected_split.map(|(a, t)| (a.to_string(), t.to_string())),
+                "split_title_artist for '{raw}'"
+            );
+        }
+
+        // Two-segment localized video tail must not split into a fake artist.
+        assert_eq!(clean_title("JEFFERSON - Video Musik Resmi"), "JEFFERSON");
+        assert_eq!(split_title_artist("JEFFERSON - Video Musik Resmi"), None);
+
+        // LRCLIB queries include both clean FSTVLST - JEFFERSON and 3-segment unrecognized metadata fallback.
+        let fstvlst = request("FSTVLST - JEFFERSON - Video Musik Resmi", "FSTVLST", 278);
+        let urls = lrclib_urls(&fstvlst);
+        assert!(
+            urls.iter()
+                .any(|u| u.contains("track_name=JEFFERSON&artist_name=FSTVLST")),
+            "expected clean FSTVLST/JEFFERSON URL in {urls:?}"
+        );
+
+        let multi = request("Tulus - Monokrom - Album Monokrom", "Tulus", 214);
+        let multi_urls = lrclib_urls(&multi);
+        assert!(
+            multi_urls
+                .iter()
+                .any(|u| u.contains("track_name=Monokrom&artist_name=Tulus")),
+            "expected 3-segment fallback URL in {multi_urls:?}"
+        );
+
+        let pipe_multi = request("Hindia - Evaluasi | Album Menari", "Hindia", 195);
+        let pipe_urls = lrclib_urls(&pipe_multi);
+        assert!(
+            pipe_urls
+                .iter()
+                .any(|u| u.contains("track_name=Evaluasi&artist_name=Hindia")),
+            "expected pipe 3-segment fallback URL in {pipe_urls:?}"
+        );
+
+        // Tempo-variant 3-segment titles must never fall back to the normal-speed bare song title.
+        let slowed = request("Coldplay - Yellow - Slowed + Reverb", "User", 310);
+        let slowed_urls = lrclib_urls(&slowed);
+        assert!(
+            !slowed_urls
+                .iter()
+                .any(|u| u.contains("track_name=Yellow&artist_name=Coldplay")),
+            "must not strip tempo tail into normal-speed lookup: {slowed_urls:?}"
+        );
     }
 }
