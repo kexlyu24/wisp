@@ -172,9 +172,7 @@ fn ends_with_non_music_site(page_norm: &str) -> bool {
             || ["-", "–", "—", "|", "·", "•", "/"]
                 .iter()
                 .any(|sep| page_norm.ends_with(&format!(" {sep} {site}")))
-            || (*site != "x"
-                && *site != "twitter"
-                && page_norm.ends_with(&format!(" {site}")))
+            || (*site != "x" && *site != "twitter" && page_norm.ends_with(&format!(" {site}")))
     })
 }
 
@@ -1082,17 +1080,45 @@ mod tests {
     #[test]
     fn browser_allowlist_accepts_youtube_and_web_music_platforms() {
         let cases = [
-            ("Yellow", "Coldplay", "Coldplay - Yellow (Official Video) - YouTube - Google Chrome"),
-            ("Yellow", "Coldplay", "Yellow - YouTube Music - Google Chrome"),
+            (
+                "Yellow",
+                "Coldplay",
+                "Coldplay - Yellow (Official Video) - YouTube - Google Chrome",
+            ),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow - YouTube Music - Google Chrome",
+            ),
             ("Yellow", "Coldplay", "Yellow • Coldplay - Google Chrome"),
-            ("Yellow", "Coldplay", "Yellow · Coldplay - Personal - Microsoft\u{200b} Edge"),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow · Coldplay - Personal - Microsoft\u{200b} Edge",
+            ),
             ("Yellow", "Coldplay", "Spotify – Web Player - Google Chrome"),
             ("Yellow", "Coldplay", "▶ Yellow by Coldplay - Google Chrome"),
-            ("Yellow", "Coldplay", "Yellow by Coldplay | Listen online for free on SoundCloud - Google Chrome"),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow by Coldplay | Listen online for free on SoundCloud - Google Chrome",
+            ),
             ("Yellow", "Coldplay", "Yellow - Apple Music - Google Chrome"),
-            ("Yellow", "Coldplay", "Yellow - Coldplay - Deezer - Google Chrome"),
-            ("Yellow", "Coldplay", "Yellow - TIDAL - Microsoft\u{200b} Edge"),
-            ("Yellow", "Coldplay", "Yellow | Coldplay - Bandcamp - Google Chrome"),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow - Coldplay - Deezer - Google Chrome",
+            ),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow - TIDAL - Microsoft\u{200b} Edge",
+            ),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow | Coldplay - Bandcamp - Google Chrome",
+            ),
             ("Yellow", "Coldplay", "Amazon Music - Google Chrome"),
             ("Yellow", "Coldplay", "Qobuz - Google Chrome"),
             ("Yellow", "Coldplay", "Yellow - Audiomack - Google Chrome"),
@@ -1120,13 +1146,41 @@ mod tests {
     #[test]
     fn browser_allowlist_blocks_social_non_music_and_multi_window_mismatch() {
         let blocked = [
-            ("Funny Reel", "creator", vec!["(2) Facebook - Google Chrome".into()]),
-            ("Dance clip", "@user", vec!["Instagram - Google Chrome".into()]),
-            ("Trend audio", "@user", vec!["Trend audio | TikTok - Personal - Microsoft\u{200b} Edge".into()]),
-            ("News clip", "Channel", vec!["Breaking News / X - Google Chrome".into()]),
-            ("Clip", "Streamer", vec!["Streamer - Twitch - Google Chrome".into()]),
-            ("Episode 1", "Netflix", vec!["Netflix - Google Chrome".into()]),
-            ("Random video", "Blog", vec!["My Blog Post - Google Chrome".into()]),
+            (
+                "Funny Reel",
+                "creator",
+                vec!["(2) Facebook - Google Chrome".into()],
+            ),
+            (
+                "Dance clip",
+                "@user",
+                vec!["Instagram - Google Chrome".into()],
+            ),
+            (
+                "Trend audio",
+                "@user",
+                vec!["Trend audio | TikTok - Personal - Microsoft\u{200b} Edge".into()],
+            ),
+            (
+                "News clip",
+                "Channel",
+                vec!["Breaking News / X - Google Chrome".into()],
+            ),
+            (
+                "Clip",
+                "Streamer",
+                vec!["Streamer - Twitch - Google Chrome".into()],
+            ),
+            (
+                "Episode 1",
+                "Netflix",
+                vec!["Netflix - Google Chrome".into()],
+            ),
+            (
+                "Random video",
+                "Blog",
+                vec!["My Blog Post - Google Chrome".into()],
+            ),
             ("Some Song", "Artist", vec![]),
             // Short 2-char title must not accidentally correlate inside an unrelated word like "Reddit".
             (
@@ -1177,33 +1231,77 @@ mod tests {
     fn sticky_allow_preserves_mid_song_and_recovers_on_tab_return() {
         let mut sticky = None;
         // Desktop player is always allowed without consulting browser windows.
-        assert!(lyrics_allowed_for("spotify", "Yellow", "Coldplay", &mut sticky, || {
-            panic!("desktop player must not scan browser windows")
-        }));
-        assert!(lyrics_allowed_for("spotifast", "Yellow", "Coldplay", &mut sticky, || vec![]));
-        assert!(lyrics_allowed_for("applemusic", "Yellow", "Coldplay", &mut sticky, || vec![]));
-        assert!(lyrics_allowed_for("soundcloud", "Yellow", "Coldplay", &mut sticky, || vec![]));
+        assert!(lyrics_allowed_for(
+            "spotify",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || { panic!("desktop player must not scan browser windows") }
+        ));
+        assert!(lyrics_allowed_for(
+            "spotifast",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || vec![]
+        ));
+        assert!(lyrics_allowed_for(
+            "applemusic",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || vec![]
+        ));
+        assert!(lyrics_allowed_for(
+            "soundcloud",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || vec![]
+        ));
         // Idle resets sticky key and returns false.
         sticky = Some("chrome\0Yellow\0Coldplay".into());
-        assert!(!lyrics_allowed_for("", IDLE_TITLE, IDLE_ARTIST, &mut sticky, || vec![]));
+        assert!(!lyrics_allowed_for(
+            "",
+            IDLE_TITLE,
+            IDLE_ARTIST,
+            &mut sticky,
+            || vec![]
+        ));
         assert!(sticky.is_none());
 
         // Browser song starts in a background tab while Facebook is foreground -> false.
-        assert!(!lyrics_allowed_for("chrome", "Yellow", "Coldplay", &mut sticky, || {
-            vec!["Facebook - Google Chrome".into()]
-        }));
+        assert!(!lyrics_allowed_for(
+            "chrome",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || { vec!["Facebook - Google Chrome".into()] }
+        ));
         // User focuses the YouTube tab mid-song -> flips to true and records sticky key.
-        assert!(lyrics_allowed_for("chrome", "Yellow", "Coldplay", &mut sticky, || {
-            vec!["Coldplay - Yellow - YouTube - Google Chrome".into()]
-        }));
+        assert!(lyrics_allowed_for(
+            "chrome",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || { vec!["Coldplay - Yellow - YouTube - Google Chrome".into()] }
+        ));
         // User switches back to Docs mid-song -> stays true for the same song.
-        assert!(lyrics_allowed_for("chrome", "Yellow", "Coldplay", &mut sticky, || {
-            vec!["Project Notes - Google Docs - Google Chrome".into()]
-        }));
+        assert!(lyrics_allowed_for(
+            "chrome",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || { vec!["Project Notes - Google Docs - Google Chrome".into()] }
+        ));
         // Next video is a Facebook Reel (different track) -> sticky resets, returns false.
-        assert!(!lyrics_allowed_for("chrome", "Funny Reel", "creator", &mut sticky, || {
-            vec!["Funny Reel | Facebook - Google Chrome".into()]
-        }));
+        assert!(!lyrics_allowed_for(
+            "chrome",
+            "Funny Reel",
+            "creator",
+            &mut sticky,
+            || { vec!["Funny Reel | Facebook - Google Chrome".into()] }
+        ));
         assert!(sticky.is_none());
     }
 }
