@@ -469,6 +469,118 @@ fn has_noise_keyword(lower: &str) -> bool {
     .any(|k| has_word_token(lower, k))
 }
 
+fn is_dash_noise_tail(lower: &str) -> bool {
+    let lower = lower.trim();
+    if lower.is_empty() {
+        return false;
+    }
+    if has_word_prefix(lower, "remaster") {
+        return true;
+    }
+    if lower == "remix" || lower.ends_with(" remix") {
+        return true;
+    }
+    if matches!(
+        lower,
+        "lyrics" | "live" | "visualizer" | "mv" | "m/v" | "4k" | "hd" | "hq" | "topic"
+    ) {
+        return true;
+    }
+    if ["live at ", "live from ", "live in ", "live on "]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return true;
+    }
+    [
+        "official video",
+        "official music video",
+        "official audio",
+        "official lyric video",
+        "official lyrics",
+        "official mv",
+        "official m/v",
+        "official visualizer",
+        "official clip",
+        "official live",
+        "lyric video",
+        "lyrics video",
+        "with lyrics",
+        "music video",
+        "full song",
+        "full audio",
+        "video clip",
+        "clip officiel",
+        "live session",
+        "live performance",
+        "live version",
+        "live acoustic",
+        "radio edit",
+        "single edit",
+        "album edit",
+        "extended edit",
+        "clean edit",
+        "explicit edit",
+        "single version",
+        "album version",
+        "acoustic version",
+        "explicit version",
+        "clean version",
+        "original version",
+        "extended version",
+        "instrumental version",
+        "studio version",
+        "mono mix",
+        "stereo mix",
+        "mono version",
+        "stereo version",
+        "extended mix",
+        "club mix",
+        "radio mix",
+        "dub mix",
+        "acoustic mix",
+        "original mix",
+        "bonus track",
+        "deluxe edition",
+        "deluxe version",
+        "expanded edition",
+        "anniversary edition",
+        "special edition",
+        "4k video",
+        "hd video",
+    ]
+    .iter()
+    .any(|k| has_word_token(lower, k))
+}
+
+fn find_matching_close(s: &str, open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, ch) in s[open_idx..].char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(open_idx + offset);
+            }
+        }
+    }
+    None
+}
+
+fn trim_trailing_separator(s: &mut String) {
+    loop {
+        s.truncate(s.trim_end().len());
+        let cut = [" -", " –", " —", " |"]
+            .iter()
+            .find_map(|sep| s.strip_suffix(sep).map(|rest| rest.len()));
+        match cut {
+            Some(new_len) => s.truncate(new_len),
+            None => break,
+        }
+    }
+}
+
 /// Drops featured artists and edition/YouTube noise suffixes:
 /// "Song (feat. X) - Remastered 2011" -> "Song",
 /// "Yellow (Official Music Video)" -> "Yellow", while preserving tempo variants like "(slowed + reverb)".
@@ -476,28 +588,33 @@ pub fn clean_title(title: &str) -> String {
     let mut s = title.to_string();
     while let Some(i) = s.rfind(" | ") {
         let tail = s[i + 3..].trim().to_ascii_lowercase();
-        if !has_tempo_variant(&tail) && has_noise_keyword(&tail) {
+        if !has_tempo_variant(&tail) && is_dash_noise_tail(&tail) {
             s.truncate(i);
         } else {
             break;
         }
     }
+    let mut removed_bracket = false;
     for (open, close) in [('(', ')'), ('[', ']')] {
         let mut from = 0;
         while let Some(start) = s[from..].find(open).map(|i| i + from) {
-            let Some(end) = s[start..].find(close).map(|i| i + start) else {
+            let Some(end) = find_matching_close(&s, start, open, close) else {
                 break;
             };
-            let inner = s[start + 1..end].trim().to_ascii_lowercase();
+            let inner = s[start + open.len_utf8()..end].trim().to_ascii_lowercase();
             let featured = ["feat", "ft.", "with "]
                 .iter()
                 .any(|k| inner.starts_with(k));
             if !has_tempo_variant(&inner) && (featured || has_noise_keyword(&inner)) {
-                s.replace_range(start..=end, "");
+                s.replace_range(start..end + close.len_utf8(), "");
+                removed_bracket = true;
             } else {
-                from = end + 1;
+                from = end + close.len_utf8();
             }
         }
+    }
+    if removed_bracket {
+        trim_trailing_separator(&mut s);
     }
     loop {
         let cut = [" - ", " – ", " — "]
@@ -508,11 +625,14 @@ pub fn clean_title(title: &str) -> String {
             break;
         };
         let tail = s[i + sep_len..].trim().to_ascii_lowercase();
-        if !has_tempo_variant(&tail) && has_noise_keyword(&tail) {
+        if !has_tempo_variant(&tail) && is_dash_noise_tail(&tail) {
             s.truncate(i);
         } else {
             break;
         }
+    }
+    if removed_bracket {
+        trim_trailing_separator(&mut s);
     }
     let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() {
@@ -576,7 +696,7 @@ pub fn split_title_artist(title: &str) -> Option<(String, String)> {
         return None;
     }
     let right_lower = raw_right.to_ascii_lowercase();
-    if has_tempo_variant(&right_lower) || has_noise_keyword(&right_lower) {
+    if has_tempo_variant(&right_lower) || is_dash_noise_tail(&right_lower) {
         return None;
     }
     let artist = primary_artist(raw_left);
@@ -1060,8 +1180,63 @@ mod tests {
         // Edition / video / tempo suffixes after " - " are NOT split into fake artists.
         assert_eq!(split_title_artist("Yellow - Remastered 2011"), None);
         assert_eq!(split_title_artist("Yellow - Official Video"), None);
+        assert_eq!(split_title_artist("Track - Official Audio"), None);
         assert_eq!(split_title_artist("Yellow - Slowed + Reverb"), None);
         assert_eq!(split_title_artist("Yellow"), None);
+    }
+
+    #[test]
+    fn preserves_real_songs_with_live_stereo_audio_official_and_cleans_dangling_nested() {
+        let real_songs = [
+            ("Oasis - Live Forever", "Oasis", "Live Forever"),
+            (
+                "Gym Class Heroes - Stereo Hearts",
+                "Gym Class Heroes",
+                "Stereo Hearts",
+            ),
+            ("Madonna - Live to Tell", "Madonna", "Live to Tell"),
+            ("Edward Maya - Stereo Love", "Edward Maya", "Stereo Love"),
+            ("LSD - Audio", "LSD", "Audio"),
+            ("Artist - Official", "Artist", "Official"),
+            (
+                "A Tribe Called Quest - Lyrics to Go",
+                "A Tribe Called Quest",
+                "Lyrics to Go",
+            ),
+            (
+                "R. Kelly - Remix to Ignition",
+                "R. Kelly",
+                "Remix to Ignition",
+            ),
+        ];
+        for (raw, artist, track) in real_songs {
+            assert_eq!(clean_title(raw), raw, "clean_title mangled '{raw}'");
+            assert_eq!(
+                split_title_artist(raw),
+                Some((artist.into(), track.into())),
+                "split_title_artist failed for '{raw}'"
+            );
+        }
+
+        // Unambiguous edition / live-venue tails are still stripped.
+        assert_eq!(clean_title("Track - Live at Wembley"), "Track");
+        assert_eq!(split_title_artist("Track - Live at Wembley"), None);
+        assert_eq!(clean_title("Track - Official Audio"), "Track");
+        assert_eq!(split_title_artist("Track - Official Audio"), None);
+
+        // Dangling dash before bracketed noise tags and nested parentheses.
+        assert_eq!(
+            clean_title("Coldplay - Yellow - (Official Video)"),
+            "Coldplay - Yellow"
+        );
+        assert_eq!(
+            split_title_artist("Coldplay - Yellow - (Official Video)"),
+            Some(("Coldplay".into(), "Yellow".into()))
+        );
+        assert_eq!(clean_title("Coldplay - Yellow - [4K]"), "Coldplay - Yellow");
+        assert_eq!(clean_title("Song (feat. Artist (Remix))"), "Song");
+        assert_eq!(clean_title("Song [Live [At Wembley]]"), "Song");
+        assert_eq!(clean_title("Love (Is (Strange))"), "Love (Is (Strange))");
     }
 
     #[test]
