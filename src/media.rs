@@ -20,6 +20,9 @@ pub struct Media {
     pub duration: i64,
     /// Which player the session belongs to: "spotify", "applemusic", "spotifast", "soundcloud", "chrome" or "msedge" (empty when idle).
     pub app: String,
+    /// Whether lyrics lookup is allowed for this session (always true for desktop players;
+    /// for browsers, true when a visible window matches YouTube or an allowlisted web music site).
+    pub lyrics_allowed: bool,
 }
 
 pub const IDLE_TITLE: &str = "Not playing";
@@ -51,6 +54,596 @@ fn default_media() -> Media {
         artist: IDLE_ARTIST.into(),
         ..Default::default()
     }
+}
+
+const ALLOWED_BRANDS: &[&str] = &[
+    "youtube",
+    "youtube music",
+    "spotify",
+    "soundcloud",
+    "apple music",
+    "deezer",
+    "tidal",
+    "bandcamp",
+    "amazon music",
+    "qobuz",
+    "audiomack",
+    "mixcloud",
+    "pandora",
+    "joox",
+    "netease cloud music",
+    "网易云音乐",
+    "anghami",
+    "napster",
+];
+
+const STANDALONE_PLAYER_TITLES: &[&str] = &[
+    "youtube music",
+    "spotify",
+    "spotify – web player",
+    "spotify - web player",
+    "apple music",
+    "soundcloud",
+    "deezer",
+    "tidal",
+    "amazon music",
+    "qobuz",
+    "pandora",
+    "audiomack",
+    "mixcloud",
+    "joox",
+    "netease cloud music",
+    "网易云音乐",
+    "anghami",
+    "napster",
+];
+
+const NON_MUSIC_SITES: &[&str] = &[
+    "facebook",
+    "instagram",
+    "tiktok",
+    "twitch",
+    "netflix",
+    "reddit",
+    "x",
+    "twitter",
+];
+
+fn normalize_window_text(s: &str) -> String {
+    s.replace(['\u{200b}', '\u{feff}'], "")
+        .replace(['\u{2018}', '\u{2019}'], "'")
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_edge_profile_segment(seg_norm: &str) -> bool {
+    matches!(seg_norm, "personal" | "work" | "guest" | "inprivate")
+        || seg_norm
+            .strip_prefix("profile ")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Strips trailing browser/profile suffixes from Chrome and Edge window titles without
+/// altering non-profile site suffixes (e.g. " - YouTube").
+pub fn strip_browser_suffix(window_title: &str) -> &str {
+    let trimmed = window_title.trim();
+    let Some((before_browser, browser_seg)) = trimmed.rsplit_once(" - ") else {
+        return trimmed;
+    };
+    let browser_norm = normalize_window_text(browser_seg);
+    if browser_norm == "google chrome" {
+        return before_browser.trim_end();
+    }
+    if browser_norm == "microsoft edge" {
+        let rest = before_browser.trim_end();
+        if let Some((before_profile, profile_seg)) = rest.rsplit_once(" - ") {
+            if is_edge_profile_segment(&normalize_window_text(profile_seg)) {
+                return before_profile.trim_end();
+            }
+        }
+        return rest;
+    }
+    trimmed
+}
+
+fn is_allowlisted_brand_title(page_norm: &str) -> bool {
+    let base = strip_notification_count(page_norm);
+    if is_standalone_player_title(base) {
+        return true;
+    }
+    ALLOWED_BRANDS.iter().any(|brand| {
+        base == *brand
+            || base.ends_with(&format!(" - {brand}"))
+            || base.ends_with(&format!(" – {brand}"))
+            || base.ends_with(&format!(" — {brand}"))
+            || base.ends_with(&format!(" | {brand}"))
+            || base.ends_with(&format!(" · {brand}"))
+            || base.ends_with(&format!(" • {brand}"))
+            || base.ends_with(&format!(" on {brand}"))
+    })
+}
+
+fn is_standalone_player_title(page_norm: &str) -> bool {
+    STANDALONE_PLAYER_TITLES.contains(&strip_notification_count(page_norm))
+}
+
+fn strip_notification_count(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix('(') {
+        if let Some((badge, after)) = rest.split_once(") ") {
+            let digits = badge.strip_suffix('+').unwrap_or(badge);
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return after.trim_start();
+            }
+        }
+    }
+    s
+}
+
+fn is_subreddit_prefix(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("r/") else {
+        return false;
+    };
+    let sub_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if sub_len < 2 {
+        return false;
+    }
+    matches!(
+        rest.as_bytes().get(sub_len).copied(),
+        None | Some(b' ' | b':' | b'-' | b'|' | b'/')
+    )
+}
+
+fn has_explicit_non_music_site(page_norm: &str) -> bool {
+    if is_allowlisted_brand_title(page_norm) {
+        return false;
+    }
+    let base = strip_notification_count(page_norm);
+    if NON_MUSIC_SITES.contains(&base)
+        || matches!(
+            base,
+            "tiktok - make your day"
+                | "tiktok live"
+                | "instagram • reels"
+                | "facebook watch"
+                | "reddit - dive into anything"
+                | "reddit - the heart of the internet"
+                | "facebook - log in or sign up"
+                | "log into facebook"
+                | "log in to facebook"
+        )
+    {
+        return true;
+    }
+    if page_norm.ends_with(" • instagram photos and videos") {
+        return true;
+    }
+    if ["tiktok live", "facebook watch"].iter().any(|label| {
+        ["-", "–", "—", "|", "·", "•", "/"]
+            .iter()
+            .any(|sep| page_norm.ends_with(&format!(" {sep} {label}")))
+            || page_norm.ends_with(&format!(" on {label}"))
+    }) {
+        return true;
+    }
+    NON_MUSIC_SITES.iter().any(|site| {
+        let seps: &[&str] = if *site == "x" {
+            &["-", "–", "—", "|", "/"]
+        } else {
+            &["-", "–", "—", "|", "·", "•", "/"]
+        };
+        seps.iter()
+            .any(|sep| page_norm.ends_with(&format!(" {sep} {site}")))
+            || page_norm.ends_with(&format!(" on {site}"))
+            || (*site != "x" && *site != "twitter" && page_norm.ends_with(&format!(" {site}")))
+    })
+}
+
+fn is_non_music_site_title(page_norm: &str) -> bool {
+    if is_allowlisted_brand_title(page_norm) {
+        return false;
+    }
+    if has_explicit_non_music_site(page_norm) {
+        return true;
+    }
+    let base = strip_notification_count(page_norm);
+    if is_subreddit_prefix(base)
+        || base
+            .strip_prefix("reddit ")
+            .is_some_and(is_subreddit_prefix)
+    {
+        return true;
+    }
+    if ["facebook watch", "tiktok live"].iter().any(|prefix| {
+        base.strip_prefix(prefix).is_some_and(|rest| {
+            rest.starts_with(" - ")
+                || rest.starts_with(" – ")
+                || rest.starts_with(" — ")
+                || rest.starts_with(" | ")
+                || rest.starts_with(" • ")
+                || rest.starts_with(" · ")
+                || rest.starts_with(": ")
+                || rest.starts_with(' ')
+        })
+    }) {
+        return true;
+    }
+    // Leading site prefixes (e.g. "TikTok - Make Your Day", "Reddit - ...", "Facebook - ...")
+    if NON_MUSIC_SITES
+        .iter()
+        .filter(|&&site| site != "x")
+        .any(|site| {
+            [" - ", " – ", " — ", " | ", " • ", " · ", ": "]
+                .iter()
+                .any(|sep| base.starts_with(&format!("{site}{sep}")))
+        })
+    {
+        return true;
+    }
+    // Middle platform markers (e.g. "Creator (@creator) • Instagram photos and videos", "User on X: ...")
+    [
+        " • instagram ",
+        " on instagram:",
+        " on tiktok:",
+        " on facebook:",
+        " on reddit:",
+        " on x:",
+        " on twitter:",
+        " : r/",
+        " - r/",
+        " | r/",
+        " • r/",
+        " reddit r/",
+        " | tiktok ",
+        " | facebook ",
+        " | instagram ",
+        " | reddit ",
+        " | twitch ",
+        " | netflix ",
+        " - tiktok ",
+        " - facebook ",
+        " - instagram ",
+        " - reddit ",
+        " - twitch ",
+        " - netflix ",
+    ]
+    .iter()
+    .any(|marker| page_norm.contains(marker))
+}
+
+fn strip_platform_for_correlation(page_norm: &str) -> &str {
+    if is_standalone_player_title(page_norm) {
+        return "";
+    }
+    let base = strip_notification_count(page_norm);
+    if ALLOWED_BRANDS.contains(&base)
+        || NON_MUSIC_SITES.contains(&base)
+        || matches!(
+            base,
+            "tiktok - make your day"
+                | "tiktok live"
+                | "instagram • reels"
+                | "facebook watch"
+                | "reddit - dive into anything"
+                | "reddit - the heart of the internet"
+                | "facebook - log in or sign up"
+                | "log into facebook"
+                | "log in to facebook"
+        )
+    {
+        return "";
+    }
+    if let Some(stem) = page_norm.strip_suffix(" • instagram photos and videos") {
+        return stem.trim_end();
+    }
+    // Longest-first order avoids stripping only "music" from "youtube music", etc.
+    const PLATFORM_SUFFIXES: &[&str] = &[
+        "netease cloud music",
+        "facebook watch",
+        "youtube music",
+        "amazon music",
+        "apple music",
+        "tiktok live",
+        "soundcloud",
+        "instagram",
+        "audiomack",
+        "facebook",
+        "bandcamp",
+        "mixcloud",
+        "napster",
+        "pandora",
+        "anghami",
+        "spotify",
+        "twitter",
+        "youtube",
+        "netflix",
+        "tiktok",
+        "twitch",
+        "reddit",
+        "deezer",
+        "网易云音乐",
+        "tidal",
+        "qobuz",
+        "joox",
+        "x",
+    ];
+    for brand in PLATFORM_SUFFIXES {
+        for sep in ["-", "–", "—", "|", "·", "•", "/"] {
+            let suffix = format!(" {sep} {brand}");
+            if let Some(stem) = page_norm.strip_suffix(&suffix) {
+                return stem.trim_end();
+            }
+        }
+        let on_suffix = format!(" on {brand}");
+        if let Some(stem) = page_norm.strip_suffix(&on_suffix) {
+            return stem.trim_end();
+        }
+    }
+    page_norm
+}
+
+fn matches_playing_pattern(page_norm: &str, title_norm: &str, artist_norm: &str) -> bool {
+    if title_norm.is_empty() || artist_norm.is_empty() || has_explicit_non_music_site(page_norm) {
+        return false;
+    }
+    let candidates = [page_norm, strip_notification_count(page_norm)];
+    for cand in candidates {
+        for sep in [" • ", " · "] {
+            let prefix = format!("{title_norm}{sep}{artist_norm}");
+            if let Some(rest) = cand.strip_prefix(&prefix) {
+                if rest.is_empty()
+                    || rest.starts_with(", ")
+                    || rest.starts_with(" & ")
+                    || rest.starts_with(" feat")
+                    || rest.starts_with(" ft.")
+                {
+                    return true;
+                }
+            }
+        }
+        let sc_play = format!("▶ {title_norm} by {artist_norm}");
+        if let Some(rest) = cand.strip_prefix(&sc_play) {
+            if rest.is_empty() || rest.chars().next().is_some_and(|c| !c.is_alphanumeric()) {
+                return true;
+            }
+        }
+        let sc_plain = format!("{title_norm} by {artist_norm}");
+        if let Some(rest) = cand.strip_prefix(&sc_plain) {
+            if rest.is_empty() || rest.starts_with(" | ") || rest.starts_with(" - ") {
+                return true;
+            }
+        }
+        let sc_title = format!("▶ {title_norm}");
+        if let Some(rest) = cand.strip_prefix(&sc_title) {
+            if (rest.is_empty() || rest.chars().next().is_some_and(|c| !c.is_alphanumeric()))
+                && contains_word_bounded(rest, artist_norm)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
+}
+
+fn is_non_cjk_alnum(c: char) -> bool {
+    c.is_alphanumeric() && !is_cjk(c)
+}
+
+fn is_left_word_boundary(prefix: &str, first_needle: Option<char>) -> bool {
+    if first_needle.is_some_and(is_cjk) {
+        return true;
+    }
+    let mut rev = prefix.chars().rev();
+    let Some(prev) = rev.next() else {
+        return true;
+    };
+    if is_non_cjk_alnum(prev) {
+        return false;
+    }
+    if prev == '\''
+        && first_needle.is_some_and(is_non_cjk_alnum)
+        && rev.next().is_some_and(is_non_cjk_alnum)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_right_word_boundary(suffix: &str, last_needle: Option<char>) -> bool {
+    if last_needle.is_some_and(is_cjk) {
+        return true;
+    }
+    let mut chars = suffix.chars();
+    let Some(next) = chars.next() else {
+        return true;
+    };
+    if is_non_cjk_alnum(next) {
+        return false;
+    }
+    if next == '\''
+        && last_needle.is_some_and(is_non_cjk_alnum)
+        && chars.next().is_some_and(is_non_cjk_alnum)
+    {
+        return false;
+    }
+    true
+}
+
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    let first_needle = needle.chars().next();
+    let last_needle = needle.chars().next_back();
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        if is_left_word_boundary(&haystack[..start], first_needle)
+            && is_right_word_boundary(&haystack[end..], last_needle)
+        {
+            return true;
+        }
+        from = start + haystack[start..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
+fn contains_left_bounded(haystack: &str, needle: &str) -> bool {
+    let first_needle = needle.chars().next();
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let start = from + pos;
+        if is_left_word_boundary(&haystack[..start], first_needle) {
+            return true;
+        }
+        from = start + haystack[start..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
+fn correlates_with_track(content_norm: &str, title_norm: &str) -> bool {
+    if content_norm.is_empty() || title_norm.is_empty() {
+        return false;
+    }
+    if contains_word_bounded(content_norm, title_norm) {
+        return true;
+    }
+    let char_count = title_norm.chars().count();
+    if char_count >= 18 {
+        let prefix: String = title_norm.chars().take(18).collect();
+        return contains_left_bounded(content_norm, &prefix);
+    }
+    false
+}
+
+/// Returns true if visible browser window titles confirm the current SMTC track is playing
+/// on YouTube or an allowlisted web music platform.
+pub fn browser_lyrics_allowed(title: &str, artist: &str, window_titles: &[String]) -> bool {
+    let title_norm = normalize_window_text(title);
+    let artist_norm = normalize_window_text(artist);
+    let pages: Vec<String> = window_titles
+        .iter()
+        .map(|w| normalize_window_text(strip_browser_suffix(w)))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if pages.is_empty() {
+        return false;
+    }
+
+    // Reject immediately if any open non-music site window correlates with the current track,
+    // so an unrelated open YouTube/music tab cannot override it.
+    for page in &pages {
+        if !matches_playing_pattern(page, &title_norm, &artist_norm)
+            && is_non_music_site_title(page)
+        {
+            let content = strip_platform_for_correlation(page);
+            if correlates_with_track(content, &title_norm) {
+                return false;
+            }
+        }
+    }
+
+    let mut matched_any_correlated = false;
+    for page in &pages {
+        let content = strip_platform_for_correlation(page);
+        let playing_match = matches_playing_pattern(page, &title_norm, &artist_norm);
+        if correlates_with_track(content, &title_norm) || playing_match {
+            matched_any_correlated = true;
+            if is_allowlisted_brand_title(page) || playing_match {
+                return true;
+            }
+        }
+    }
+    if matched_any_correlated {
+        return false;
+    }
+
+    let has_standalone_player = pages.iter().any(|p| is_standalone_player_title(p));
+    let has_non_music_site = pages.iter().any(|p| is_non_music_site_title(p));
+    has_standalone_player && !has_non_music_site
+}
+
+/// Evaluates whether lyrics lookup is allowed for `(app, title, artist)`, keeping a sticky
+/// positive decision per browser track while re-checking disallowed tracks on subsequent polls.
+pub fn lyrics_allowed_for(
+    app: &str,
+    title: &str,
+    artist: &str,
+    sticky_key: &mut Option<String>,
+    window_titles: impl FnOnce() -> Vec<String>,
+) -> bool {
+    if title.is_empty() || title == IDLE_TITLE {
+        *sticky_key = None;
+        return false;
+    }
+    if matches!(app, "spotify" | "spotifast" | "applemusic" | "soundcloud") {
+        *sticky_key = None;
+        return true;
+    }
+    if !matches!(app, "chrome" | "msedge") {
+        *sticky_key = None;
+        return false;
+    }
+    let track_key = format!("{app}\0{title}\0{artist}");
+    if sticky_key.as_deref() == Some(track_key.as_str()) {
+        return true;
+    }
+    let allowed = browser_lyrics_allowed(title, artist, &window_titles());
+    if allowed {
+        *sticky_key = Some(track_key);
+    } else {
+        *sticky_key = None;
+    }
+    allowed
+}
+
+fn browser_window_titles(app: &str) -> Vec<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible,
+    };
+
+    let target_exe = match app {
+        "chrome" => "chrome.exe",
+        "msedge" => "msedge.exe",
+        _ => return Vec::new(),
+    };
+    let mut titles = Vec::new();
+    unsafe {
+        let mut curr =
+            FindWindowExW(HWND::default(), HWND::default(), None, None).unwrap_or_default();
+        while !curr.is_invalid() {
+            if IsWindowVisible(curr).as_bool() {
+                let mut pid = 0;
+                let _ = GetWindowThreadProcessId(curr, Some(&mut pid));
+                if pid != 0 && crate::volume::process_name(pid).eq_ignore_ascii_case(target_exe) {
+                    let len = GetWindowTextLengthW(curr);
+                    if len > 0 {
+                        let mut buf = vec![0u16; len as usize + 1];
+                        let copied = GetWindowTextW(curr, &mut buf);
+                        if copied > 0 {
+                            let text = String::from_utf16_lossy(&buf[..copied as usize]);
+                            if !text.trim().is_empty() {
+                                titles.push(text);
+                            }
+                        }
+                    }
+                }
+            }
+            curr = FindWindowExW(HWND::default(), curr, None, None).unwrap_or_default();
+        }
+    }
+    titles
 }
 
 /// Current UTC time as a Windows DateTime (100 ns ticks since 1601).
@@ -210,6 +803,7 @@ pub fn start() -> Receiver<Media> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut last = String::new();
+        let mut sticky_lyrics_key: Option<String> = None;
         let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
         loop {
             // Reuse one session manager: requesting a new one every poll leaks a little memory each time.
@@ -287,6 +881,7 @@ pub fn start() -> Receiver<Media> {
                         .and_then(|id| app_key(&id.to_string()))
                         .unwrap_or_default()
                         .to_string(),
+                    lyrics_allowed: false,
                 };
                 let key = format!("{}\0{}\0{}", media.title, media.album, media.artist);
                 if key == last {
@@ -332,10 +927,18 @@ pub fn start() -> Receiver<Media> {
                 }
                 Ok(media)
             })();
-            let media = result.unwrap_or_else(|_| {
+            let mut media = result.unwrap_or_else(|_| {
                 manager = None;
+                sticky_lyrics_key = None;
                 default_media()
             });
+            media.lyrics_allowed = lyrics_allowed_for(
+                &media.app,
+                &media.title,
+                &media.artist,
+                &mut sticky_lyrics_key,
+                || browser_window_titles(&media.app),
+            );
             let is_playing = media.playing;
             last = format!("{}\0{}\0{}", media.title, media.album, media.artist);
             if tx.send(media).is_err() {
@@ -760,6 +1363,648 @@ mod tests {
             Some(1)
         );
         assert_eq!(choose(&[c(spotify, true, true)], "", "applemusic"), None);
+    }
+
+    #[test]
+    fn strips_chrome_and_edge_window_suffixes() {
+        assert_eq!(
+            strip_browser_suffix("Coldplay - Yellow - YouTube - Google Chrome"),
+            "Coldplay - Yellow - YouTube"
+        );
+        assert_eq!(
+            strip_browser_suffix("Coldplay - Yellow - YouTube - Personal - Microsoft\u{200b} Edge"),
+            "Coldplay - Yellow - YouTube"
+        );
+        assert_eq!(
+            strip_browser_suffix("Coldplay - Yellow - YouTube - Microsoft\u{200b} Edge"),
+            "Coldplay - Yellow - YouTube"
+        );
+        assert_eq!(
+            strip_browser_suffix("Yellow • Coldplay - Work - Microsoft Edge"),
+            "Yellow • Coldplay"
+        );
+        assert_eq!(
+            strip_browser_suffix("Yellow - Coldplay - Profile 1 - Microsoft\u{200b} Edge"),
+            "Yellow - Coldplay"
+        );
+        assert_eq!(strip_browser_suffix("YouTube Music"), "YouTube Music");
+    }
+
+    #[test]
+    fn browser_allowlist_accepts_youtube_and_web_music_platforms() {
+        let cases = [
+            (
+                "Yellow",
+                "Coldplay",
+                "Coldplay - Yellow (Official Video) - YouTube - Google Chrome",
+            ),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow - YouTube Music - Google Chrome",
+            ),
+            ("Yellow", "Coldplay", "Yellow • Coldplay - Google Chrome"),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow · Coldplay - Personal - Microsoft\u{200b} Edge",
+            ),
+            ("Yellow", "Coldplay", "Spotify – Web Player - Google Chrome"),
+            ("Yellow", "Coldplay", "▶ Yellow by Coldplay - Google Chrome"),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow by Coldplay | Listen online for free on SoundCloud - Google Chrome",
+            ),
+            ("Yellow", "Coldplay", "Yellow - Apple Music - Google Chrome"),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow - Coldplay - Deezer - Google Chrome",
+            ),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow - TIDAL - Microsoft\u{200b} Edge",
+            ),
+            (
+                "Yellow",
+                "Coldplay",
+                "Yellow | Coldplay - Bandcamp - Google Chrome",
+            ),
+            ("Yellow", "Coldplay", "Amazon Music - Google Chrome"),
+            ("Yellow", "Coldplay", "Qobuz - Google Chrome"),
+            ("Yellow", "Coldplay", "Yellow - Audiomack - Google Chrome"),
+            ("Yellow", "Coldplay", "Mixcloud - Google Chrome"),
+            ("Yellow", "Coldplay", "Pandora - Google Chrome"),
+            ("Yellow", "Coldplay", "JOOX - Google Chrome"),
+            ("Yellow", "Coldplay", "NetEase Cloud Music - Google Chrome"),
+            ("Yellow", "Coldplay", "网易云音乐 - Google Chrome"),
+            ("Yellow", "Coldplay", "Yellow - Anghami - Google Chrome"),
+            ("Yellow", "Coldplay", "Yellow - Napster - Google Chrome"),
+            (
+                "A Very Long Song Title That Gets Truncated By The Browser Tab",
+                "Artist",
+                "A Very Long Song Title That... - YouTube - Google Chrome",
+            ),
+        ];
+        for (title, artist, win) in cases {
+            assert!(
+                browser_lyrics_allowed(title, artist, &[win.to_string()]),
+                "expected allow for window '{win}'"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_allowlist_blocks_social_non_music_and_multi_window_mismatch() {
+        let blocked = [
+            (
+                "Funny Reel",
+                "creator",
+                vec!["(2) Facebook - Google Chrome".into()],
+            ),
+            (
+                "Dance clip",
+                "@user",
+                vec!["Instagram - Google Chrome".into()],
+            ),
+            (
+                "Trend audio",
+                "@user",
+                vec!["Trend audio | TikTok - Personal - Microsoft\u{200b} Edge".into()],
+            ),
+            (
+                "News clip",
+                "Channel",
+                vec!["Breaking News / X - Google Chrome".into()],
+            ),
+            (
+                "Clip",
+                "Streamer",
+                vec!["Streamer - Twitch - Google Chrome".into()],
+            ),
+            (
+                "Episode 1",
+                "Netflix",
+                vec!["Netflix - Google Chrome".into()],
+            ),
+            (
+                "Random video",
+                "Blog",
+                vec!["My Blog Post - Google Chrome".into()],
+            ),
+            ("Some Song", "Artist", vec![]),
+            // Short 2-char title must not accidentally correlate inside an unrelated word like "Reddit".
+            (
+                "It",
+                "Artist",
+                vec![
+                    "Coldplay - Yellow - YouTube - Google Chrome".into(),
+                    "Reddit - Dive into anything - Google Chrome".into(),
+                ],
+            ),
+            // Multi-window guard: Window 1 is idle on YouTube, Window 2 explicitly matches the Facebook video.
+            (
+                "Funny Cat Video",
+                "Page",
+                vec![
+                    "Bohemian Rhapsody - YouTube - Google Chrome".into(),
+                    "Funny Cat Video | Facebook - Google Chrome".into(),
+                ],
+            ),
+            // Multi-window guard: Window 1 is idle YouTube, Window 2 is Instagram with title match.
+            (
+                "Summer Reel",
+                "acct",
+                vec![
+                    "Coldplay - Yellow - YouTube - Google Chrome".into(),
+                    "Summer Reel • Instagram - Google Chrome".into(),
+                ],
+            ),
+            // Multi-window guard: Window 1 is a song on YouTube, Window 2 is a generic Facebook/IG window (neither title matches SMTC title).
+            (
+                "Unrelated Reel Caption",
+                "creator",
+                vec![
+                    "Coldplay - Yellow - YouTube - Google Chrome".into(),
+                    "Instagram - Google Chrome".into(),
+                ],
+            ),
+        ];
+        for (title, artist, wins) in blocked {
+            assert!(
+                !browser_lyrics_allowed(title, artist, &wins),
+                "expected block for title='{title}' wins={wins:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_allowlist_blocks_word_substring_suffixes_and_real_social_titles() {
+        let blocked = [
+            // Substring inside a different word ("Low" inside "Yellow")
+            (
+                "Low",
+                "SZA",
+                vec![
+                    "Coldplay - Yellow - YouTube - Google Chrome".into(),
+                    "Instagram - Google Chrome".into(),
+                ],
+            ),
+            // Substring inside trailing platform suffixes ("You" in "YouTube", "And" in "Bandcamp", "Music" in "YouTube Music")
+            (
+                "You",
+                "creator",
+                vec![
+                    "Bohemian Rhapsody - YouTube - Google Chrome".into(),
+                    "Instagram - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Out",
+                "creator",
+                vec![
+                    "Bohemian Rhapsody - YouTube - Google Chrome".into(),
+                    "Out | Facebook - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Out",
+                "creator",
+                vec![
+                    "Inside Out - YouTube - Google Chrome".into(),
+                    "Out | Facebook - Google Chrome".into(),
+                ],
+            ),
+            (
+                "And",
+                "creator",
+                vec![
+                    "Track - Bandcamp - Google Chrome".into(),
+                    "TikTok - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Music",
+                "creator",
+                vec![
+                    "Yellow - YouTube Music - Google Chrome".into(),
+                    "Instagram - Google Chrome".into(),
+                ],
+            ),
+            // Real-world social site titles (leading/middle formats) alongside idle standalone players
+            (
+                "Funny Dance",
+                "@creator",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "TikTok - Make Your Day - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Summer Reel",
+                "@creator",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "Creator (@creator) • Instagram photos and videos - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Viral Post",
+                "op",
+                vec![
+                    "YouTube Music".into(),
+                    "Reddit - Dive into anything - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Thread",
+                "op",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "r/music on Reddit - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Post",
+                "user",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "User on X: \"hello\" - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Sign",
+                "user",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "Facebook - log in or sign up - Google Chrome".into(),
+                ],
+            ),
+            (
+                "YouTube",
+                "op",
+                vec!["YouTube - Reddit - Google Chrome".into()],
+            ),
+        ];
+        for (title, artist, wins) in blocked {
+            assert!(
+                !browser_lyrics_allowed(title, artist, &wins),
+                "expected block for title='{title}' wins={wins:?}"
+            );
+        }
+
+        // Real tracks containing brand/social words on allowlisted platforms must still be allowed.
+        let allowed = [
+            (
+                "Circles",
+                "Post Malone",
+                vec!["Post Malone - Circles - YouTube - Google Chrome".into()],
+            ),
+            (
+                "Renegades",
+                "X Ambassadors",
+                vec!["X Ambassadors - Renegades - YouTube - Google Chrome".into()],
+            ),
+            (
+                "Los Angeles",
+                "X",
+                vec!["X - Los Angeles - YouTube - Google Chrome".into()],
+            ),
+            (
+                "TiK ToK",
+                "Kesha",
+                vec!["Kesha - TiK ToK - YouTube - Google Chrome".into()],
+            ),
+            (
+                "Music",
+                "Madonna",
+                vec!["Madonna - Music - YouTube - Google Chrome".into()],
+            ),
+            (
+                "Yellow",
+                "Coldplay",
+                vec![
+                    "Yellow • Coldplay - Google Chrome".into(),
+                    "TikTok - Make Your Day - Google Chrome".into(),
+                ],
+            ),
+            (
+                "あいうえおかきくけこさしすせそたちつてと",
+                "Artist",
+                vec![
+                    "Artist「あいうえおかきくけこさしすせそたちつ...」 - YouTube - Google Chrome"
+                        .into(),
+                ],
+            ),
+            (
+                "晴天",
+                "周杰伦",
+                vec!["周杰伦晴天MV - YouTube - Google Chrome".into()],
+            ),
+        ];
+        for (title, artist, wins) in allowed {
+            assert!(
+                browser_lyrics_allowed(title, artist, &wins),
+                "expected allow for title='{title}' wins={wins:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sticky_allow_preserves_mid_song_and_recovers_on_tab_return() {
+        let mut sticky = None;
+        // Desktop player is always allowed without consulting browser windows.
+        assert!(lyrics_allowed_for(
+            "spotify",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || { panic!("desktop player must not scan browser windows") }
+        ));
+        assert!(lyrics_allowed_for(
+            "spotifast",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || vec![]
+        ));
+        assert!(lyrics_allowed_for(
+            "applemusic",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || vec![]
+        ));
+        assert!(lyrics_allowed_for(
+            "soundcloud",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || vec![]
+        ));
+        // Idle resets sticky key and returns false.
+        sticky = Some("chrome\0Yellow\0Coldplay".into());
+        assert!(!lyrics_allowed_for(
+            "",
+            IDLE_TITLE,
+            IDLE_ARTIST,
+            &mut sticky,
+            || vec![]
+        ));
+        assert!(sticky.is_none());
+
+        // Browser song starts in a background tab while Facebook is foreground -> false.
+        assert!(!lyrics_allowed_for(
+            "chrome",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || { vec!["Facebook - Google Chrome".into()] }
+        ));
+        // User focuses the YouTube tab mid-song -> flips to true and records sticky key.
+        assert!(lyrics_allowed_for(
+            "chrome",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || { vec!["Coldplay - Yellow - YouTube - Google Chrome".into()] }
+        ));
+        // User switches back to Docs mid-song -> stays true for the same song.
+        assert!(lyrics_allowed_for(
+            "chrome",
+            "Yellow",
+            "Coldplay",
+            &mut sticky,
+            || { vec!["Project Notes - Google Docs - Google Chrome".into()] }
+        ));
+        // Next video is a Facebook Reel (different track) -> sticky resets, returns false.
+        assert!(!lyrics_allowed_for(
+            "chrome",
+            "Funny Reel",
+            "creator",
+            &mut sticky,
+            || { vec!["Funny Reel | Facebook - Google Chrome".into()] }
+        ));
+        assert!(sticky.is_none());
+    }
+
+    #[test]
+    fn browser_allowlist_handles_playing_title_collisions_apostrophes_badges_and_social_variants() {
+        let allowed = [
+            // Row 5–10: Spotify Web Player / SoundCloud titles containing social markers or " • X"
+            (
+                "TikTok - Mashup",
+                "Band",
+                vec!["TikTok - Mashup • Band - Google Chrome".into()],
+            ),
+            (
+                "Live on X: Acoustic",
+                "Artist",
+                vec!["Live on X: Acoustic • Artist - Google Chrome".into()],
+            ),
+            (
+                "Live on X: Acoustic",
+                "Artist",
+                vec!["▶ Live on X: Acoustic by Artist - Google Chrome".into()],
+            ),
+            (
+                "Song on TikTok: Remix",
+                "Artist",
+                vec!["Song on TikTok: Remix • Artist - Google Chrome".into()],
+            ),
+            (
+                "TiK ToK",
+                "Kesha",
+                vec!["TiK ToK • Kesha - Google Chrome".into()],
+            ),
+            (
+                "Los Angeles",
+                "X",
+                vec!["Los Angeles • X - Google Chrome".into()],
+            ),
+            // Row 13: standalone YouTube Music with notification badge
+            (
+                "Track",
+                "Artist",
+                vec!["(2) YouTube Music - Google Chrome".into()],
+            ),
+            // Row 20: straight vs curly apostrophe normalization
+            (
+                "Don't Stop",
+                "Artist",
+                vec!["Don’t Stop - YouTube - Google Chrome".into()],
+            ),
+            // Row 21: outer single quotes remain word boundaries
+            (
+                "Hello",
+                "Artist",
+                vec!["He said 'Hello'! - YouTube - Google Chrome".into()],
+            ),
+            // Row 22: notification prefix preserved in stem for exact and stripped title match
+            (
+                "(2) Track",
+                "Artist",
+                vec!["(2) Track - YouTube - Google Chrome".into()],
+            ),
+            (
+                "Track",
+                "Artist",
+                vec!["(2) Track - YouTube - Google Chrome".into()],
+            ),
+        ];
+        for (title, artist, wins) in allowed {
+            assert!(
+                browser_lyrics_allowed(title, artist, &wins),
+                "expected allow for title='{title}' artist='{artist}' wins={wins:?}"
+            );
+        }
+
+        let blocked = [
+            // Row 1–4, 11–12: non-music titles resembling playing patterns or embedded quotes
+            (
+                "Summer Reel",
+                "@creator",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "Creator (@creator) • Instagram photos and videos - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Creator (@creator)",
+                "Instagram photos and videos",
+                vec!["Creator (@creator) • Instagram photos and videos - Google Chrome".into()],
+            ),
+            (
+                "Instagram",
+                "Reels",
+                vec!["Instagram • Reels - Google Chrome".into()],
+            ),
+            (
+                "Funny",
+                "@user",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "Instagram • Reels - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Song",
+                "Artist",
+                vec!["Song • Artist | TikTok - Google Chrome".into()],
+            ),
+            (
+                "Yellow",
+                "Coldplay",
+                vec!["User on X: \"Yellow • Coldplay\" - Google Chrome".into()],
+            ),
+            // Row 14: (99+) notification badges on social sites
+            (
+                "Dance",
+                "User",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "(99+) TikTok - Make Your Day - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Post",
+                "User",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "(99+) X - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Post",
+                "User",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "(99+) Reddit - Dive into anything - Google Chrome".into(),
+                ],
+            ),
+            // Row 15–18: subreddit prefixes, Facebook Watch, TikTok LIVE
+            (
+                "Funny clip",
+                "op",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "r/music - Funny clip - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Funny clip",
+                "op",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "Reddit r/music - Funny clip - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Funny",
+                "op",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "Reddit r/funny - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Funny",
+                "op",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "r/funny - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Watch Clip",
+                "op",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "Facebook Watch - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Stream",
+                "user",
+                vec![
+                    "Spotify – Web Player - Google Chrome".into(),
+                    "TikTok LIVE - Google Chrome".into(),
+                ],
+            ),
+            // Row 19: intra-word contraction apostrophes must not act as word boundaries
+            (
+                "You",
+                "Artist",
+                vec![
+                    "You're Beautiful - YouTube - Google Chrome".into(),
+                    "Instagram - Google Chrome".into(),
+                ],
+            ),
+            (
+                "It",
+                "Artist",
+                vec![
+                    "It's My Life - YouTube - Google Chrome".into(),
+                    "TikTok - Google Chrome".into(),
+                ],
+            ),
+            (
+                "Don",
+                "Artist",
+                vec![
+                    "Don't Stop - YouTube - Google Chrome".into(),
+                    "Instagram - Google Chrome".into(),
+                ],
+            ),
+        ];
+        for (title, artist, wins) in blocked {
+            assert!(
+                !browser_lyrics_allowed(title, artist, &wins),
+                "expected block for title='{title}' artist='{artist}' wins={wins:?}"
+            );
+        }
     }
 }
 
