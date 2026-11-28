@@ -469,6 +469,12 @@ fn has_noise_keyword(lower: &str) -> bool {
     .any(|k| has_word_token(lower, k))
 }
 
+fn is_year_token(s: &str) -> bool {
+    s.len() == 4
+        && s.as_bytes().iter().all(u8::is_ascii_digit)
+        && (s.starts_with("19") || s.starts_with("20"))
+}
+
 fn is_dash_noise_tail(lower: &str) -> bool {
     let lower = lower.trim();
     if lower.is_empty() {
@@ -477,7 +483,14 @@ fn is_dash_noise_tail(lower: &str) -> bool {
     if has_word_prefix(lower, "remaster") {
         return true;
     }
-    if lower == "remix" || lower.ends_with(" remix") {
+    if lower == "remix" {
+        return true;
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() == 2
+        && ((words[0] == "remix" && is_year_token(words[1]))
+            || (is_year_token(words[0]) && words[1] == "remix"))
+    {
         return true;
     }
     if matches!(
@@ -540,6 +553,23 @@ fn is_dash_noise_tail(lower: &str) -> bool {
         "dub mix",
         "acoustic mix",
         "original mix",
+        "club remix",
+        "radio remix",
+        "extended remix",
+        "dj remix",
+        "official remix",
+        "acoustic remix",
+        "dub remix",
+        "original remix",
+        "instrumental remix",
+        "clean remix",
+        "explicit remix",
+        "single remix",
+        "album remix",
+        "studio remix",
+        "dance remix",
+        "live remix",
+        "remix version",
         "bonus track",
         "deluxe edition",
         "deluxe version",
@@ -581,14 +611,12 @@ fn trim_trailing_separator(s: &mut String) {
     }
 }
 
-/// Drops featured artists and edition/YouTube noise suffixes:
-/// "Song (feat. X) - Remastered 2011" -> "Song",
-/// "Yellow (Official Music Video)" -> "Yellow", while preserving tempo variants like "(slowed + reverb)".
-pub fn clean_title(title: &str) -> String {
+fn strip_title_tags(title: &str, strip_tempo: bool) -> String {
     let mut s = title.to_string();
     while let Some(i) = s.rfind(" | ") {
         let tail = s[i + 3..].trim().to_ascii_lowercase();
-        if !has_tempo_variant(&tail) && is_dash_noise_tail(&tail) {
+        let tempo = has_tempo_variant(&tail);
+        if (strip_tempo && tempo) || (!tempo && is_dash_noise_tail(&tail)) {
             s.truncate(i);
         } else {
             break;
@@ -605,7 +633,8 @@ pub fn clean_title(title: &str) -> String {
             let featured = ["feat", "ft.", "with "]
                 .iter()
                 .any(|k| inner.starts_with(k));
-            if !has_tempo_variant(&inner) && (featured || has_noise_keyword(&inner)) {
+            let tempo = has_tempo_variant(&inner);
+            if (strip_tempo && tempo) || (!tempo && (featured || has_noise_keyword(&inner))) {
                 s.replace_range(start..end + close.len_utf8(), "");
                 removed_bracket = true;
             } else {
@@ -625,7 +654,8 @@ pub fn clean_title(title: &str) -> String {
             break;
         };
         let tail = s[i + sep_len..].trim().to_ascii_lowercase();
-        if !has_tempo_variant(&tail) && is_dash_noise_tail(&tail) {
+        let tempo = has_tempo_variant(&tail);
+        if (strip_tempo && tempo) || (!tempo && is_dash_noise_tail(&tail)) {
             s.truncate(i);
         } else {
             break;
@@ -634,7 +664,14 @@ pub fn clean_title(title: &str) -> String {
     if removed_bracket {
         trim_trailing_separator(&mut s);
     }
-    let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Drops featured artists and edition/YouTube noise suffixes:
+/// "Song (feat. X) - Remastered 2011" -> "Song",
+/// "Yellow (Official Music Video)" -> "Yellow", while preserving tempo variants like "(slowed + reverb)".
+pub fn clean_title(title: &str) -> String {
+    let cleaned = strip_title_tags(title, false);
     if cleaned.is_empty() {
         title.to_string()
     } else {
@@ -695,8 +732,12 @@ pub fn split_title_artist(title: &str) -> Option<(String, String)> {
     if raw_left.is_empty() || raw_right.is_empty() {
         return None;
     }
-    let right_lower = raw_right.to_ascii_lowercase();
-    if has_tempo_variant(&right_lower) || is_dash_noise_tail(&right_lower) {
+    let right_stripped = strip_title_tags(raw_right, true);
+    let right_stripped_lower = right_stripped.to_ascii_lowercase();
+    if right_stripped_lower.is_empty()
+        || has_tempo_variant(&right_stripped_lower)
+        || is_dash_noise_tail(&right_stripped_lower)
+    {
         return None;
     }
     let artist = primary_artist(raw_left);
@@ -1271,5 +1312,92 @@ mod tests {
             pick_song(json, &request(&title, &artist, yt.duration)),
             Some(4)
         );
+    }
+
+    #[test]
+    fn preserves_slowed_splits_and_remix_titles_without_false_positives() {
+        // Songs with tempo variants on the right-hand side still split cleanly while keeping the tempo tag.
+        let split_cases = [
+            (
+                "Artist - Song (Slowed + Reverb)",
+                "Artist - Song (Slowed + Reverb)",
+                Some(("Artist", "Song (Slowed + Reverb)")),
+            ),
+            (
+                "Artist - Song (Sped Up) (Official Video)",
+                "Artist - Song (Sped Up)",
+                Some(("Artist", "Song (Sped Up)")),
+            ),
+            (
+                "Artist - Song - Slowed + Reverb",
+                "Artist - Song - Slowed + Reverb",
+                Some(("Artist", "Song - Slowed + Reverb")),
+            ),
+            // Real tracks whose title ends with "Remix" must not be truncated to the artist name.
+            (
+                "Dua Lipa - Levitating Remix",
+                "Dua Lipa - Levitating Remix",
+                Some(("Dua Lipa", "Levitating Remix")),
+            ),
+            (
+                "R. Kelly - Ignition Remix",
+                "R. Kelly - Ignition Remix",
+                Some(("R. Kelly", "Ignition Remix")),
+            ),
+            (
+                "Usher - DJ Got Us Fallin' in Love Remix",
+                "Usher - DJ Got Us Fallin' in Love Remix",
+                Some(("Usher", "DJ Got Us Fallin' in Love Remix")),
+            ),
+            // Explicit qualifier/year dash remixes and bracketed remixes are still stripped.
+            (
+                "Artist - Track - Club Remix",
+                "Artist - Track",
+                Some(("Artist", "Track")),
+            ),
+            (
+                "Artist - Track - Official Remix",
+                "Artist - Track",
+                Some(("Artist", "Track")),
+            ),
+            (
+                "Artist - Track - 2024 Remix",
+                "Artist - Track",
+                Some(("Artist", "Track")),
+            ),
+            (
+                "Artist - Track - Remix 2024",
+                "Artist - Track",
+                Some(("Artist", "Track")),
+            ),
+            (
+                "Dua Lipa - Levitating (Remix)",
+                "Dua Lipa - Levitating",
+                Some(("Dua Lipa", "Levitating")),
+            ),
+        ];
+        for (raw, expected_clean, expected_split) in split_cases {
+            assert_eq!(clean_title(raw), expected_clean, "clean_title for '{raw}'");
+            assert_eq!(
+                split_title_artist(raw),
+                expected_split.map(|(a, t)| (a.to_string(), t.to_string())),
+                "split_title_artist for '{raw}'"
+            );
+        }
+
+        // Pure tempo or bare-remix tails never split into fake artists.
+        assert_eq!(
+            clean_title("Yellow - (Slowed + Reverb)"),
+            "Yellow - (Slowed + Reverb)"
+        );
+        assert_eq!(split_title_artist("Yellow - (Slowed + Reverb)"), None);
+        assert_eq!(clean_title("Yellow - 8D Audio"), "Yellow - 8D Audio");
+        assert_eq!(split_title_artist("Yellow - 8D Audio"), None);
+        assert_eq!(split_title_artist("Yellow (slowed + reverb)"), None);
+        assert_eq!(split_title_artist("Yellow (Sped Up)"), None);
+        assert_eq!(split_title_artist("Yellow (Nightcore)"), None);
+        assert_eq!(split_title_artist("Yellow (8D Audio)"), None);
+        assert_eq!(clean_title("Track - Remix"), "Track");
+        assert_eq!(split_title_artist("Track - Remix"), None);
     }
 }
