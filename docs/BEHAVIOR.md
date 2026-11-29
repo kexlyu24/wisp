@@ -186,7 +186,7 @@ The `todo_input` unit tests pass; runtime and UI testing is user-run.
 
 ## Quick Access
 
-The page after the shelf (grid icon) is a launcher. Type in **Search or run…** to filter the shortcuts, and press Enter to launch the first match or, when nothing matches, run what you typed (a program, path, URL or `ms-settings:` link). Shortcuts are two-column cards with a letter tile; click one to launch it, or its × to remove it. **+ Add** opens a small form with a name and a command. It starts with Notepad, Calculator, Terminal, Explorer, Task Manager, Settings and Snipping Tool, and your list is saved to `%APPDATA%\Wisp\quick_access.txt`. Commands are started with the shell, and only ever ones you typed.
+The page after the shelf (grid icon) is a launcher. Type in **Search or run…** to filter the shortcuts, and press Enter to launch the first match or, when nothing matches, run what you typed (a program, path, URL or `ms-settings:` link). Shortcuts are two-column cards with a letter tile; click one to launch it, or its × to remove it. **+ Add** smoothly transitions into a small form with a name and a command (fading and sliding between the shortcut grid and the form, or snapping when reduced motion is enabled). It starts with Notepad, Calculator, Terminal, Explorer, Task Manager, Settings and Snipping Tool, and your list is saved to `%APPDATA%\Wisp\quick_access.txt`. Commands are started with the shell, and only ever ones you typed.
 
 ## Settings popup
 
