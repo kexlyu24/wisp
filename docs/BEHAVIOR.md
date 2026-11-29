@@ -207,6 +207,16 @@ When the closed notch would hide something, it shrinks to a 120×6 sliver at the
 
 `mini_t` springs the collapsed size to `MINI_W`×`MINI_H` (ω 19, ζ 0.86) while the clock, artwork, waveform, lyric line and timer fade out. Hovering or clicking the sliver opens the full panel as usual, and notifications still spring open from it. The bottom corner radius is limited to half the window height so the sliver keeps the notch's shape. "Shrink when covering a window" in the tray turns it off.
 
+## Fullscreen & Game-Aware Mode
+
+Wisp is designed never to steal focus from or alt-tab games and fullscreen apps:
+
+- **Permanent focus protection:** the notch window is created with `WS_EX_NOACTIVATE`, returns `MA_NOACTIVATE` on `WM_MOUSEACTIVATE`, and resizes with `SWP_NOACTIVATE | SWP_NOZORDER` so animations never poke the desktop Z-order above a game. Explicit clicks inside text fields (To-do, Calendar, Quick Access) still request focus when you type.
+- **Primary-monitor fullscreen detection:** every 250 ms (and immediately at startup or on `WM_DISPLAYCHANGE` / `WM_DPICHANGED`, paused while a modal dialog or tray menu is open), Wisp inspects `SHQueryUserNotificationState` and the foreground window's visible DWM bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`) and styles on the primary display:
+  - **Exclusive fullscreen** (`QUNS_RUNNING_D3D_FULL_SCREEN` on the primary monitor—including 4:3 stretched resolutions—or a borderless topmost fullscreen window `!WS_CAPTION && WS_EX_TOPMOST` under DXGI/Fullscreen Optimizations): Wisp hides completely (`SW_HIDE`), skips painting, layout, screen-capture (`BitBlt`), toast popups, and Pomodoro auto-expand, and drops its frame loop to `PACE_IDLE` (unless Settings is animating or downloading). Incoming notifications are still recorded in Notification Center history. Exiting or Alt+Tabbing restores the notch without activating it (`SW_SHOWNOACTIVATE`) within 250 ms (immediately on `WM_DISPLAYCHANGE`).
+  - **Windowed / Borderless fullscreen** (non-topmost borderless window covering the primary monitor, or presentation/busy fullscreen video): Wisp stays visible as a collapsed passive HUD, sets `WS_EX_TRANSPARENT` so all mouse clicks and movement pass straight through to the game, pauses minimal-mode `BitBlt` checks and frosted-glass backdrop capture, and suppresses hover-expand and Pomodoro auto-expand. Switching away (`Alt+Tab` or `Win`) removes `WS_EX_TRANSPARENT` within 250 ms so normal interaction resumes.
+  - **Normal desktop & secondary monitors:** normal maximized windows (even with an auto-hide taskbar, because they keep `WS_CAPTION`), desktop/shell windows, Wisp's own windows, and fullscreen games running on a secondary monitor keep Wisp fully interactive.
+
 ## Notifications
 
 `src/notify.rs` reads new toasts from the Action Center's database, `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`. It opens the file read-only through the system's `winsqlite3.dll`, which is loaded at runtime, so nothing extra is linked or installed. A worker thread polls every 0.7 s for rows in `Notification` with `Type = 'toast'` and a higher `[Order]` than the last one seen. Toasts that were already there at start-up, or that arrived more than 30 s before they were seen, are skipped.
