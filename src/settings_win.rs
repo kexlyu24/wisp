@@ -600,6 +600,9 @@ impl SettingsWindow {
     }
 
     pub unsafe fn handle_click(state: &mut State, hit: i32) {
+        if state.modal_dialog_open {
+            return;
+        }
         let main_hwnd = state.main_hwnd;
         match hit {
             HIT_CLOSE => {
@@ -1893,7 +1896,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             DefWindowProcW(hwnd, msg, w, l)
         }
         0x0200 => {
-            if !s.settings_win.open {
+            if !s.settings_win.open || s.modal_dialog_open {
                 return 0;
             }
             let mut tracking = MouseTracking {
@@ -1940,7 +1943,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             0
         }
         0x0201 => {
-            if !s.settings_win.open {
+            if !s.settings_win.open || s.modal_dialog_open {
                 return 0;
             }
             let x = (l as i16) as f64 / s.scale;
@@ -1971,6 +1974,17 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             0
         }
         0x0202 => {
+            if s.modal_dialog_open {
+                if s.settings_win.blur_drag || s.settings_win.pressed != HIT_NONE {
+                    s.settings_win.blur_drag = false;
+                    s.settings_win.pressed = HIT_NONE;
+                    ReleaseCapture();
+                    if s.settings_win.is_open() {
+                        SettingsWindow::paint(s);
+                    }
+                }
+                return 0;
+            }
             if !s.settings_win.open && !s.settings_win.blur_drag {
                 return 0;
             }
@@ -2750,12 +2764,18 @@ mod tests {
             assert_eq!(settings_proc(hwnd, 0x0100, 0x1B, 0), 0);
             assert!(!s.settings_win.is_open());
 
-            // Modal dialog guard blocks WM_CLOSE and Esc from hiding owner HWND
+            // Modal dialog guard blocks WM_CLOSE, Esc, and clicks from hiding/acting on popup
             s.settings_win.open = true;
             s.modal_dialog_open = true;
             assert_eq!(settings_proc(hwnd, 0x0010, 0, 0), 0);
             assert!(s.settings_win.is_open());
             assert_eq!(settings_proc(hwnd, 0x0100, 0x1B, 0), 0);
+            assert!(s.settings_win.is_open());
+            let modal_close_l = pack(596, 20);
+            assert_eq!(settings_proc(hwnd, 0x0201, 0, modal_close_l), 0);
+            assert_eq!(settings_proc(hwnd, 0x0202, 0, modal_close_l), 0);
+            assert!(s.settings_win.is_open());
+            SettingsWindow::handle_click(&mut s, HIT_QUIT);
             assert!(s.settings_win.is_open());
             s.modal_dialog_open = false;
 

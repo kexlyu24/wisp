@@ -874,6 +874,9 @@ const QUICK_CARD_H: f64 = 44.;
 const QUICK_CARD_GAP_X: f64 = 12.;
 const QUICK_CARD_GAP_Y: f64 = 8.;
 const QUICK_ROW_STEP: f64 = QUICK_CARD_H + QUICK_CARD_GAP_Y;
+const QUICK_CMD_LIMIT: usize = 512;
+const QUICK_BROWSE_X: f64 = 36.;
+const QUICK_BROWSE_W: f64 = 78.;
 fn quick_max_scroll(count: usize) -> usize {
     count.div_ceil(2).saturating_sub(QUICK_ROWS)
 }
@@ -1266,7 +1269,7 @@ impl State {
             },
             todo_input: String::new(),
             todo_editor: Default::default(),
-            input_editors: [100, 80, 80, 80].map(todo_input::Editor::with_limit),
+            input_editors: [100, 80, 80, QUICK_CMD_LIMIT].map(todo_input::Editor::with_limit),
             todo_editing: false,
             todo_scroll: 0,
             quick_items: if smoke {
@@ -2032,7 +2035,7 @@ impl State {
         }
     }
     /// Quick Access targets: 6000 search field, 6001 clear search, 6002 add button,
-    /// 6010 name field, 6011 command field, 6012 save, 6013 cancel,
+    /// 6010 name field, 6011 command field, 6012 save, 6013 cancel, 6014 browse,
     /// 6099 run typed command, 7000+i delete shortcut, 8000+i launch shortcut.
     fn quick_hit(&self, x: f64, y: f64) -> i32 {
         if !(40. ..QUICK_H).contains(&y) {
@@ -2059,6 +2062,9 @@ impl State {
                 return 6011;
             }
             if (196. ..226.).contains(&y) {
+                if (QUICK_BROWSE_X..QUICK_BROWSE_X + QUICK_BROWSE_W).contains(&x) {
+                    return 6014;
+                }
                 if (QUICK_W - 176. ..QUICK_W - 112.).contains(&x) {
                     return 6013;
                 }
@@ -2100,8 +2106,32 @@ impl State {
         self.quick_name_input.clear();
         self.input_editors[2] = todo_input::Editor::with_limit(80);
         self.quick_cmd_input.clear();
-        self.input_editors[3] = todo_input::Editor::with_limit(80);
+        self.input_editors[3] = todo_input::Editor::with_limit(QUICK_CMD_LIMIT);
         self.quick_add_field = 0;
+    }
+    fn apply_quick_browse_path(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if !trimmed
+            .chars()
+            .any(|c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}')
+        {
+            return;
+        }
+        self.quick_cmd_input.clear();
+        self.input_editors[3] = todo_input::Editor::with_limit(QUICK_CMD_LIMIT);
+        self.input_editors[3].replace(&mut self.quick_cmd_input, trimmed);
+        if self.quick_name_input.trim().is_empty() {
+            if let Some(stem) = std::path::Path::new(trimmed)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.quick_name_input.clear();
+                self.input_editors[2] = todo_input::Editor::with_limit(80);
+                self.input_editors[2].replace(&mut self.quick_name_input, stem);
+            }
+        }
     }
     fn commit_quick_item(&mut self) {
         let cmd = self.quick_cmd_input.trim().to_string();
@@ -2175,6 +2205,11 @@ impl State {
                 self.input_editors[2..]
                     .iter_mut()
                     .for_each(todo_input::Editor::end_interaction);
+            }
+            6014 => {
+                if !self.modal_dialog_open && !self.smoke && self.quick_add_mode {
+                    PostMessageW(hwnd, WM_QUICK_BROWSE, 0, 0);
+                }
             }
             6099 => {
                 let cmd = self.quick_input.trim().to_string();
@@ -4039,6 +4074,37 @@ unsafe fn open_image_dialog(hwnd: Hwnd) -> Option<String> {
     ofn.max_file = buffer.len() as u32;
     ofn.title = title.as_ptr();
     ofn.flags = 0x00080000 | 0x00001000 | 0x00000800;
+    if GetOpenFileNameW(&mut ofn) != 0 {
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(0);
+        if len > 0 {
+            return Some(String::from_utf16_lossy(&buffer[..len]));
+        }
+    }
+    None
+}
+unsafe fn open_quick_browse_dialog(hwnd: Hwnd) -> Option<String> {
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_NODEREFERENCELINKS: u32 = 0x0010_0000;
+    let mut buffer = vec![0u16; 1024];
+    let filter = wide(
+        "Apps & Shortcuts (*.exe;*.lnk;*.bat;*.cmd;*.msc)\0*.exe;*.lnk;*.bat;*.cmd;*.msc\0All Files (*.*)\0*.*\0",
+    );
+    let title = wide("Browse for App or File");
+    let mut ofn: OpenFileNameW = std::mem::zeroed();
+    ofn.struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = hwnd;
+    ofn.filter = filter.as_ptr();
+    ofn.file = buffer.as_mut_ptr();
+    ofn.max_file = buffer.len() as u32;
+    ofn.title = title.as_ptr();
+    ofn.flags = OFN_EXPLORER
+        | OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_NODEREFERENCELINKS
+        | OFN_NOCHANGEDIR;
     if GetOpenFileNameW(&mut ofn) != 0 {
         let len = buffer.iter().position(|&c| c == 0).unwrap_or(0);
         if len > 0 {
@@ -6316,15 +6382,25 @@ unsafe fn input_text(
                 dx,
             );
         } else {
+            let (start, end, prefix_w) =
+                todo_input::Editor::visible_range(text, scroll, total, tw, |prefix| {
+                    text_width(dc, s, font, prefix)
+                });
+            let slice = &text[start..end];
+            let slice_w = if start == 0 && end == text.len() {
+                total
+            } else {
+                text_width(dc, s, font, slice)
+            };
             text_opt(
                 dc,
                 s,
                 font,
-                text,
+                slice,
                 WHITE,
-                tx - scroll,
+                tx - scroll + prefix_w,
                 fy,
-                total + 4.,
+                slice_w + 4.,
                 fh,
                 false,
                 o,
@@ -7471,7 +7547,37 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             fo,
         );
 
-        // Cancel and Save buttons
+        // Browse, Cancel and Save buttons
+        let browse_hover = s.hover == 6014;
+        pill_opt(
+            s,
+            QUICK_BROWSE_X,
+            198. + form_dy,
+            QUICK_BROWSE_W,
+            26.,
+            if browse_hover {
+                rgb(44, 44, 48)
+            } else {
+                rgb(36, 36, 40)
+            },
+            fo,
+            dx,
+        );
+        text_opt(
+            dc,
+            s,
+            3,
+            "Browse…",
+            if browse_hover { WHITE } else { SECONDARY },
+            QUICK_BROWSE_X,
+            199. + form_dy,
+            QUICK_BROWSE_W,
+            24.,
+            true,
+            fo,
+            dx,
+        );
+
         let cancel_hover = s.hover == 6013;
         pill_opt(
             s,
@@ -8893,6 +8999,7 @@ unsafe fn icon_with(s: &State, r: &render::Renderer, index: usize, x: f64, y: f6
     }
 }
 pub(crate) const WM_SETTINGS_IMPORT_BG: u32 = 0x8009;
+const WM_QUICK_BROWSE: u32 = 0x800A;
 
 unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     let ptr = GetWindowLongPtrW(hwnd, -21) as *mut State;
@@ -8920,6 +9027,29 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
             if s.settings_win.is_open() {
                 settings_win::SettingsWindow::paint(s);
             }
+        }
+        return 0;
+    }
+    if msg == WM_QUICK_BROWSE && !ptr.is_null() {
+        {
+            let s = &mut *ptr;
+            if s.modal_dialog_open || s.smoke || !s.quick_add_mode {
+                return 0;
+            }
+            s.modal_dialog_open = true;
+        }
+        let picked = open_quick_browse_dialog(hwnd);
+        {
+            let s = &mut *ptr;
+            s.modal_dialog_open = false;
+            if s.quick_add_mode {
+                if let Some(path) = picked {
+                    s.apply_quick_browse_path(&path);
+                }
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         return 0;
     }
@@ -9122,6 +9252,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             && !s.quick_editing
                             && !s.quick_add_mode
                             && !s.menu_active
+                            && !s.modal_dialog_open
                             && s.shelf_alert.is_none()
                         {
                             s.expanded = false;
@@ -9721,6 +9852,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 if !s.smoke
                     && !s.menu_active
+                    && !s.modal_dialog_open
                     && s.shelf_alert.is_none()
                     && !s.todo_editing
                     && !s.cal_editing
@@ -10504,6 +10636,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x0008 => {
+                if s.modal_dialog_open {
+                    return 0;
+                }
                 if s.dragging_input().is_some() {
                     ReleaseCapture();
                 }
@@ -11324,8 +11459,13 @@ mod tests {
             assert_eq!(text, "a中z");
             editor.move_to(text, 0, false);
             editor.move_to(text, text.len(), true);
-            editor.replace(text, &"x".repeat(150));
-            assert_eq!(text.len(), if id == 1 { 100 } else { 80 });
+            editor.replace(text, &"x".repeat(600));
+            let expected = match id {
+                1 => 100,
+                4 => QUICK_CMD_LIMIT,
+                _ => 80,
+            };
+            assert_eq!(text.len(), expected);
         }
         assert!(s.todo_input.is_empty());
     }
@@ -11556,7 +11696,7 @@ mod tests {
             todos: Vec::new(),
             todo_input: String::new(),
             todo_editor: Default::default(),
-            input_editors: [100, 80, 80, 80].map(todo_input::Editor::with_limit),
+            input_editors: [100, 80, 80, QUICK_CMD_LIMIT].map(todo_input::Editor::with_limit),
             todo_editing: false,
             todo_scroll: 0,
             quick_items: tasks::default_quick_items(),
@@ -12473,5 +12613,96 @@ mod tests {
         assert!(!s.quick_add_mode);
         assert_eq!(s.quick_add_t, 0.);
         assert_eq!(s.quick_add_tv, 0.);
+    }
+
+    #[test]
+    fn quick_browse_fills_long_path_auto_names_and_preserves_existing_name() {
+        let mut s = create_test_state();
+        s.active_tab = TAB_QUICK;
+        assert_ne!(s.quick_hit(QUICK_BROWSE_X + 10., 210.), 6014);
+        s.quick_add_mode = true;
+        assert_eq!(s.quick_hit(QUICK_BROWSE_X + 10., 210.), 6014);
+
+        let long_path = r"C:\Users\tester\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Discord Inc\VeryLongFolderName\Discord.lnk";
+        assert!(long_path.len() > 100);
+        s.apply_quick_browse_path(long_path);
+        assert_eq!(s.quick_cmd_input, long_path);
+        assert_eq!(s.input_editors[3].caret, long_path.len());
+        assert_eq!(s.quick_name_input, "Discord");
+        assert_eq!(s.input_editors[2].caret, "Discord".len());
+
+        // Preserves existing custom name when picking another executable.
+        s.quick_name_input = "My App".into();
+        s.apply_quick_browse_path(r"C:\Program Files\Example\app.exe");
+        assert_eq!(s.quick_cmd_input, r"C:\Program Files\Example\app.exe");
+        assert_eq!(s.quick_name_input, "My App");
+
+        // Whitespace-only or control-only paths are no-ops.
+        s.apply_quick_browse_path("   ");
+        assert_eq!(s.quick_cmd_input, r"C:\Program Files\Example\app.exe");
+        assert_eq!(s.quick_name_input, "My App");
+
+        // Whitespace-only name is treated as empty and replaced with the file stem.
+        s.quick_name_input = "   ".into();
+        s.apply_quick_browse_path(r"C:\Tools\Code.exe");
+        assert_eq!(s.quick_cmd_input, r"C:\Tools\Code.exe");
+        assert_eq!(s.quick_name_input, "Code");
+
+        // Paths longer than QUICK_CMD_LIMIT cap cleanly at QUICK_CMD_LIMIT.
+        let huge = format!(r"C:\{}\tool.exe", "a".repeat(600));
+        s.apply_quick_browse_path(&huge);
+        assert_eq!(s.quick_cmd_input.chars().count(), QUICK_CMD_LIMIT);
+    }
+
+    #[test]
+    fn modal_dialog_open_preserves_quick_add_mode_on_killfocus() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                QUICK_W as i32,
+                QUICK_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+
+            let mut s = create_test_state();
+            s.smoke = false;
+            s.expanded = true;
+            s.active_tab = TAB_QUICK;
+            s.quick_add_mode = true;
+            s.modal_dialog_open = true;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            procedure(hwnd, 0x0008, 0, 0);
+            assert!(s.quick_add_mode);
+            assert!(s.expanded);
+
+            procedure(hwnd, 0x2a3, 0, 0);
+            assert!(s.quick_add_mode);
+            assert!(s.expanded);
+
+            // Smoke mode skips opening any real OS dialog on WM_QUICK_BROWSE.
+            s.smoke = true;
+            s.modal_dialog_open = false;
+            procedure(hwnd, WM_QUICK_BROWSE, 0, 0);
+            assert!(!s.modal_dialog_open);
+            assert!(s.quick_add_mode);
+
+            // Without modal_dialog_open, WM_KILLFOCUS closes quick_add_mode as usual.
+            procedure(hwnd, 0x0008, 0, 0);
+            assert!(!s.quick_add_mode);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
     }
 }
