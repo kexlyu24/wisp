@@ -178,6 +178,7 @@ extern "system" {
     ) -> i32;
     fn DestroyMenu(menu: Handle) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn GetForegroundWindow() -> Hwnd;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn ChangeWindowMessageFilter(msg: u32, action: u32) -> i32;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
@@ -277,6 +278,7 @@ extern "system" {
         effect: *mut u32,
     ) -> i32;
     fn ILFree(pidl: *mut c_void);
+    fn SHQueryUserNotificationState(state: *mut u32) -> i32;
 }
 #[repr(C)]
 struct OpenFileNameW {
@@ -1228,6 +1230,8 @@ struct State {
     cover_checked: std::time::Instant,
     cover_switched: std::time::Instant,
     cover_w: f64,
+    fullscreen_mode: FullscreenMode,
+    fullscreen_checked: Option<std::time::Instant>,
     deep_idle_ticks: u32,
 }
 impl State {
@@ -1544,6 +1548,8 @@ impl State {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            fullscreen_mode: FullscreenMode::None,
+            fullscreen_checked: None,
             deep_idle_ticks: 0,
             settings: loaded_settings,
             main_hwnd: hwnd,
@@ -1620,10 +1626,123 @@ impl State {
         (1. - self.notice_t.clamp(0., 1.) * 2.5).clamp(0., 1.)
             * (1. - self.mini_t.clamp(0., 1.) * 2.5).clamp(0., 1.)
     }
+    /// Collapses transient UI, drags, and typing state when entering fullscreen game mode.
+    fn collapse_for_fullscreen(&mut self) {
+        if self.quick_drag.take().is_some()
+            || self.vol_drag
+            || self.is_dragging
+            || self.drag_source.is_some()
+            || self.dragging_input().is_some()
+        {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+        self.expanded = false;
+        self.notice_hover = false;
+        self.hover = -1;
+        self.pressed = -1;
+        self.shelf_hover = -1;
+        self.shelf_remove_hover = -1;
+        self.tab_hover = -1;
+        self.add_button_hover = false;
+        self.breadcrumb_hover = false;
+        self.drag_source = None;
+        self.drag_target = None;
+        self.is_dragging = false;
+        self.ole_drag_target = None;
+        self.vol_drag = false;
+        self.quick_drag_hover = None;
+        self.quick_settling = None;
+        self.reset_quick_drag_scroll();
+        self.todo_editing = false;
+        self.cal_editing = false;
+        self.quick_editing = false;
+        self.quick_add_mode = false;
+        self.alert_until = None;
+        self.todo_editor.end_interaction();
+        self.end_input_drag();
+    }
+    /// Transitions Wisp between normal desktop mode, Borderless click-through HUD mode,
+    /// and Exclusive fullscreen hidden mode (`SW_HIDE`).
+    unsafe fn apply_fullscreen_mode(&mut self, hwnd: Hwnd, next: FullscreenMode) {
+        let prev = self.fullscreen_mode;
+        if prev == next {
+            return;
+        }
+        self.fullscreen_mode = next;
+        match next {
+            FullscreenMode::Exclusive => {
+                self.collapse_for_fullscreen();
+                self.progress = 0.;
+                self.velocity = 0.;
+                self.notice = None;
+                self.notice_until = None;
+                self.notice_hover = false;
+                self.notice_t = 0.;
+                self.notice_v = 0.;
+                self.notices.clear();
+                self.covered = false;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                self.mini_t = 0.;
+                self.mini_v = 0.;
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_icon(None);
+                }
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, 0);
+                }
+            }
+            FullscreenMode::Borderless => {
+                self.collapse_for_fullscreen();
+                self.covered = false;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                if !hwnd.is_null() {
+                    set_click_through(hwnd, true);
+                    self.layout(hwnd);
+                    if prev == FullscreenMode::Exclusive {
+                        ShowWindow(hwnd, 4);
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            FullscreenMode::None => {
+                if !hwnd.is_null() {
+                    set_click_through(hwnd, false);
+                    if prev == FullscreenMode::Exclusive {
+                        self.layout(hwnd);
+                        ShowWindow(hwnd, 4);
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+        }
+    }
+    /// Polls primary-monitor fullscreen state every 250 ms so Exclusive fullscreen games hide Wisp
+    /// completely and Windowed/Borderless fullscreen games keep Wisp visible as a click-through HUD.
+    unsafe fn update_fullscreen(&mut self, hwnd: Hwnd, now: std::time::Instant) {
+        if self.smoke || self.modal_dialog_open || self.menu_active {
+            return;
+        }
+        let due = self.fullscreen_checked.map_or(true, |t| {
+            now.duration_since(t) >= std::time::Duration::from_millis(250)
+        });
+        if !due {
+            return;
+        }
+        self.fullscreen_checked = Some(now);
+        let next = detect_fullscreen_mode(hwnd, self.settings_win.hwnd());
+        self.apply_fullscreen_mode(hwnd, next);
+    }
     /// Checks a few times a second whether the closed notch would cover another window (say, a maximized
     /// browser's tabs). A change must be seen twice in a row, so windows passing by don't make it flicker.
     unsafe fn update_cover(&mut self, hwnd: Hwnd, now: std::time::Instant) {
-        if self.smoke || !self.settings.minimal_when_covering {
+        if self.smoke
+            || !self.settings.minimal_when_covering
+            || self.fullscreen_mode != FullscreenMode::None
+        {
             self.covered = false;
             return;
         }
@@ -3496,14 +3615,19 @@ impl State {
                     self.notif_shift_v = 0.0;
                     self.notif_shift_idx = 1;
                 }
-                self.notices.push_back(notice);
-                if self.notices.len() > 4 {
-                    self.notices.pop_front();
+                if self.fullscreen_mode != FullscreenMode::Exclusive {
+                    self.notices.push_back(notice);
+                    if self.notices.len() > 4 {
+                        self.notices.pop_front();
+                    }
                 }
             }
-            if received {
+            if received && self.fullscreen_mode != FullscreenMode::Exclusive {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
+        }
+        if self.fullscreen_mode == FullscreenMode::Exclusive {
+            return;
         }
         if let Some(until) = self.notice_until {
             if self.expanded || (now >= until && !self.notice_hover) {
@@ -3718,8 +3842,11 @@ impl State {
     /// without CAPTUREBLT skips layered windows.
     unsafe fn update_backdrop(&mut self) {
         let style = self.settings.bg_style;
-        let wanted =
-            !self.smoke && self.progress > 0.001 && style <= 2 && self.settings.bg_opacity < 100;
+        let wanted = !self.smoke
+            && self.fullscreen_mode == FullscreenMode::None
+            && self.progress > 0.001
+            && style <= 2
+            && self.settings.bg_opacity < 100;
         use std::sync::atomic::Ordering;
         if !wanted {
             if let Ok(mut b) = self.backdrop.lock() {
@@ -4015,28 +4142,33 @@ impl State {
         self.ole_drag_target = None;
         if added || !paths.is_empty() {
             self.active_tab = TAB_SHELF;
-            if !self.expanded {
+            if !self.expanded && self.fullscreen_mode == FullscreenMode::None {
                 self.expanded = true;
                 unsafe {
                     self.layout(hwnd);
                 }
             }
-            unsafe {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+            if self.fullscreen_mode != FullscreenMode::Exclusive {
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
             }
         }
     }
     unsafe fn layout(&self, hwnd: Hwnd) {
+        if self.fullscreen_mode == FullscreenMode::Exclusive {
+            return;
+        }
         let w = self.px(self.panel_w_now());
         let h = self.px(self.panel_h_now());
         SetWindowPos(
             hwnd,
-            -1isize as Hwnd,
+            null_mut(),
             (GetSystemMetrics(0) - w) / 2,
             0,
             w,
             h,
-            0x10,
+            0x10 | 0x04,
         );
     }
 }
@@ -9487,12 +9619,23 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 .store(PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
         }
         match msg {
+            0x0021 => return 3,
             0x14 => return 1,
             0x0f => {
+                if s.fullscreen_mode == FullscreenMode::Exclusive {
+                    let mut ps: Paint = std::mem::zeroed();
+                    BeginPaint(hwnd, &mut ps);
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
                 paint(hwnd, s);
                 return 0;
             }
             0x8001 => {
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(s.last_frame).as_secs_f64();
+                s.last_frame = now;
+                s.update_fullscreen(hwnd, now);
                 let web_result = s.web_drop_rx.as_ref().and_then(|rx| match rx.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -9516,14 +9659,19 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             s.shelf_alert = Some(format!("Image download failed: {e}"));
                         }
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
-                if s.shelf_alert.is_some() && !s.expanded {
+                if s.shelf_alert.is_some()
+                    && !s.expanded
+                    && s.fullscreen_mode == FullscreenMode::None
+                {
                     s.expanded = true;
                     s.layout(hwnd);
                 }
                 let updater_changed = s.updater.poll();
-                if updater_changed {
+                if updater_changed && s.fullscreen_mode != FullscreenMode::Exclusive {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 s.ticks += 1;
@@ -9560,7 +9708,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             }
                         }
                         s.request_lyrics();
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 }
                 let replies: Vec<lyrics::Reply> = s
@@ -9573,7 +9723,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.lyrics = reply.status;
                         s.reset_lyric_manual();
                         s.lyric_heights.borrow_mut().clear();
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 }
                 if !s.smoke
@@ -9594,7 +9746,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     if level != s.vol_level || muted != s.vol_muted {
                         s.vol_level = level;
                         s.vol_muted = muted;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 } else if (!s.expanded || s.active_tab != TAB_MUSIC) && !s.volume.app().is_empty() {
                     s.volume.disconnect();
@@ -9628,13 +9782,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.shelf_saved = data;
                     }
                 }
-                let now = std::time::Instant::now();
-                let dt = now.duration_since(s.last_frame).as_secs_f64();
-                s.last_frame = now;
                 if s.pomo.tick(now) {
                     // Like a Live Activity alert: chime, open on the timer page, close again after a few seconds.
                     MessageBeep(0x40);
-                    if !s.smoke {
+                    if !s.smoke && s.fullscreen_mode == FullscreenMode::None {
                         s.active_tab = TAB_POMO;
                         if !s.expanded {
                             s.expanded = true;
@@ -9642,7 +9793,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         }
                         s.alert_until = Some(now + std::time::Duration::from_secs(5));
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 if let Some(until) = s.alert_until {
                     if now >= until {
@@ -9669,10 +9822,13 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let pomo_sec = s.pomo.remaining(now).ceil() as i64;
                 if pomo_sec != s.last_pomo_sec {
                     s.last_pomo_sec = pomo_sec;
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 if (s.todo_editing || s.cal_editing || s.quick_editing || s.quick_add_mode)
                     && s.ticks % 15 == 0
+                    && s.fullscreen_mode != FullscreenMode::Exclusive
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -9702,7 +9858,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.clyric_t != prev_ct
                     || s.notice_t != prev_nt
                     || s.mini_t != prev_mini;
-                if animating {
+                if animating && s.fullscreen_mode != FullscreenMode::Exclusive {
                     if resized {
                         s.layout(hwnd);
                     }
@@ -9717,24 +9873,34 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 // How fast the frame thread runs next (see the thread in main): vsync-locked while the notch
                 // itself moves, a cheaper timer at the display rate while only the waveform or a lyric line
                 // moves (or the panel is open), and ~10 ticks a second when nothing does.
-                let motion = s.smoke
-                    || resized
-                    || settings_sw_moving
-                    || s.header_hover_moving
-                    || s.tab_t != prev_tab
-                    || s.lyrics_t != prev_lt
-                    || s.is_dragging
-                    || s.dragging_out
-                    || s.quick_drag.is_some_and(|d| d.active)
-                    || s.quick_settling.is_some();
-                let ambient = animating
-                    || s.expanded
-                    || s.media.playing
-                    || s.notice.is_some()
-                    || !s.notices.is_empty()
-                    || s.alert_until.is_some()
-                    || s.lyric_manual_until.is_some()
-                    || (s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading);
+                let exclusive_hidden = s.fullscreen_mode == FullscreenMode::Exclusive;
+                let motion = if exclusive_hidden {
+                    settings_sw_moving
+                } else {
+                    s.smoke
+                        || resized
+                        || settings_sw_moving
+                        || s.header_hover_moving
+                        || s.tab_t != prev_tab
+                        || s.lyrics_t != prev_lt
+                        || s.is_dragging
+                        || s.dragging_out
+                        || s.quick_drag.is_some_and(|d| d.active)
+                        || s.quick_settling.is_some()
+                };
+                let ambient = if exclusive_hidden {
+                    s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading
+                } else {
+                    animating
+                        || s.expanded
+                        || s.media.playing
+                        || s.notice.is_some()
+                        || !s.notices.is_empty()
+                        || s.alert_until.is_some()
+                        || s.lyric_manual_until.is_some()
+                        || (s.settings_win.is_open()
+                            && s.updater.phase == updater::Phase::Downloading)
+                };
                 let pace_target = if motion {
                     PACE_MOTION
                 } else if ambient {
@@ -9777,12 +9943,15 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 if minute_changed {
                     s.last_minute = now_time.minute;
                 }
-                if (!s.expanded && (s.media.playing || s.play_progress > 0.) && !s.reduced_motion)
-                    || (s.expanded
-                        && s.active_tab == TAB_MUSIC
-                        && (s.media.playing || s.lyrics_on)
+                if s.fullscreen_mode != FullscreenMode::Exclusive
+                    && ((!s.expanded
+                        && (s.media.playing || s.play_progress > 0.)
                         && !s.reduced_motion)
-                    || (!s.expanded && !s.media.playing && minute_changed)
+                        || (s.expanded
+                            && s.active_tab == TAB_MUSIC
+                            && (s.media.playing || s.lyrics_on)
+                            && !s.reduced_motion)
+                        || (!s.expanded && !s.media.playing && minute_changed))
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -9856,7 +10025,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         return 0;
                     }
                 }
-                UpdateWindow(hwnd);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    UpdateWindow(hwnd);
+                }
                 return 0;
             }
             0x200 => {
@@ -9886,7 +10057,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.notice_hover = true;
                     return 0;
                 }
-                if !s.smoke && !s.expanded && s.settings.open_on_hover {
+                if !s.smoke
+                    && !s.expanded
+                    && s.settings.open_on_hover
+                    && s.fullscreen_mode == FullscreenMode::None
+                {
                     s.expanded = true;
                     s.layout(hwnd);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -10355,7 +10530,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
-                if s.notice_shown() {
+                if s.notice_shown() && s.fullscreen_mode == FullscreenMode::None {
                     s.open_notice(hwnd);
                     return 0;
                 }
@@ -10501,7 +10676,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             _ => {}
                         }
                     }
-                    if !s.expanded {
+                    if !s.expanded && s.fullscreen_mode == FullscreenMode::None {
                         s.expanded = true;
                         s.layout(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -10635,7 +10810,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x205 => {
-                if s.notice_shown() {
+                if s.notice_shown() && s.fullscreen_mode == FullscreenMode::None {
                     s.notice_until = None;
                     s.notice_hover = false;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -10882,7 +11057,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x8004 => {
-                if s.dragging_out {
+                if s.dragging_out || s.fullscreen_mode != FullscreenMode::None {
                     return 0;
                 }
                 s.expanded = true;
@@ -10909,7 +11084,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 s.is_dragging = false;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8006 => {
@@ -10918,11 +11095,15 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 let paths = &*(w as *const Vec<String>);
                 s.add_shelf_items(paths, hwnd);
-                s.expanded = true;
+                if s.fullscreen_mode == FullscreenMode::None {
+                    s.expanded = true;
+                }
                 s.active_tab = TAB_SHELF;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8008 => {
@@ -10945,15 +11126,19 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     diagnostics::log("WARN","shelf","Browser image drop rejected: no supported HTTPS image source; format details recorded during extraction");
                     s.shelf_alert=Some("This content is not supported. Wisp could not find a direct HTTPS image source. Browser-local or login-protected images may not be accessible.".into());
                 }
-                s.expanded = true;
+                if s.fullscreen_mode == FullscreenMode::None {
+                    s.expanded = true;
+                }
                 s.active_tab = TAB_SHELF;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8007 => {
-                if s.dragging_out {
+                if s.dragging_out || s.fullscreen_mode != FullscreenMode::None {
                     return 0;
                 }
                 let screen_x = w as i32;
@@ -11228,6 +11413,8 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x7e | 0x2e0 => {
+                s.fullscreen_checked = None;
+                s.update_fullscreen(hwnd, std::time::Instant::now());
                 s.layout(hwnd);
                 return 0;
             }
@@ -11265,8 +11452,77 @@ extern "system" {
     fn IsIconic(hwnd: Hwnd) -> i32;
     fn GetClassNameW(hwnd: Hwnd, name: *mut u16, count: i32) -> i32;
 }
-/// Windows hidden by DWM (other virtual desktops, suspended Store apps) still report as visible.
-unsafe fn cloaked(hwnd: Hwnd) -> bool {
+/// Fullscreen state of the active foreground window on the primary display.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FullscreenMode {
+    /// Normal desktop or maximized window: notch is visible and interactive.
+    None,
+    /// Borderless / windowed-fullscreen game or fullscreen browser video on primary display:
+    /// notch stays visible as a passive click-through HUD (`WS_EX_TRANSPARENT`).
+    Borderless,
+    /// Exclusive Direct3D fullscreen (or DXGI topmost fullscreen) on primary display:
+    /// notch hides completely (`SW_HIDE`) with zero paint, layout, or screen capture work.
+    Exclusive,
+}
+struct ForegroundInfo {
+    quns: u32,
+    is_own: bool,
+    is_desktop_or_shell: bool,
+    visible_and_unminimized: bool,
+    rect: Rect,
+    screen_w: i32,
+    screen_h: i32,
+    style: u32,
+    ex_style: u32,
+}
+fn is_desktop_or_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+fn classify_fullscreen_mode(info: &ForegroundInfo) -> FullscreenMode {
+    const QUNS_BUSY: u32 = 2;
+    const QUNS_RUNNING_D3D_FULL_SCREEN: u32 = 3;
+    const QUNS_PRESENTATION_MODE: u32 = 4;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+
+    if info.is_own || info.is_desktop_or_shell || !info.visible_and_unminimized {
+        return FullscreenMode::None;
+    }
+    if info.screen_w <= 0 || info.screen_h <= 0 {
+        return FullscreenMode::None;
+    }
+    let r = info.rect;
+    if r.right <= r.left || r.bottom <= r.top {
+        return FullscreenMode::None;
+    }
+    let cx = r.left + (r.right - r.left) / 2;
+    let cy = r.top + (r.bottom - r.top) / 2;
+    let on_primary = (0..info.screen_w).contains(&cx) && (0..info.screen_h).contains(&cy);
+    if !on_primary {
+        return FullscreenMode::None;
+    }
+    if info.quns == QUNS_RUNNING_D3D_FULL_SCREEN {
+        return FullscreenMode::Exclusive;
+    }
+    let covers_primary =
+        r.left <= 0 && r.top <= 0 && r.right >= info.screen_w && r.bottom >= info.screen_h;
+    if !covers_primary {
+        return FullscreenMode::None;
+    }
+    let has_caption = (info.style & WS_CAPTION) == WS_CAPTION;
+    let is_topmost = (info.ex_style & WS_EX_TOPMOST) != 0;
+    if !has_caption && is_topmost {
+        return FullscreenMode::Exclusive;
+    }
+    if !has_caption || info.quns == QUNS_BUSY || info.quns == QUNS_PRESENTATION_MODE {
+        return FullscreenMode::Borderless;
+    }
+    FullscreenMode::None
+}
+unsafe fn dwm_get_window_attribute(hwnd: Hwnd, attr: u32, out: *mut c_void, size: u32) -> bool {
     static GET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| unsafe {
         let module = LoadLibraryW(wide("dwmapi.dll").as_ptr());
         if module.is_null() {
@@ -11280,8 +11536,65 @@ unsafe fn cloaked(hwnd: Hwnd) -> bool {
     }
     let get: unsafe extern "system" fn(Hwnd, u32, *mut c_void, u32) -> i32 =
         std::mem::transmute(*GET);
+    get(hwnd, attr, out, size) == 0
+}
+/// Visible screen bounds without invisible DWM resize borders; falls back to `GetWindowRect`.
+unsafe fn visible_window_rect(hwnd: Hwnd) -> Rect {
+    let mut r = Rect::default();
+    if dwm_get_window_attribute(
+        hwnd,
+        9,
+        (&mut r as *mut Rect).cast(),
+        size_of::<Rect>() as u32,
+    ) {
+        return r;
+    }
+    GetWindowRect(hwnd, &mut r);
+    r
+}
+/// Windows hidden by DWM (other virtual desktops, suspended Store apps) still report as visible.
+unsafe fn cloaked(hwnd: Hwnd) -> bool {
     let mut value = 0u32;
-    get(hwnd, 14, (&mut value as *mut u32).cast(), 4) == 0 && value != 0
+    dwm_get_window_attribute(hwnd, 14, (&mut value as *mut u32).cast(), 4) && value != 0
+}
+unsafe fn detect_fullscreen_mode(own: Hwnd, settings_hwnd: Hwnd) -> FullscreenMode {
+    let mut quns = 0u32;
+    if SHQueryUserNotificationState(&mut quns) != 0 {
+        quns = 0;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_null() {
+        return if quns == 3 {
+            FullscreenMode::Exclusive
+        } else {
+            FullscreenMode::None
+        };
+    }
+    let is_own = fg == own || (!settings_hwnd.is_null() && fg == settings_hwnd);
+    let visible_and_unminimized = IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 && !cloaked(fg);
+    let mut name = [0u16; 64];
+    let len = GetClassNameW(fg, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+    let class = String::from_utf16_lossy(&name[..len]);
+    let info = ForegroundInfo {
+        quns,
+        is_own,
+        is_desktop_or_shell: is_desktop_or_shell_class(&class),
+        visible_and_unminimized,
+        rect: visible_window_rect(fg),
+        screen_w: GetSystemMetrics(0),
+        screen_h: GetSystemMetrics(1),
+        style: GetWindowLongPtrW(fg, -16) as u32,
+        ex_style: GetWindowLongPtrW(fg, -20) as u32,
+    };
+    classify_fullscreen_mode(&info)
+}
+unsafe fn set_click_through(hwnd: Hwnd, enable: bool) {
+    let ex = GetWindowLongPtrW(hwnd, -20) as u32;
+    let next = if enable { ex | 0x20 } else { ex & !0x20 };
+    if next != ex {
+        SetWindowLongPtrW(hwnd, -20, next as isize);
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, 0x0037);
+    }
 }
 /// True when the topmost real window under `footprint` (screen pixels) is an app window rather than
 /// the desktop: something would sit behind the closed notch. Click-through overlays are ignored.
@@ -11567,7 +11880,7 @@ fn main() {
             return;
         }
         let hwnd = CreateWindowExW(
-            0x80000 | 0x80 | 0x8,
+            0x0800_0000 | 0x80000 | 0x80 | 0x8,
             class.as_ptr(),
             wide("Wisp").as_ptr(),
             0x80000000,
@@ -11606,8 +11919,11 @@ fn main() {
         state.apply_settings();
         state.snap_switches();
         SetWindowLongPtrW(hwnd, -21, (&mut *state) as *mut State as isize);
-        state.layout(hwnd);
-        ShowWindow(hwnd, 4);
+        state.update_fullscreen(hwnd, std::time::Instant::now());
+        if state.fullscreen_mode != FullscreenMode::Exclusive {
+            state.layout(hwnd);
+            ShowWindow(hwnd, 4);
+        }
         updater::health_ready();
         diagnostics::info("app", "Native window initialized successfully");
         let running = state.running.clone();
@@ -12301,6 +12617,8 @@ mod tests {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            fullscreen_mode: FullscreenMode::None,
+            fullscreen_checked: None,
             deep_idle_ticks: 0,
             settings: settings::Settings::default(),
             main_hwnd: null_mut(),
@@ -13640,6 +13958,285 @@ mod tests {
             procedure(hwnd, 0x2a3, 0, 0);
             assert!(s.expanded);
             assert_eq!(s.tab_hover, -1);
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn fullscreen_mode_classifies_exclusive_borderless_maximized_and_secondary_monitors() {
+        const WS_CAPTION: u32 = 0x00C0_0000;
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let base = |rect: Rect, style: u32, ex_style: u32, quns: u32| ForegroundInfo {
+            quns,
+            is_own: false,
+            is_desktop_or_shell: false,
+            visible_and_unminimized: true,
+            rect,
+            screen_w: 1920,
+            screen_h: 1080,
+            style,
+            ex_style,
+        };
+
+        // Normal desktop window.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 100,
+                    top: 100,
+                    right: 1100,
+                    bottom: 800,
+                },
+                WS_CAPTION,
+                0,
+                5,
+            )),
+            FullscreenMode::None
+        );
+        // Normal maximized window with taskbar visible.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                },
+                WS_CAPTION,
+                0,
+                5,
+            )),
+            FullscreenMode::None
+        );
+        // Maximized app covering full monitor with auto-hide taskbar still has WS_CAPTION.
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, WS_CAPTION, 0, 5)),
+            FullscreenMode::None
+        );
+        // Exclusive Direct3D fullscreen (16:9 native).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 3)),
+            FullscreenMode::Exclusive
+        );
+        // Exclusive Direct3D fullscreen at 4:3 stretched resolution (e.g. Valorant 1280x960).
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1280,
+                    bottom: 960,
+                },
+                0,
+                0,
+                3,
+            )),
+            FullscreenMode::Exclusive
+        );
+        // DXGI / FSO borderless topmost fullscreen (QUNS_BUSY = 2, !WS_CAPTION, WS_EX_TOPMOST).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, WS_EX_TOPMOST, 2)),
+            FullscreenMode::Exclusive
+        );
+        // Windowed Fullscreen game (borderless, non-topmost).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 5)),
+            FullscreenMode::Borderless
+        );
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 2)),
+            FullscreenMode::Borderless
+        );
+        // Presentation mode covering primary display.
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, WS_CAPTION, 0, 4)),
+            FullscreenMode::Borderless
+        );
+        // Fullscreen game on secondary monitor (right or left of primary) stays None.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 1920,
+                    top: 0,
+                    right: 3840,
+                    bottom: 1080,
+                },
+                0,
+                WS_EX_TOPMOST,
+                3,
+            )),
+            FullscreenMode::None
+        );
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: -1920,
+                    top: 0,
+                    right: 0,
+                    bottom: 1080,
+                },
+                0,
+                0,
+                3,
+            )),
+            FullscreenMode::None
+        );
+        // Desktop / shell classes, own window, minimized/cloaked, and degenerate rects stay None.
+        assert!(is_desktop_or_shell_class("Progman"));
+        assert!(is_desktop_or_shell_class("WorkerW"));
+        assert!(is_desktop_or_shell_class("Shell_TrayWnd"));
+        assert!(is_desktop_or_shell_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_desktop_or_shell_class("UnrealWindow"));
+
+        let mut shell = base(full, 0, WS_EX_TOPMOST, 3);
+        shell.is_desktop_or_shell = true;
+        assert_eq!(classify_fullscreen_mode(&shell), FullscreenMode::None);
+
+        let mut own = base(full, 0, WS_EX_TOPMOST, 3);
+        own.is_own = true;
+        assert_eq!(classify_fullscreen_mode(&own), FullscreenMode::None);
+
+        let mut hidden = base(full, 0, WS_EX_TOPMOST, 3);
+        hidden.visible_and_unminimized = false;
+        assert_eq!(classify_fullscreen_mode(&hidden), FullscreenMode::None);
+
+        assert_eq!(
+            classify_fullscreen_mode(&base(Rect::default(), 0, 0, 3)),
+            FullscreenMode::None
+        );
+    }
+
+    #[test]
+    fn mouse_activate_never_steals_focus_and_fullscreen_mode_transitions_cleanly() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0x0800_0000 | 0x80,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                COL_W as i32,
+                COL_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, 4);
+
+            let mut s = create_test_state();
+            s.smoke = false;
+            s.settings.open_on_hover = true;
+            s.settings.notifications = true;
+            s.expanded = true;
+            s.progress = 1.0;
+            s.covered = true;
+            s.notice_hover = true;
+            s.quick_add_mode = true;
+            s.todo_editing = true;
+            s.hover = 3;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            // WM_MOUSEACTIVATE (0x0021) must always return MA_NOACTIVATE (3).
+            assert_eq!(procedure(hwnd, 0x0021, 0, 0), 3);
+
+            // update_fullscreen skips polling while modal_dialog_open, menu_active, or smoke is active.
+            let now = std::time::Instant::now();
+            s.modal_dialog_open = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.modal_dialog_open = false;
+            s.menu_active = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.menu_active = false;
+            s.smoke = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.smoke = false;
+
+            // None -> Borderless: collapses UI, clears covered/notice_hover, enables WS_EX_TRANSPARENT, stays visible.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
+            assert_eq!(s.fullscreen_mode, FullscreenMode::Borderless);
+            assert!(!s.expanded);
+            assert!(!s.covered);
+            assert!(!s.notice_hover);
+            assert!(!s.quick_add_mode);
+            assert!(!s.todo_editing);
+            assert_eq!(s.hover, -1);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            // Hover, header click-up, and OLE drag-enter must not expand while in Borderless HUD mode.
+            procedure(hwnd, 0x200, 0, (10 << 16) | 10);
+            assert!(!s.expanded);
+            procedure(hwnd, 0x202, 0, (10 << 16) | 10);
+            assert!(!s.expanded);
+            procedure(hwnd, 0x8004, 0, 0);
+            assert!(!s.expanded);
+
+            // Borderless -> Exclusive: hides window, snaps progress/mini/notice, skips WM_PAINT body.
+            let sample_notice = notify::Notice {
+                aumid: "App.Test".into(),
+                app: "TestApp".into(),
+                title: "Ping".into(),
+                body: "Hello".into(),
+                icon: None,
+                picture: false,
+                circle: false,
+                arrival: 1,
+            };
+            s.notice = Some(sample_notice.clone());
+            s.notices.push_back(sample_notice.clone());
+            s.mini_t = 0.5;
+            s.progress = 0.8;
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Exclusive);
+            assert_eq!(s.fullscreen_mode, FullscreenMode::Exclusive);
+            assert_eq!(s.progress, 0.);
+            assert_eq!(s.mini_t, 0.);
+            assert!(s.notice.is_none());
+            assert!(s.notices.is_empty());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            // WM_PAINT must validate without invoking paint() (renderer is None in test state).
+            assert_eq!(procedure(hwnd, 0x0f, 0, 0), 0);
+
+            // Incoming notifications during Exclusive still log to Notification Center history, no popup.
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.notify_rx = Some(rx);
+            tx.send(sample_notice).unwrap();
+            s.update_notices(hwnd, std::time::Instant::now());
+            assert_eq!(s.notif_history.len(), 1);
+            assert!(s.notif_unread);
+            assert!(s.notice.is_none());
+            assert!(s.notices.is_empty());
+
+            // Exclusive -> Borderless: restores visibility with WS_EX_TRANSPARENT active.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+
+            // Borderless -> None: strips WS_EX_TRANSPARENT immediately, remains visible.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            // None -> Exclusive -> None: hides and restores cleanly without click-through stuck.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Exclusive);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);
         }
