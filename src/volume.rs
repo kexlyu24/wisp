@@ -562,6 +562,49 @@ impl AudioSessionVolumeAdapter {
     }
 }
 
+fn apply_audio_session_volume<S>(
+    sessions: &[S],
+    value: f32,
+    cached_level: &AtomicU32,
+    cached_muted: &AtomicBool,
+    is_connected: &AtomicBool,
+    last_unmuted: &Mutex<f32>,
+    mut set_master: impl FnMut(&S, f32) -> bool,
+    mut set_mute: impl FnMut(&S, bool) -> bool,
+) -> bool {
+    let level = normalize_volume(value);
+    if sessions.is_empty() {
+        is_connected.store(false, Ordering::Relaxed);
+        return false;
+    }
+    let should_unmute = level > 0.;
+    let mut any_ok = false;
+    let mut unmuted_ok = false;
+    for vol in sessions {
+        if set_master(vol, level) {
+            any_ok = true;
+            if should_unmute && set_mute(vol, false) {
+                unmuted_ok = true;
+            }
+        }
+    }
+    if any_ok {
+        cached_level.store(f32::to_bits(level), Ordering::Relaxed);
+        is_connected.store(true, Ordering::Relaxed);
+        if unmuted_ok {
+            cached_muted.store(false, Ordering::Relaxed);
+        }
+        if level > 0.005 {
+            if let Ok(mut u) = last_unmuted.lock() {
+                *u = level;
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
 impl VolumeAdapter for AudioSessionVolumeAdapter {
     fn is_available(&self) -> bool {
         if self.is_connected.load(Ordering::Relaxed) {
@@ -588,37 +631,23 @@ impl VolumeAdapter for AudioSessionVolumeAdapter {
     }
 
     fn set_volume(&mut self, value: f32) -> bool {
-        let level = normalize_volume(value);
         let sessions = find_app_audio_sessions(self.target_exe);
-        if sessions.is_empty() {
-            self.is_connected.store(false, Ordering::Relaxed);
-            return false;
-        }
-        let mut any_ok = false;
-        for vol in &sessions {
-            unsafe {
-                if vol.SetMasterVolume(level, std::ptr::null()).is_ok() {
-                    any_ok = true;
-                }
-            }
-        }
-        if any_ok {
-            self.cached_level
-                .store(f32::to_bits(level), Ordering::Relaxed);
-            self.is_connected.store(true, Ordering::Relaxed);
-            if level > 0.005 {
-                self.cached_muted.store(false, Ordering::Relaxed);
-                if let Ok(mut u) = self.last_unmuted.lock() {
-                    *u = level;
-                }
-            }
+        let ok = apply_audio_session_volume(
+            &sessions,
+            value,
+            &self.cached_level,
+            &self.cached_muted,
+            &self.is_connected,
+            &self.last_unmuted,
+            |vol, lvl| unsafe { vol.SetMasterVolume(lvl, std::ptr::null()).is_ok() },
+            |vol, muted| unsafe { vol.SetMute(BOOL::from(muted), std::ptr::null()).is_ok() },
+        );
+        if ok {
             if let Ok(mut last) = self.last_poll.lock() {
                 *last = Instant::now();
             }
-            true
-        } else {
-            false
         }
+        ok
     }
 
     fn get_muted(&self) -> Option<bool> {
@@ -1214,7 +1243,13 @@ mod tests {
                 println!("Chrome live muted: {:?}", chrome.get_muted());
                 assert_eq!(chrome.get_muted(), Some(true));
 
-                // Test Unmute
+                // Test Unmute via volume slider change
+                assert!(chrome.set_volume(0.35));
+                assert_eq!(chrome.get_muted(), Some(false));
+
+                // Test Mute + explicit Unmute
+                assert!(chrome.set_muted(true));
+                assert_eq!(chrome.get_muted(), Some(true));
                 assert!(chrome.set_muted(false));
                 println!("Chrome live unmuted: {:?}", chrome.get_muted());
                 assert_eq!(chrome.get_muted(), Some(false));
@@ -1280,5 +1315,149 @@ mod tests {
                 println!("Spotifast live restored volume: {:?}", adapter.get_volume());
             }
         }
+    }
+
+    #[test]
+    fn test_audio_session_set_volume_unmutes_sessions_when_nonzero() {
+        use std::cell::Cell;
+
+        struct FakeSession {
+            level: Cell<f32>,
+            muted: Cell<bool>,
+            allow_unmute: bool,
+        }
+
+        let sessions = [
+            FakeSession {
+                level: Cell::new(0.6),
+                muted: Cell::new(true),
+                allow_unmute: true,
+            },
+            FakeSession {
+                level: Cell::new(0.6),
+                muted: Cell::new(true),
+                allow_unmute: true,
+            },
+        ];
+        let cached_level = AtomicU32::new(f32::to_bits(0.6));
+        let cached_muted = AtomicBool::new(true);
+        let is_connected = AtomicBool::new(true);
+        let last_unmuted = Mutex::new(0.6);
+
+        // Dragging to 0.0 while muted updates level without unmuting sessions or cache.
+        assert!(apply_audio_session_volume(
+            &sessions,
+            0.0,
+            &cached_level,
+            &cached_muted,
+            &is_connected,
+            &last_unmuted,
+            |s, lvl| {
+                s.level.set(lvl);
+                true
+            },
+            |s, m| {
+                s.muted.set(m);
+                true
+            },
+        ));
+        assert!(sessions
+            .iter()
+            .all(|s| s.level.get() == 0.0 && s.muted.get()));
+        assert!(cached_muted.load(Ordering::Relaxed));
+
+        // Dragging to any non-zero level (including small levels > 0) unmutes every session.
+        assert!(apply_audio_session_volume(
+            &sessions,
+            0.002,
+            &cached_level,
+            &cached_muted,
+            &is_connected,
+            &last_unmuted,
+            |s, lvl| {
+                s.level.set(lvl);
+                true
+            },
+            |s, m| {
+                s.muted.set(m);
+                true
+            },
+        ));
+        assert!(sessions
+            .iter()
+            .all(|s| (s.level.get() - 0.002).abs() < 1e-6 && !s.muted.get()));
+        assert!(!cached_muted.load(Ordering::Relaxed));
+
+        // Moving to a normal audible level (0.45) after re-muting unmutes and records last_unmuted.
+        for s in &sessions {
+            s.muted.set(true);
+        }
+        cached_muted.store(true, Ordering::Relaxed);
+        assert!(apply_audio_session_volume(
+            &sessions,
+            0.45,
+            &cached_level,
+            &cached_muted,
+            &is_connected,
+            &last_unmuted,
+            |s, lvl| {
+                s.level.set(lvl);
+                true
+            },
+            |s, m| {
+                s.muted.set(m);
+                true
+            },
+        ));
+        assert!(sessions
+            .iter()
+            .all(|s| (s.level.get() - 0.45).abs() < 1e-6 && !s.muted.get()));
+        assert!(!cached_muted.load(Ordering::Relaxed));
+        assert!((f32::from_bits(cached_level.load(Ordering::Relaxed)) - 0.45).abs() < 1e-6);
+        assert!((*last_unmuted.lock().unwrap() - 0.45).abs() < 1e-6);
+
+        // If SetMute(false) fails, cached_muted stays true rather than diverging from Windows.
+        let failing = [FakeSession {
+            level: Cell::new(0.5),
+            muted: Cell::new(true),
+            allow_unmute: false,
+        }];
+        cached_muted.store(true, Ordering::Relaxed);
+        assert!(apply_audio_session_volume(
+            &failing,
+            0.5,
+            &cached_level,
+            &cached_muted,
+            &is_connected,
+            &last_unmuted,
+            |s, lvl| {
+                s.level.set(lvl);
+                true
+            },
+            |s, m| {
+                if s.allow_unmute {
+                    s.muted.set(m);
+                    true
+                } else {
+                    false
+                }
+            },
+        ));
+        assert!(failing[0].muted.get());
+        assert!(cached_muted.load(Ordering::Relaxed));
+
+        // Empty sessions disconnects cleanly.
+        let empty: [FakeSession; 0] = [];
+        assert!(!apply_audio_session_volume(
+            &empty,
+            0.5,
+            &cached_level,
+            &cached_muted,
+            &is_connected,
+            &last_unmuted,
+            |_, _| true,
+            |_, _| true,
+        ));
+        assert!(!is_connected.load(Ordering::Relaxed));
     }
 }
