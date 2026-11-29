@@ -174,7 +174,8 @@ selection, Shift-click/Left/Right/Home/End, Ctrl+A/C/X/V, selection replacement,
 Backspace/Delete and horizontally clipped scrolling. Clipboard pastes never
 submit or launch anything; Enter retains the existing field-specific action.
 Tab still switches shortcut fields. Limits remain 100 Unicode scalars for the
-calendar and 80 for Quick Access fields (120 for To-do). Control characters and
+calendar, 80 for Quick Access search and shortcut name, 512 for the Quick Access
+command/path field (for long Windows paths), and 120 for To-do. Control characters and
 line separators are filtered from pasted input. Clearing a field resets its
 selection and scroll; changing pages/focus ends dragging and surrogate input.
 
@@ -186,7 +187,7 @@ The `todo_input` unit tests pass; runtime and UI testing is user-run.
 
 ## Quick Access
 
-The page after the shelf (grid icon) is a launcher. Type in **Search or run…** to filter the shortcuts, and press Enter to launch the first match or, when nothing matches, run what you typed (a program, path, URL or `ms-settings:` link). Shortcuts are two-column cards with a letter tile; click one to launch it, or its × to remove it. **+ Add** smoothly transitions into a small form with a name and a command (fading and sliding between the shortcut grid and the form, or snapping when reduced motion is enabled). It starts with Notepad, Calculator, Terminal, Explorer, Task Manager, Settings and Snipping Tool, and your list is saved to `%APPDATA%\Wisp\quick_access.txt`. Commands are started with the shell, and only ever ones you typed.
+The page after the shelf (grid icon) is a launcher. Type in **Search or run…** to filter the shortcuts, and press Enter to launch the first match or, when nothing matches, run what you typed (a program, path, URL or `ms-settings:` link). Shortcuts are two-column cards with a letter tile; click one to launch it, or its × to remove it. **+ Add** smoothly transitions into a small form with a name and a command (fading and sliding between the shortcut grid and the form, or snapping when reduced motion is enabled). **Browse…** at the bottom-left of the form opens the native Windows file picker (`Apps & Shortcuts` and `All Files`, keeping `.lnk` shortcut files intact rather than dereferencing them) while keeping the notch and form open; picking a file fills **Command / Path** (up to 512 characters) and auto-fills **Name** from the file stem when **Name** is empty. It starts with Notepad, Calculator, Terminal, Explorer, Task Manager, Settings and Snipping Tool, and your list is saved to `%APPDATA%\Wisp\quick_access.txt`. Commands are started with the shell, and only ever ones you typed or chose.
 
 ## Settings popup
 

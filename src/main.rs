@@ -7537,7 +7537,37 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             fo,
         );
 
-        // Cancel and Save buttons
+        // Browse, Cancel and Save buttons
+        let browse_hover = s.hover == 6014;
+        pill_opt(
+            s,
+            QUICK_BROWSE_X,
+            198. + form_dy,
+            QUICK_BROWSE_W,
+            26.,
+            if browse_hover {
+                rgb(44, 44, 48)
+            } else {
+                rgb(36, 36, 40)
+            },
+            fo,
+            dx,
+        );
+        text_opt(
+            dc,
+            s,
+            3,
+            "Browse…",
+            if browse_hover { WHITE } else { SECONDARY },
+            QUICK_BROWSE_X,
+            199. + form_dy,
+            QUICK_BROWSE_W,
+            24.,
+            true,
+            fo,
+            dx,
+        );
+
         let cancel_hover = s.hover == 6013;
         pill_opt(
             s,

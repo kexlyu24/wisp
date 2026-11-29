@@ -24,7 +24,7 @@ What's playing, synced lyrics, notifications, a calendar, to-dos, a Pomodoro tim
 - 📅 **Calendar** with your own events, ✅ **to-dos**, and a ⏱️ **Pomodoro** timer with adjustable lengths
 - 📥 **File shelf**: drop local files or browser images onto the notch, drag them back out, and group them into folders
 - 🪶 **Minimal mode**: shrinks to a sliver when it would hide something, like browser tabs
-- 🚀 **Quick Access**: search and launch apps with high-res icons, smooth scrolling, drag-to-reorder, or custom shortcuts
+- 🚀 **Quick Access**: search and launch apps with high-res icons, smooth scrolling, drag-to-reorder, or custom shortcuts (typed or browsed)
 - ⬆️ **In-app updates**: check for official GitHub Releases and update cleanly from Settings → Updates
 - ⚙️ **Settings** in a standalone dark-mode popup window (Notch, General, Appearance background themes, and Updates), opened from the notch gear button or tray icon, with spring-driven motion throughout
 
