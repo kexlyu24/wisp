@@ -57,7 +57,7 @@ Now Playing's bottom row holds a lyrics button on the left (quote bubble), previ
   - **SoundCloud**: the desktop app counts as a desktop player, and its volume uses the Volume Mixer session of `soundcloud.exe`. SoundCloud in Chrome or Edge stays a browser session.
   - **Spotifast**: Wisp runs Spotifast's own `spotifast volume <percent>` and `spotifast mute` commands one at a time (only the newest level of a drag is sent) and reads the level back from `spotifast now-playing --raw` about once a second, never within 1.5 s of a change. These keep working while Spotifast is minimized, and Spotifast's own slider follows.
   - **Chrome** and **Edge**: likewise the browser's session in the Volume Mixer. It applies to every tab of that browser.
-  - Drag the slider, use the wheel over it, or click the speaker to mute. The speaker shows one to three waves by level and an × when muted.
+  - Drag the slider, use the wheel over it, or click the speaker to mute. Dragging or scrolling the slider above zero automatically unmutes the player's audio session. The speaker shows one to three waves by level and an × when muted.
 
 ## Pomodoro
 
