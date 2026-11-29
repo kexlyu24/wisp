@@ -885,12 +885,14 @@ const QUICK_ROW_STEP: f64 = QUICK_CARD_H + QUICK_CARD_GAP_Y;
 const QUICK_CMD_LIMIT: usize = 512;
 const QUICK_BROWSE_X: f64 = 36.;
 const QUICK_BROWSE_W: f64 = 78.;
-const QUICK_DRAG_SCROLL_TOP_Y: f64 = 112.;
-const QUICK_DRAG_SCROLL_BOT_Y: f64 = 216.;
-const QUICK_DRAG_SCROLL_DELAY: f64 = 0.18;
-const QUICK_DRAG_SCROLL_SLOW: f64 = 0.28;
-const QUICK_DRAG_SCROLL_FAST: f64 = 0.17;
-const QUICK_DRAG_OVERSHOOT_BOT: f64 = 80.;
+const QUICK_DRAG_SCROLL_TOP_Y: f64 = 106.;
+const QUICK_DRAG_SCROLL_BOT_Y: f64 = 214.;
+const QUICK_DRAG_SCROLL_CARD_TOP_Y: f64 = QUICK_Y0 - 2.;
+const QUICK_DRAG_SCROLL_CARD_BOT_Y: f64 = QUICK_Y0 + 2. * QUICK_ROW_STEP + QUICK_CARD_H + 2.;
+const QUICK_DRAG_SCROLL_DELAY: f64 = 0.11;
+const QUICK_DRAG_SCROLL_SLOW: f64 = 0.19;
+const QUICK_DRAG_SCROLL_FAST: f64 = 0.10;
+const QUICK_DRAG_OVERSHOOT_X: f64 = 64.;
 fn quick_max_scroll(count: usize) -> usize {
     count.div_ceil(2).saturating_sub(QUICK_ROWS)
 }
@@ -933,37 +935,43 @@ fn quick_drop_target(x: f64, y: f64, start_idx: usize, count: usize) -> Option<u
     best.map(|(i, _)| i)
 }
 /// Returns `Some((dir, repeat_interval_secs))` when a dragged Quick Access pointer
-/// is in the top (`dir = -1`) or bottom (`dir = 1`) auto-scroll zone.
-fn quick_drag_scroll_zone(x: f64, y: f64) -> Option<(i8, f64)> {
-    if !(-24. ..=QUICK_W + 24.).contains(&x) {
+/// or its lifted card edge is in the top (`dir = -1`) or bottom (`dir = 1`) auto-scroll zone.
+/// Vertical overshoot has no hard cutoff so pulling further below/above the notch keeps scrolling.
+fn quick_drag_scroll_zone(
+    x: f64,
+    y: f64,
+    raw_card_top: f64,
+    raw_card_bot: f64,
+) -> Option<(i8, f64)> {
+    if !(-QUICK_DRAG_OVERSHOOT_X..=QUICK_W + QUICK_DRAG_OVERSHOOT_X).contains(&x) {
         return None;
     }
-    if (-40. ..=QUICK_DRAG_SCROLL_TOP_Y).contains(&y) {
-        let interval = if y < QUICK_Y0 {
-            QUICK_DRAG_SCROLL_FAST
-        } else {
-            QUICK_DRAG_SCROLL_SLOW
-        };
-        Some((-1, interval))
-    } else if (QUICK_DRAG_SCROLL_BOT_Y..QUICK_H + QUICK_DRAG_OVERSHOOT_BOT).contains(&y) {
-        let interval = if y >= QUICK_H {
-            QUICK_DRAG_SCROLL_FAST
-        } else {
-            QUICK_DRAG_SCROLL_SLOW
-        };
-        Some((1, interval))
-    } else {
-        None
+    let top_depth = (QUICK_DRAG_SCROLL_TOP_Y - y).max(QUICK_DRAG_SCROLL_CARD_TOP_Y - raw_card_top);
+    if top_depth >= 0. {
+        let t = (top_depth / 44.).clamp(0., 1.);
+        let interval =
+            QUICK_DRAG_SCROLL_SLOW + (QUICK_DRAG_SCROLL_FAST - QUICK_DRAG_SCROLL_SLOW) * t;
+        return Some((-1, interval));
     }
+    let bot_depth = (y - QUICK_DRAG_SCROLL_BOT_Y).max(raw_card_bot - QUICK_DRAG_SCROLL_CARD_BOT_Y);
+    if bot_depth >= 0. {
+        let t = (bot_depth / 44.).clamp(0., 1.);
+        let interval =
+            QUICK_DRAG_SCROLL_SLOW + (QUICK_DRAG_SCROLL_FAST - QUICK_DRAG_SCROLL_SLOW) * t;
+        return Some((1, interval));
+    }
+    None
 }
 /// Drop target during an active Quick Access drag: matches `quick_drop_target` inside
-/// the grid, and on scrollable lists (`quick_max_scroll > 0`) clamps vertical edge
-/// overshoot so releasing right after auto-scrolling lands on the previewed slot.
+/// the grid, and on scrollable lists (`quick_max_scroll > 0`) clamps vertical & slight
+/// horizontal overshoot so releasing right after auto-scrolling lands on the previewed slot.
 fn quick_drag_drop_target(x: f64, y: f64, start_idx: usize, count: usize) -> Option<usize> {
     if let Some(hit) = quick_drop_target(x, y, start_idx, count) {
         return Some(hit);
     }
-    if quick_max_scroll(count) == 0 || !(16. ..QUICK_W - 16.).contains(&x) {
+    if quick_max_scroll(count) == 0
+        || !(-QUICK_DRAG_OVERSHOOT_X..=QUICK_W + QUICK_DRAG_OVERSHOOT_X).contains(&x)
+    {
         return None;
     }
     let visible = count.saturating_sub(start_idx).min(6);
@@ -971,13 +979,14 @@ fn quick_drag_drop_target(x: f64, y: f64, start_idx: usize, count: usize) -> Opt
         return None;
     }
     let rows = visible.div_ceil(2);
-    let max_y = 86. + rows as f64 * QUICK_CARD_H + (rows - 1) as f64 * QUICK_CARD_GAP_Y + 8.;
-    if (0. ..QUICK_Y0).contains(&y) {
-        quick_drop_target(x, QUICK_Y0, start_idx, count)
-    } else if (max_y..QUICK_H + QUICK_DRAG_OVERSHOOT_BOT).contains(&y) {
-        quick_drop_target(x, (max_y - 1.).max(QUICK_Y0), start_idx, count)
+    let max_y = QUICK_Y0 + rows as f64 * QUICK_CARD_H + (rows - 1) as f64 * QUICK_CARD_GAP_Y + 8.;
+    let cx = x.clamp(16., QUICK_W - 17.);
+    if y < QUICK_Y0 {
+        quick_drop_target(cx, QUICK_Y0, start_idx, count)
+    } else if y >= max_y {
+        quick_drop_target(cx, (max_y - 1.).max(QUICK_Y0), start_idx, count)
     } else {
-        None
+        quick_drop_target(cx, y, start_idx, count)
     }
 }
 /// Edge fade factor for a Quick Access card at screen `cy`. Only the card currently
@@ -3116,17 +3125,21 @@ impl State {
             self.reset_quick_drag_scroll();
             return false;
         }
-        if self.quick_drag.filter(|d| d.active).is_none() {
+        let Some(drag) = self.quick_drag.filter(|d| d.active) else {
             self.reset_quick_drag_scroll();
             return false;
-        }
+        };
         let max_scroll = quick_max_scroll(self.quick_items.len());
         if max_scroll == 0 {
             self.reset_quick_drag_scroll();
             return false;
         }
         let (px, py) = self.quick_pointer;
-        let Some((dir, interval)) = quick_drag_scroll_zone(px, py) else {
+        let (_, by) = quick_card_pos(drag.idx);
+        let raw_card_top = (by - drag.start_scroll_y) + (py - drag.sy);
+        let raw_card_bot = raw_card_top + QUICK_CARD_H;
+        let Some((dir, interval)) = quick_drag_scroll_zone(px, py, raw_card_top, raw_card_bot)
+        else {
             self.reset_quick_drag_scroll();
             return false;
         };
@@ -9604,7 +9617,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     } else {
                         None
                     };
-                    s.hover = s.quick_hit(x, y);
+                    s.hover = if drag.active { -1 } else { s.quick_hit(x, y) };
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
@@ -12902,41 +12915,53 @@ mod tests {
 
     #[test]
     fn quick_drag_drop_target_clamps_edge_overshoot_for_scrollable_grid() {
-        // Edge scroll zone classification
+        // Edge scroll zone classification (cursor + card edge, unbounded vertical overshoot)
         assert_eq!(
-            quick_drag_scroll_zone(100., 20.),
+            quick_drag_scroll_zone(100., 20., 0., 44.),
             Some((-1, QUICK_DRAG_SCROLL_FAST))
         );
+        let (top_dir, top_int) = quick_drag_scroll_zone(100., 100., 86., 130.).unwrap();
+        assert_eq!(top_dir, -1);
+        assert!(top_int > QUICK_DRAG_SCROLL_FAST && top_int <= QUICK_DRAG_SCROLL_SLOW);
+        // Card top touching top edge triggers scroll up even if cursor is below QUICK_DRAG_SCROLL_TOP_Y
+        assert!(quick_drag_scroll_zone(100., 120., 82., 126.).is_some_and(|(d, _)| d == -1));
+        // Neutral middle zone
+        assert_eq!(quick_drag_scroll_zone(100., 160., 138., 182.), None);
+        // Card bottom touching bottom edge triggers scroll down even if cursor is above QUICK_DRAG_SCROLL_BOT_Y
+        assert!(quick_drag_scroll_zone(100., 202., 196., 240.).is_some_and(|(d, _)| d == 1));
+        let (bot_dir, bot_int) = quick_drag_scroll_zone(100., 225., 205., 249.).unwrap();
+        assert_eq!(bot_dir, 1);
+        assert!(bot_int > QUICK_DRAG_SCROLL_FAST && bot_int <= QUICK_DRAG_SCROLL_SLOW);
+        // Pulling far below the notch keeps scrolling at fast speed instead of stalling
         assert_eq!(
-            quick_drag_scroll_zone(100., 100.),
-            Some((-1, QUICK_DRAG_SCROLL_SLOW))
-        );
-        assert_eq!(quick_drag_scroll_zone(100., 160.), None);
-        assert_eq!(
-            quick_drag_scroll_zone(100., 225.),
-            Some((1, QUICK_DRAG_SCROLL_SLOW))
-        );
-        assert_eq!(
-            quick_drag_scroll_zone(100., 265.),
+            quick_drag_scroll_zone(100., 500., 480., 524.),
             Some((1, QUICK_DRAG_SCROLL_FAST))
         );
+        // Dragging far left/right outside horizontal tolerance stops auto-scroll
         assert_eq!(
-            quick_drag_scroll_zone(100., QUICK_H + QUICK_DRAG_OVERSHOOT_BOT + 10.),
+            quick_drag_scroll_zone(-QUICK_DRAG_OVERSHOOT_X - 10., 225., 205., 249.),
             None
         );
-        assert_eq!(quick_drag_scroll_zone(-40., 225.), None);
-        assert_eq!(quick_drag_scroll_zone(QUICK_W + 40., 225.), None);
+        assert_eq!(
+            quick_drag_scroll_zone(QUICK_W + QUICK_DRAG_OVERSHOOT_X + 10., 225., 205., 249.),
+            None
+        );
 
-        // Scrollable list (10 items -> max_scroll = 2) clamps top/bottom overshoot to visible slots
+        // Scrollable list (10 items -> max_scroll = 2) clamps vertical & slight horizontal overshoot
         assert_eq!(quick_drag_drop_target(80., 265., 2, 10), Some(6));
+        assert_eq!(quick_drag_drop_target(80., 500., 2, 10), Some(6));
         assert_eq!(quick_drag_drop_target(300., 265., 4, 10), Some(9));
         assert_eq!(quick_drag_drop_target(80., 20., 2, 10), Some(2));
+        assert_eq!(quick_drag_drop_target(4., 265., 2, 10), Some(6));
+        assert_eq!(quick_drag_drop_target(QUICK_W - 4., 265., 2, 10), Some(7));
         assert_eq!(
-            quick_drag_drop_target(80., QUICK_H + QUICK_DRAG_OVERSHOOT_BOT + 5., 2, 10),
+            quick_drag_drop_target(-QUICK_DRAG_OVERSHOOT_X - 10., 265., 2, 10),
             None
         );
-        assert_eq!(quick_drag_drop_target(4., 265., 2, 10), None);
-        assert_eq!(quick_drag_drop_target(QUICK_W - 4., 265., 2, 10), None);
+        assert_eq!(
+            quick_drag_drop_target(QUICK_W + QUICK_DRAG_OVERSHOOT_X + 10., 265., 2, 10),
+            None
+        );
 
         // Odd item counts (7 and 9 items -> partial last row with empty bottom-right slot)
         assert_eq!(quick_drag_drop_target(80., 265., 2, 7), Some(6));
@@ -13002,7 +13027,7 @@ mod tests {
         assert_eq!(s.quick_scroll, 0);
         assert_eq!(s.quick_drag_scroll_dir, 0);
 
-        // Active drag in bottom slow zone dwells ~0.18s before stepping to row 1, then row 2.
+        // Active drag in bottom zone dwells ~0.11s before stepping to row 1, then row 2.
         s.quick_drag = Some(QuickDrag {
             idx: 0,
             sx: x0 + 20.,
@@ -13013,22 +13038,23 @@ mod tests {
         s.quick_drag_hover = quick_drag_drop_target(x0 + 20., 225., 0, s.quick_items.len());
         assert_eq!(s.quick_drag_hover, Some(4));
 
-        // First tick arms dwell; next 9 ticks (0.144s < 0.18s) must not scroll yet.
-        for _ in 0..10 {
+        // First tick arms dwell; next 5 ticks (0.08s < 0.11s) must not scroll yet.
+        for _ in 0..6 {
             s.advance(0.016);
         }
         assert_eq!(s.quick_scroll, 0);
         assert_eq!(s.quick_drag_scroll_dir, 1);
 
-        // Passing 0.18s steps quick_scroll 0 -> 1 and updates hover to slot 6 (bottom-left of row 1..3).
-        for _ in 0..4 {
+        // Passing 0.11s steps quick_scroll 0 -> 1 and updates hover to slot 6 (bottom-left of row 1..3).
+        for _ in 0..3 {
             s.advance(0.016);
         }
         assert_eq!(s.quick_scroll, 1);
         assert_eq!(s.quick_drag_hover, Some(6));
 
-        // Passing repeat interval (~0.28s) steps quick_scroll 1 -> 2 (max_scroll) and stops timer.
-        for _ in 0..20 {
+        // Pulling far below the notch (y = 420) keeps scrolling cleanly to row 2 (max_scroll).
+        s.quick_pointer = (x0 + 20., 420.);
+        for _ in 0..10 {
             s.advance(0.016);
         }
         assert_eq!(s.quick_scroll, 2);
@@ -13052,7 +13078,7 @@ mod tests {
         // Dragging into top fast zone auto-scrolls back up from 2 -> 1 -> 0.
         s.reduced_motion = false;
         s.quick_pointer = (x0 + 20., 40.);
-        for _ in 0..26 {
+        for _ in 0..18 {
             s.advance(0.016);
         }
         assert_eq!(s.quick_scroll, 0);
