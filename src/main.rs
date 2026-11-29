@@ -5152,7 +5152,8 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
 
     // Lyrics toggle: a white disc with a dark glyph when on, as in Apple Music.
     let hot = s.hover == 5 || s.pressed == 5;
-    let available = matches!(s.lyrics, lyrics::Status::Synced(_));
+    let available = matches!(s.lyrics, lyrics::Status::Synced(_))
+        || matches!(&s.lyrics, lyrics::Status::Plain(lines) if !lines.is_empty());
     let glyph = if s.lyrics_on {
         pill_opt(
             s,
@@ -12174,9 +12175,13 @@ mod tests {
         // Plain lyrics never appear in the collapsed notch pill.
         assert!(!s.collapsed_lyrics_active());
 
-        // Plain lyrics with >1 line support manual wheel scrolling + Follow.
+        // Plain lyrics with >1 line support manual wheel scrolling + Follow, but clicking a line never seeks.
         let now = std::time::Instant::now();
         assert!(s.scroll_lyrics_by(-120., now));
+        assert!(s.lyric_manual_until.is_some());
+        s.play_pos = 42.;
+        s.music_click(MEDIA_X + 10., 9002);
+        assert_eq!(s.play_pos, 42.);
         assert!(s.lyric_manual_until.is_some());
     }
 
