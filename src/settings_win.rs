@@ -785,6 +785,7 @@ impl SettingsWindow {
         self.open_v = 0.;
         self.hover = HIT_NONE;
         self.pressed = HIT_NONE;
+        self.reset_hover_springs();
     }
 
     pub unsafe fn destroy(&mut self) {
@@ -2186,6 +2187,8 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 SetCapture(hwnd);
                 s.settings.bg_blur = blur_from_x(x);
                 s.apply_settings();
+                s.pace
+                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
@@ -2195,6 +2198,8 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             s.settings_win.pressed = hit;
             if hit != HIT_NONE {
                 SetCapture(hwnd);
+                s.pace
+                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
             }
             SettingsWindow::paint(s);
             0
@@ -2205,6 +2210,8 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                     s.settings_win.blur_drag = false;
                     s.settings_win.pressed = HIT_NONE;
                     ReleaseCapture();
+                    s.pace
+                        .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
                     if s.settings_win.is_open() {
                         SettingsWindow::paint(s);
                     }
@@ -2229,16 +2236,23 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if !s.smoke {
                     s.settings.save();
                 }
+                s.pace
+                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
                 SettingsWindow::paint(s);
                 return 0;
             }
+            let prev_hover = s.settings_win.hover;
             let pressed = std::mem::replace(&mut s.settings_win.pressed, HIT_NONE);
             s.settings_win.hover = hit;
             if pressed != HIT_NONE {
                 ReleaseCapture();
+            }
+            if pressed != HIT_NONE || prev_hover != hit {
+                s.pace
+                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
             }
             if hit != HIT_NONE && hit == pressed {
                 SettingsWindow::handle_click(s, hit);
@@ -2260,6 +2274,8 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if !s.smoke {
                     s.settings.save();
                 }
+                s.pace
+                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
@@ -2267,6 +2283,8 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             } else if s.settings_win.pressed != HIT_NONE || s.settings_win.hover != HIT_NONE {
                 s.settings_win.pressed = HIT_NONE;
                 s.settings_win.hover = HIT_NONE;
+                s.pace
+                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
                 if s.settings_win.is_open() {
                     SettingsWindow::paint(s);
                 }
@@ -3121,10 +3139,21 @@ mod tests {
         w.advance(false, 0, 100, 0, true, 0.016);
         assert_eq!(w.blur_th_t, 1.);
 
-        // Closing fully resets hover springs cleanly.
+        // Closing fully resets hover springs cleanly (both via advance fade-out and direct hide()).
         w.open = false;
         w.open_t = 0.001;
         w.advance(false, 0, 100, 0, false, 0.016);
+        assert_eq!(w.blur_th_t, 0.);
+        assert_eq!(w.nav_hover.a, 0.);
+
+        w.open = true;
+        w.open_t = 1.;
+        w.hover = HIT_BG_BLUR;
+        w.advance(false, 0, 100, 0, true, 0.016);
+        assert_eq!(w.blur_th_t, 1.);
+        unsafe {
+            w.hide();
+        }
         assert_eq!(w.blur_th_t, 0.);
         assert_eq!(w.nav_hover.a, 0.);
     }

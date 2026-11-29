@@ -2135,9 +2135,15 @@ impl State {
                 let i = (hit - 3000) as usize;
                 if i < self.todos.len() {
                     self.todos.remove(i);
+                    if i < self.todo_anim.checks.len() {
+                        self.todo_anim.checks.remove(i);
+                    }
                 }
                 self.clamp_todo_scroll();
                 self.hover = -1;
+                self.todo_anim.row_hover.reset();
+                self.todo_anim.del_hover_t = 0.;
+                self.todo_anim.del_hover_v = 0.;
                 self.todo_editing = false;
                 self.save_todos();
             }
@@ -2345,6 +2351,10 @@ impl State {
                         self.quick_items.remove(pos);
                         self.clamp_quick_scroll(false);
                         self.sync_quick_motion(true);
+                        self.hover = -1;
+                        self.quick_anim.card_hover.reset();
+                        self.quick_anim.del_hover_t = 0.;
+                        self.quick_anim.del_hover_v = 0.;
                         if !self.smoke {
                             tasks::save_quick_items(&self.quick_items);
                         }
@@ -2567,6 +2577,9 @@ impl State {
                     }
                     self.calendar.delete_schedule(id);
                     self.hover = -1;
+                    self.cal_anim.row_hover.reset();
+                    self.cal_anim.del_hover_t = 0.;
+                    self.cal_anim.del_hover_v = 0.;
                 }
             }
             _ => {}
@@ -3412,7 +3425,10 @@ impl State {
         }
 
         // Left-pane agenda scroll, row hover, input hover, and composer buttons.
-        let (list_y, rows) = self.agenda_rows();
+        let c = self.compose_t.clamp(0., 1.);
+        let (closed_y, open_y) = (AGENDA_FIELD_Y + AGENDA_FIELD_H + 8., AGENDA_BTN_Y + 34.);
+        let list_y = closed_y + (open_y - closed_y) * c;
+        let rows = self.agenda_rows().1;
         let sched_len = self.calendar.selected_schedules().len();
         let max_scroll = sched_len.saturating_sub(rows);
         self.cal_scroll = self.cal_scroll.min(max_scroll);
@@ -3435,6 +3451,7 @@ impl State {
             }
             Some((AGENDA_X, ry, AGENDA_W, AGENDA_ROW_H - 2.))
         };
+        let prev_row = self.cal_anim.row_hover.last;
         if self.expanded || self.progress >= 0.01 {
             let hovered_idx = if on_cal && (5200..5400).contains(&self.hover) {
                 Some((self.hover - 5200) % 100)
@@ -3448,6 +3465,12 @@ impl State {
                 .cal_anim
                 .row_hover
                 .advance(row_target, row_anchor, rm, dt);
+        }
+        if self.cal_anim.row_hover.last != prev_row
+            && !(on_cal && (5300..5400).contains(&self.hover))
+        {
+            self.cal_anim.del_hover_t = 0.;
+            self.cal_anim.del_hover_v = 0.;
         }
         m |= spring_to(
             &mut self.cal_anim.del_hover_t,
@@ -3554,6 +3577,7 @@ impl State {
             }
             Some((18., y, TODO_W - 36., ROW_H))
         };
+        let prev_row = self.todo_anim.row_hover.last;
         if !self.expanded && self.progress < 0.01 {
             m |= self.todo_anim.row_hover.reset();
         } else {
@@ -3566,6 +3590,12 @@ impl State {
                 hovered.and_then(|idx| row_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
             let anchor = row_rect(self.todo_anim.row_hover.last);
             m |= self.todo_anim.row_hover.advance(target, anchor, rm, dt);
+        }
+        if self.todo_anim.row_hover.last != prev_row
+            && !(on_todo && (3000..4000).contains(&self.hover))
+        {
+            self.todo_anim.del_hover_t = 0.;
+            self.todo_anim.del_hover_v = 0.;
         }
         m |= spring_to(
             &mut self.todo_anim.del_hover_t,
@@ -3667,6 +3697,7 @@ impl State {
             }
             Some((x, CARD_Y, CARD_W, CARD_H))
         };
+        let prev_card = self.shelf_anim.card_hover.last;
         if (!self.expanded && self.progress < 0.01) || self.is_dragging || count == 0 {
             m |= self.shelf_anim.card_hover.reset();
         } else {
@@ -3681,6 +3712,12 @@ impl State {
                 hovered.and_then(|idx| card_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
             let anchor = card_rect(self.shelf_anim.card_hover.last);
             m |= self.shelf_anim.card_hover.advance(target, anchor, rm, dt);
+        }
+        if self.shelf_anim.card_hover.last != prev_card
+            && !(on_shelf && !self.is_dragging && self.shelf_remove_hover >= 0)
+        {
+            self.shelf_anim.rem_hover_t = 0.;
+            self.shelf_anim.rem_hover_v = 0.;
         }
         m |= spring_to(
             &mut self.shelf_anim.rem_hover_t,
@@ -3806,6 +3843,7 @@ impl State {
             );
         }
         let drag_busy = self.quick_drag.is_some_and(|d| d.active) || self.quick_settling.is_some();
+        let prev_card = self.quick_anim.card_hover.last;
         if (!self.expanded && self.progress < 0.01) || self.quick_add_mode || drag_busy {
             m |= self.quick_anim.card_hover.reset();
         } else {
@@ -3841,6 +3879,12 @@ impl State {
             let anchor = card_rect(self.quick_anim.card_hover.last);
             m |= self.quick_anim.card_hover.advance(target, anchor, rm, dt);
         }
+        if self.quick_anim.card_hover.last != prev_card
+            && !(on_quick && !drag_busy && (7000..8000).contains(&self.hover))
+        {
+            self.quick_anim.del_hover_t = 0.;
+            self.quick_anim.del_hover_v = 0.;
+        }
         m |= spring_to(
             &mut self.quick_anim.del_hover_t,
             &mut self.quick_anim.del_hover_v,
@@ -3865,15 +3909,21 @@ impl State {
             if idx < 0 || idx as usize >= n {
                 return None;
             }
-            let y =
-                NOTIF_Y0 + (idx as f64 - self.notif_scroll_pos) * (NOTIF_CARD_H + NOTIF_CARD_GAP);
+            let shift_y = if idx as usize >= self.notif_shift_idx {
+                self.notif_shift_y
+            } else {
+                0.
+            };
+            let y = NOTIF_Y0
+                + (idx as f64 - self.notif_scroll_pos) * (NOTIF_CARD_H + NOTIF_CARD_GAP)
+                + shift_y;
             if y + NOTIF_CARD_H <= NOTIF_Y0 - 10. || y >= NOTIF_H {
                 return None;
             }
             Some((20., y, NOTIF_W - 40., NOTIF_CARD_H))
         };
         if !self.expanded && self.progress < 0.01 {
-            m |= self.notif_anim.card_hover.reset();
+            m |= self.notif_anim.reset_interaction();
         } else {
             let hovered = if on_notif && (6000..7000).contains(&self.hover) {
                 Some(self.hover - 6000)
@@ -3887,34 +3937,50 @@ impl State {
             let anchor = card_rect(self.notif_anim.card_hover.last);
             m |= self.notif_anim.card_hover.advance(target, anchor, rm, dt);
         }
+        let pressing_card =
+            on_notif && (6000..7000).contains(&self.pressed) && self.hover == self.pressed;
+        if pressing_card {
+            self.notif_anim.press_idx = self.pressed - 6000;
+        }
         m |= spring_to(
             &mut self.notif_anim.press_t,
             &mut self.notif_anim.press_v,
-            if on_notif && (6000..7000).contains(&self.pressed) {
-                1.
-            } else {
-                0.
-            },
+            if pressing_card { 1. } else { 0. },
             28.,
             0.86,
             rm,
             dt,
         );
+        if !pressing_card && self.notif_anim.press_t <= 0.001 && self.notif_anim.press_v == 0. {
+            self.notif_anim.press_idx = -1;
+        }
+        let active_del = if on_notif && (7000..8000).contains(&self.hover) {
+            Some(self.hover - 7000)
+        } else if on_notif && (7000..8000).contains(&self.pressed) {
+            Some(self.pressed - 7000)
+        } else {
+            None
+        };
+        if let Some(idx) = active_del {
+            if self.notif_anim.del_idx != idx {
+                self.notif_anim.del_idx = idx;
+            }
+        }
         m |= spring_to(
             &mut self.notif_anim.del_hover_t,
             &mut self.notif_anim.del_hover_v,
-            if on_notif
-                && ((7000..8000).contains(&self.hover) || (7000..8000).contains(&self.pressed))
-            {
-                1.
-            } else {
-                0.
-            },
+            if active_del.is_some() { 1. } else { 0. },
             26.,
             0.86,
             rm,
             dt,
         );
+        if active_del.is_none()
+            && self.notif_anim.del_hover_t <= 0.001
+            && self.notif_anim.del_hover_v == 0.
+        {
+            self.notif_anim.del_idx = -1;
+        }
         m
     }
     fn reset_quick_drag_scroll(&mut self) {
@@ -4251,6 +4317,7 @@ impl State {
                 let notice = self.notif_history.remove(i);
                 self.clamp_notif_scroll();
                 self.hover = -1;
+                self.notif_anim.reset_interaction();
                 let k = i.saturating_sub(self.notif_scroll);
                 let y = NOTIF_Y0 + k as f64 * (NOTIF_CARD_H + NOTIF_CARD_GAP);
                 self.dismissing_notifs.push(DismissingNotice {
@@ -4270,6 +4337,7 @@ impl State {
                 let notice = self.notif_history.remove(i);
                 self.clamp_notif_scroll();
                 self.hover = -1;
+                self.notif_anim.reset_interaction();
                 let k = i.saturating_sub(self.notif_scroll);
                 let y = NOTIF_Y0 + k as f64 * (NOTIF_CARD_H + NOTIF_CARD_GAP);
                 let aumid = notice.aumid.clone();
@@ -4506,6 +4574,9 @@ impl State {
         }
         self.shelf_hover = -1;
         self.shelf_remove_hover = -1;
+        self.shelf_anim.card_hover.reset();
+        self.shelf_anim.rem_hover_t = 0.;
+        self.shelf_anim.rem_hover_v = 0.;
     }
     fn remove_folder_child(&mut self, folder_idx: usize, child_idx: usize) {
         if folder_idx >= self.shelf_items.len() || !self.shelf_items[folder_idx].is_group() {
@@ -4530,6 +4601,9 @@ impl State {
         }
         self.shelf_hover = -1;
         self.shelf_remove_hover = -1;
+        self.shelf_anim.card_hover.reset();
+        self.shelf_anim.rem_hover_t = 0.;
+        self.shelf_anim.rem_hover_v = 0.;
     }
     fn add_shelf_items(&mut self, paths: &[String], hwnd: Hwnd) {
         diagnostics::info(
@@ -4989,13 +5063,45 @@ struct QuickAnim {
     del_hover_v: f64,
 }
 /// Spring state for Notification Center card hover/press and close button tint.
-#[derive(Default)]
 struct NotifAnim {
     card_hover: HoverBox,
+    press_idx: i32,
     press_t: f64,
     press_v: f64,
+    del_idx: i32,
     del_hover_t: f64,
     del_hover_v: f64,
+}
+impl Default for NotifAnim {
+    fn default() -> Self {
+        Self {
+            card_hover: HoverBox::default(),
+            press_idx: -1,
+            press_t: 0.,
+            press_v: 0.,
+            del_idx: -1,
+            del_hover_t: 0.,
+            del_hover_v: 0.,
+        }
+    }
+}
+impl NotifAnim {
+    fn reset_interaction(&mut self) -> bool {
+        let had = self.card_hover.reset()
+            || self.press_t != 0.
+            || self.press_v != 0.
+            || self.press_idx != -1
+            || self.del_hover_t != 0.
+            || self.del_hover_v != 0.
+            || self.del_idx != -1;
+        self.press_idx = -1;
+        self.press_t = 0.;
+        self.press_v = 0.;
+        self.del_idx = -1;
+        self.del_hover_t = 0.;
+        self.del_hover_v = 0.;
+        had
+    }
 }
 unsafe fn reduced_motion() -> bool {
     let mut enabled = 1i32;
@@ -7006,19 +7112,20 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
         rgb(38, 38, 42),
         s.cal_anim.input_hover.clamp(0., 1.),
     );
+    let inner_bg = blend_color(bg, rgb(30, 30, 32), c);
     round_opt(s, fx, fy, fw, fh, 10., bg, o, dx);
     if c > 0.001 {
         // The focus ring fades in as the composer opens.
         round_alpha_opt(s, fx, fy, fw, fh, 10., BLUE, o * c, dx);
-        round_alpha_opt(
+        round_opt(
             s,
             fx + 1.5,
             fy + 1.5,
             fw - 3.,
             fh - 3.,
             8.5,
-            rgb(30, 30, 32),
-            o * c,
+            inner_bg,
+            o,
             dx,
         );
     }
@@ -7223,9 +7330,11 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
             );
         }
         let sp = s.cal_anim.scroll_pos;
+        let vis_rows = 5. - 3. * c;
+        let max_vis_rows = vis_rows.ceil() as usize;
         let first_idx = (sp.floor() as isize - 1).max(0) as usize;
-        let last_idx = ((sp.ceil() as usize) + rows + 1).min(schedules.len());
-        let vis_bot = list_y + rows as f64 * AGENDA_ROW_H;
+        let last_idx = ((sp.ceil() as usize) + max_vis_rows + 1).min(schedules.len());
+        let vis_bot = list_y + vis_rows * AGENDA_ROW_H;
         for idx in first_idx..last_idx {
             let item = &schedules[idx];
             let slot = idx as f64 - sp;
@@ -7956,18 +8065,19 @@ unsafe fn todo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         rgb(38, 38, 42),
         s.todo_anim.input_hover.clamp(0., 1.),
     );
+    let inner_bg = blend_color(bg, rgb(30, 30, 32), ft);
     round_opt(s, fx, fy, fw, fh, 10., bg, o, dx);
     if ft > 0.001 {
         round_alpha_opt(s, fx, fy, fw, fh, 10., BLUE, o * ft, dx);
-        round_alpha_opt(
+        round_opt(
             s,
             fx + 1.5,
             fy + 1.5,
             fw - 3.,
             fh - 3.,
             8.5,
-            rgb(30, 30, 32),
-            o * ft,
+            inner_bg,
+            o,
             dx,
         );
     }
@@ -8633,18 +8743,19 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         rgb(38, 38, 42),
         s.quick_anim.search_hover.clamp(0., 1.),
     );
+    let search_inner_bg = blend_color(search_bg, rgb(30, 30, 32), qft);
     round_opt(s, sx, sy, sw, sh, 10., search_bg, o, dx);
     if qft > 0.001 {
         round_alpha_opt(s, sx, sy, sw, sh, 10., BLUE, o * qft, dx);
-        round_alpha_opt(
+        round_opt(
             s,
             sx + 1.5,
             sy + 1.5,
             sw - 3.,
             sh - 3.,
             8.5,
-            rgb(30, 30, 32),
-            o * qft,
+            search_inner_bg,
+            o,
             dx,
         );
     }
@@ -8833,6 +8944,42 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             order.sort_by_key(|idx| Some(*idx) == top_card);
             let bottom_row_y = QUICK_Y0 + (QUICK_ROWS - 1) as f64 * QUICK_ROW_STEP;
             let bottom_clip_y = QUICK_H - QUICK_CARD_H;
+            let drag_busy = dragged.is_some() || s.quick_settling.is_some();
+            if !drag_busy {
+                for &item_idx in &order {
+                    let (cx, gy) = if unfiltered && item_idx < s.quick_motion.len() {
+                        (s.quick_motion[item_idx].x, s.quick_motion[item_idx].y)
+                    } else {
+                        quick_card_pos(item_idx)
+                    };
+                    let cy = gy - scroll_offset_y;
+                    let draw_y = cy + grid_dy;
+                    let edge_fade = quick_card_edge_fade(cy, bottom_row_y, bottom_clip_y, false);
+                    let card_o = go * edge_fade;
+                    if card_o <= 0.001 {
+                        continue;
+                    }
+                    round_opt(
+                        s,
+                        cx,
+                        draw_y,
+                        QUICK_CARD_W,
+                        QUICK_CARD_H,
+                        10.,
+                        rgb(28, 28, 30),
+                        card_o,
+                        dx,
+                    );
+                }
+                let ch = &s.quick_anim.card_hover;
+                if ch.a > 0.001 && ch.w > 0. {
+                    let ch_edge = quick_card_edge_fade(ch.y, bottom_row_y, bottom_clip_y, false);
+                    let ha = 0.075 * ch.a.clamp(0., 1.) * ch_edge * go;
+                    if ha > 0.001 {
+                        round_alpha_opt(s, ch.x, ch.y + grid_dy, ch.w, ch.h, 10., WHITE, ha, dx);
+                    }
+                }
+            }
             for item_idx in order {
                 let (cx, gy) = if unfiltered && item_idx < s.quick_motion.len() {
                     (s.quick_motion[item_idx].x, s.quick_motion[item_idx].y)
@@ -8841,9 +8988,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 };
                 let cy = gy - scroll_offset_y;
                 let draw_y = cy + grid_dy;
-                let card_hover_a = if dragged.is_none()
-                    && s.quick_settling.is_none()
-                    && s.quick_anim.card_hover.last == item_idx as i32
+                let card_hover_a = if !drag_busy && s.quick_anim.card_hover.last == item_idx as i32
                 {
                     s.quick_anim.card_hover.a.clamp(0., 1.)
                 } else {
@@ -8857,35 +9002,37 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 if card_o <= 0.001 {
                     continue;
                 }
-                if lifted {
+                if drag_busy {
+                    if lifted {
+                        round_opt(
+                            s,
+                            cx,
+                            draw_y + 3. * s.quick_drag_lift,
+                            QUICK_CARD_W,
+                            QUICK_CARD_H,
+                            10.,
+                            rgb(0, 0, 0),
+                            card_o * 0.42 * s.quick_drag_lift,
+                            dx,
+                        );
+                    }
+                    let bg = if lifted {
+                        blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift)
+                    } else {
+                        rgb(28, 28, 30)
+                    };
                     round_opt(
                         s,
                         cx,
-                        draw_y + 3. * s.quick_drag_lift,
+                        draw_y,
                         QUICK_CARD_W,
                         QUICK_CARD_H,
                         10.,
-                        rgb(0, 0, 0),
-                        card_o * 0.42 * s.quick_drag_lift,
+                        bg,
+                        card_o,
                         dx,
                     );
                 }
-                let bg = if lifted {
-                    blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift)
-                } else {
-                    blend_color(rgb(28, 28, 30), rgb(42, 42, 46), card_hover_a)
-                };
-                round_opt(
-                    s,
-                    cx,
-                    draw_y,
-                    QUICK_CARD_W,
-                    QUICK_CARD_H,
-                    10.,
-                    bg,
-                    card_o,
-                    dx,
-                );
 
                 draw_quick_icon(
                     s,
@@ -9143,27 +9290,21 @@ fn update_note_lines(notes: &str) -> Vec<String> {
     }
     lines
 }
-/// Helper to draw a single notification card (supports normal cards and animated dismissing cards).
-unsafe fn draw_notif_card(
-    dc: Handle,
+/// Helper to draw a notification card's background rect.
+unsafe fn draw_notif_card_bg(
     s: &State,
-    notice: &notify::Notice,
     card_x: f64,
     card_y: f64,
     card_w: f64,
     card_h: f64,
     card_opacity: f64,
     extra_dx: f64,
-    hover_t: f64,
     press_t: f64,
-    del_hover_t: f64,
-    show_close: bool,
 ) {
     if card_opacity <= 0.001 {
         return;
     }
-    let hovered_bg = blend_color(rgb(26, 26, 28), rgb(36, 36, 42), hover_t.clamp(0., 1.));
-    let card_bg = blend_color(hovered_bg, rgb(46, 46, 52), press_t.clamp(0., 1.));
+    let card_bg = blend_color(rgb(26, 26, 28), rgb(46, 46, 52), press_t.clamp(0., 1.));
     round_opt(
         s,
         card_x,
@@ -9175,6 +9316,24 @@ unsafe fn draw_notif_card(
         card_opacity,
         extra_dx,
     );
+}
+/// Helper to draw a notification card's foreground content (icon, close button, time, app, title, body).
+unsafe fn draw_notif_card_content(
+    dc: Handle,
+    s: &State,
+    notice: &notify::Notice,
+    card_x: f64,
+    card_y: f64,
+    card_w: f64,
+    card_h: f64,
+    card_opacity: f64,
+    extra_dx: f64,
+    del_hover_t: f64,
+    show_close: bool,
+) {
+    if card_opacity <= 0.001 {
+        return;
+    }
 
     // Icon
     let icon_size = 32.;
@@ -9347,7 +9506,17 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
         let dismiss_dx = p * 120.0;
         let dismiss_o = (1.0 - p) * o;
         if dismiss_o > 0.001 {
-            draw_notif_card(
+            draw_notif_card_bg(
+                s,
+                card_x,
+                d.y,
+                card_w,
+                card_h,
+                dismiss_o,
+                dx + dismiss_dx,
+                0.,
+            );
+            draw_notif_card_content(
                 dc,
                 s,
                 &d.notice,
@@ -9357,8 +9526,6 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 card_h,
                 dismiss_o,
                 dx + dismiss_dx,
-                0.,
-                0.,
                 0.,
                 false,
             );
@@ -9373,12 +9540,22 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let scroll_offset =
         (s.notif_scroll as f64 - s.notif_scroll_pos) * (NOTIF_CARD_H + NOTIF_CARD_GAP);
 
+    let notif_edge_fade = |cy: f64| -> f64 {
+        if cy < NOTIF_Y0 - 10. {
+            ((cy - (NOTIF_Y0 - 24.)) / 14.).clamp(0., 1.)
+        } else if cy + card_h > NOTIF_H - 4. {
+            ((NOTIF_H - cy) / (card_h + 4.)).clamp(0., 1.)
+        } else {
+            1.0
+        }
+    };
+
+    let mut visible: Vec<(usize, f64, f64)> = Vec::with_capacity(NOTIF_ROWS);
     for k in 0..NOTIF_ROWS {
         let i = s.notif_scroll + k;
         if i >= n {
             break;
         }
-        let notice = &s.notif_history[i];
         let base_y = NOTIF_Y0 + k as f64 * (NOTIF_CARD_H + NOTIF_CARD_GAP);
 
         // Staggered entrance animation: cards slide up slightly and fade in sequentially
@@ -9399,38 +9576,46 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
         };
 
         let card_y = base_y + scroll_offset + enter_dy + shift_y;
-
-        // Edge fade during smooth scrolling near top and bottom limits
-        let edge_fade = if card_y < NOTIF_Y0 - 10. {
-            ((card_y - (NOTIF_Y0 - 24.)) / 14.).clamp(0., 1.)
-        } else if card_y + card_h > NOTIF_H - 4. {
-            ((NOTIF_H - card_y) / (card_h + 4.)).clamp(0., 1.)
-        } else {
-            1.0
-        };
-
-        let card_opacity = o * enter_o * edge_fade;
+        let card_opacity = o * enter_o * notif_edge_fade(card_y);
         if card_opacity <= 0.001 {
             continue;
         }
+        visible.push((i, card_y, card_opacity));
+    }
 
-        let hover_t = if s.notif_anim.card_hover.last == i as i32 {
-            s.notif_anim.card_hover.a.clamp(0., 1.)
-        } else {
-            0.
-        };
-        let press_t = if s.pressed == 6000 + i as i32 || s.notif_anim.card_hover.last == i as i32 {
+    // Pass 1: base card backgrounds (including isolated active press tint)
+    for &(i, card_y, card_opacity) in &visible {
+        let press_t = if s.notif_anim.press_idx == i as i32 {
             s.notif_anim.press_t.clamp(0., 1.)
         } else {
             0.
         };
-        let del_hover_t = if s.notif_anim.card_hover.last == i as i32 {
+        draw_notif_card_bg(s, card_x, card_y, card_w, card_h, card_opacity, dx, press_t);
+    }
+
+    // Single gliding hover highlight over card surfaces, under foreground content
+    let ch = &s.notif_anim.card_hover;
+    if ch.a > 0.001 && ch.w > 0. {
+        let enter_scale = if s.reduced_motion {
+            1.
+        } else {
+            s.notif_enter_t.clamp(0., 1.)
+        };
+        let ha = 0.065 * ch.a.clamp(0., 1.) * notif_edge_fade(ch.y) * enter_scale * o;
+        if ha > 0.001 {
+            round_alpha_opt(s, ch.x, ch.y, ch.w, ch.h, 10., WHITE, ha, dx);
+        }
+    }
+
+    // Pass 2: card foreground content (icon, close button with isolated del_idx tint, text)
+    for &(i, card_y, card_opacity) in &visible {
+        let notice = &s.notif_history[i];
+        let del_hover_t = if s.notif_anim.del_idx == i as i32 {
             s.notif_anim.del_hover_t.clamp(0., 1.)
         } else {
             0.
         };
-
-        draw_notif_card(
+        draw_notif_card_content(
             dc,
             s,
             notice,
@@ -9440,8 +9625,6 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
             card_h,
             card_opacity,
             dx,
-            hover_t,
-            press_t,
             del_hover_t,
             true,
         );
@@ -11699,6 +11882,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             }
                             s.shelf_hover = -1;
                             s.shelf_remove_hover = -1;
+                            s.shelf_anim.card_hover.reset();
+                            s.shelf_anim.rem_hover_t = 0.;
+                            s.shelf_anim.rem_hover_v = 0.;
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                         } else if let Some(idx) = clicked_idx {
                             if s.shelf_items[idx].is_group() {
@@ -11817,12 +12003,17 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
+                let cal_rows = s.agenda_rows().1;
                 if msg == 0x020a
                     && s.usable()
                     && s.active_tab == TAB_CAL
-                    && s.calendar.selected_schedules().len() > 5
+                    && s.calendar.selected_schedules().len() > cal_rows
                 {
-                    let max_scroll = s.calendar.selected_schedules().len().saturating_sub(5);
+                    let max_scroll = s
+                        .calendar
+                        .selected_schedules()
+                        .len()
+                        .saturating_sub(cal_rows);
                     s.cal_scroll = if delta < 0. {
                         (s.cal_scroll + 1).min(max_scroll)
                     } else {
@@ -14766,21 +14957,38 @@ mod tests {
         s.advance(0.016);
         assert!(s.quick_anim.card_hover.a > 0.);
 
-        // Notification Center: card hover and close hover tint.
+        // Notification Center: gliding card hover, isolated press_idx & del_idx, and clean reset.
         s.active_tab = TAB_NOTIF;
-        s.notif_history.push(notify::Notice {
-            aumid: "App.Test".into(),
-            app: "Test".into(),
-            title: "Hi".into(),
-            body: "Body".into(),
-            icon: None,
-            picture: false,
-            circle: false,
-            arrival: 1,
-        });
+        for title in ["Hi", "Second"] {
+            s.notif_history.push(notify::Notice {
+                aumid: "App.Test".into(),
+                app: "Test".into(),
+                title: title.into(),
+                body: "Body".into(),
+                icon: None,
+                picture: false,
+                circle: false,
+                arrival: 1,
+            });
+        }
         s.hover = 7000;
         s.advance(0.016);
         assert!(s.notif_anim.card_hover.a > 0.);
         assert!(s.notif_anim.del_hover_t > 0.);
+        assert_eq!(s.notif_anim.del_idx, 0);
+
+        // Press on card 0 and drag onto card 1: press_idx stays isolated to 0 and releases cleanly.
+        s.pressed = 6000;
+        s.hover = 6000;
+        s.advance(0.016);
+        assert_eq!(s.notif_anim.press_idx, 0);
+        assert!(s.notif_anim.press_t > 0.);
+        s.hover = 6001;
+        s.advance(0.016);
+        assert_eq!(s.notif_anim.press_idx, 0);
+        assert!(s.notif_anim.reset_interaction());
+        assert_eq!(s.notif_anim.press_idx, -1);
+        assert_eq!(s.notif_anim.del_idx, -1);
+        assert_eq!(s.notif_anim.card_hover.a, 0.);
     }
 }

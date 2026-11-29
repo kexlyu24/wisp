@@ -306,6 +306,8 @@ impl Renderer {
             || !cy.is_finite()
             || !r.is_finite()
             || !w.is_finite()
+            || !start.is_finite()
+            || !sweep.is_finite()
             || !alpha.is_finite()
             || sweep.abs() < 0.05
             || w <= 0.
@@ -1017,6 +1019,7 @@ mod tests {
             r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, 0.0);
             r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, f64::NAN);
             r.ring_alpha(10., 10., 8., 2., 0., 360., 0x00ff_ffff, f64::NAN);
+            r.ring_alpha(10., 10., 8., 2., 0., f64::NAN, 0x00ff_ffff, 0.5);
             r.polygon_alpha([(0., 0.), (10., 0.), (5., 10.)], 0x00ff_ffff, f64::NAN);
             assert_eq!(pixels, before);
             r.round_alpha(-10., -10., 30., 30., 6., 0x00ff_ffff, 0.2);
