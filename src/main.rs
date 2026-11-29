@@ -3406,6 +3406,8 @@ impl State {
         if !self.expanded && self.progress < 0.01 {
             m |= self.cal_anim.day_hover.reset();
             m |= self.cal_anim.row_hover.reset();
+        } else if self.cal_anim.month_t < 0.95 {
+            m |= self.cal_anim.day_hover.reset();
         } else {
             let day_target = if on_cal && (5101..=5131).contains(&self.hover) {
                 let d = self.hover - 5100;
