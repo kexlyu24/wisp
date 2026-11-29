@@ -1588,6 +1588,7 @@ impl State {
         if self.quick_drag.take().is_some()
             || self.vol_drag
             || self.is_dragging
+            || self.drag_source.is_some()
             || self.dragging_input().is_some()
         {
             unsafe {
@@ -1595,6 +1596,7 @@ impl State {
             }
         }
         self.expanded = false;
+        self.notice_hover = false;
         self.hover = -1;
         self.pressed = -1;
         self.shelf_hover = -1;
@@ -10261,7 +10263,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
-                if s.notice_shown() {
+                if s.notice_shown() && s.fullscreen_mode == FullscreenMode::None {
                     s.open_notice(hwnd);
                     return 0;
                 }
@@ -10407,7 +10409,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             _ => {}
                         }
                     }
-                    if !s.expanded {
+                    if !s.expanded && s.fullscreen_mode == FullscreenMode::None {
                         s.expanded = true;
                         s.layout(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -10541,7 +10543,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x205 => {
-                if s.notice_shown() {
+                if s.notice_shown() && s.fullscreen_mode == FullscreenMode::None {
                     s.notice_until = None;
                     s.notice_hover = false;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -10815,7 +10817,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 s.is_dragging = false;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8006 => {
@@ -10867,7 +10871,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x8007 => {
-                if s.dragging_out {
+                if s.dragging_out || s.fullscreen_mode != FullscreenMode::None {
                     return 0;
                 }
                 let screen_x = w as i32;
@@ -13695,6 +13699,7 @@ mod tests {
             s.expanded = true;
             s.progress = 1.0;
             s.covered = true;
+            s.notice_hover = true;
             s.quick_add_mode = true;
             s.todo_editing = true;
             s.hover = 3;
@@ -13703,19 +13708,37 @@ mod tests {
             // WM_MOUSEACTIVATE (0x0021) must always return MA_NOACTIVATE (3).
             assert_eq!(procedure(hwnd, 0x0021, 0, 0), 3);
 
-            // None -> Borderless: collapses UI, clears covered, enables WS_EX_TRANSPARENT, stays visible.
+            // update_fullscreen skips polling while modal_dialog_open, menu_active, or smoke is active.
+            let now = std::time::Instant::now();
+            s.modal_dialog_open = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.modal_dialog_open = false;
+            s.menu_active = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.menu_active = false;
+            s.smoke = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.smoke = false;
+
+            // None -> Borderless: collapses UI, clears covered/notice_hover, enables WS_EX_TRANSPARENT, stays visible.
             s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
             assert_eq!(s.fullscreen_mode, FullscreenMode::Borderless);
             assert!(!s.expanded);
             assert!(!s.covered);
+            assert!(!s.notice_hover);
             assert!(!s.quick_add_mode);
             assert!(!s.todo_editing);
             assert_eq!(s.hover, -1);
             assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
             assert_ne!(IsWindowVisible(hwnd), 0);
 
-            // Hover and OLE drag-enter must not expand while in Borderless HUD mode.
+            // Hover, header click-up, and OLE drag-enter must not expand while in Borderless HUD mode.
             procedure(hwnd, 0x200, 0, (10 << 16) | 10);
+            assert!(!s.expanded);
+            procedure(hwnd, 0x202, 0, (10 << 16) | 10);
             assert!(!s.expanded);
             procedure(hwnd, 0x8004, 0, 0);
             assert!(!s.expanded);
