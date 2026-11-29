@@ -980,6 +980,27 @@ fn quick_drag_drop_target(x: f64, y: f64, start_idx: usize, count: usize) -> Opt
         None
     }
 }
+/// Edge fade factor for a Quick Access card at screen `cy`. Only the card currently
+/// being actively dragged bypasses edge fading; settling cards returning to off-screen
+/// rows fade out cleanly instead of painting over the search bar or header tabs.
+fn quick_card_edge_fade(
+    cy: f64,
+    bottom_row_y: f64,
+    bottom_clip_y: f64,
+    actively_dragged: bool,
+) -> f64 {
+    if actively_dragged {
+        1.0
+    } else if cy < QUICK_Y0 {
+        let t = ((cy - 74.) / (QUICK_Y0 - 74.)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    } else if cy > bottom_row_y {
+        let t = ((bottom_clip_y - cy) / (bottom_clip_y - bottom_row_y)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    } else {
+        1.0
+    }
+}
 
 struct State {
     expanded: bool,
@@ -7429,17 +7450,9 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 let card_hover = dragged.is_none() && s.hover == hit_launch;
                 let del_hover = dragged.is_none() && s.hover == hit_del;
                 let lifted = Some(item_idx) == top_card && s.quick_drag_lift > 0.01;
-                let edge_fade = if lifted {
-                    1.0
-                } else if cy < QUICK_Y0 {
-                    let t = ((cy - 74.) / (QUICK_Y0 - 74.)).clamp(0., 1.);
-                    t * t * (3. - 2. * t)
-                } else if cy > bottom_row_y {
-                    let t = ((bottom_clip_y - cy) / (bottom_clip_y - bottom_row_y)).clamp(0., 1.);
-                    t * t * (3. - 2. * t)
-                } else {
-                    1.0
-                };
+                let actively_dragged = dragged == Some(item_idx) && s.quick_drag_lift > 0.01;
+                let edge_fade =
+                    quick_card_edge_fade(cy, bottom_row_y, bottom_clip_y, actively_dragged);
                 let card_o = go * edge_fade;
                 if card_o <= 0.001 {
                     continue;
@@ -12925,9 +12938,36 @@ mod tests {
         assert_eq!(quick_drag_drop_target(4., 265., 2, 10), None);
         assert_eq!(quick_drag_drop_target(QUICK_W - 4., 265., 2, 10), None);
 
+        // Odd item counts (7 and 9 items -> partial last row with empty bottom-right slot)
+        assert_eq!(quick_drag_drop_target(80., 265., 2, 7), Some(6));
+        assert_eq!(quick_drag_drop_target(300., 265., 2, 7), Some(5));
+        assert_eq!(quick_drag_drop_target(80., 265., 4, 9), Some(8));
+        assert_eq!(quick_drag_drop_target(300., 265., 4, 9), Some(7));
+
         // Non-scrollable list (6 items -> max_scroll = 0) never accepts out-of-grid overshoot
         assert_eq!(quick_drag_drop_target(80., 265., 0, 6), None);
         assert_eq!(quick_drag_drop_target(80., 20., 0, 6), None);
+
+        // Edge fade: actively dragged cards stay opaque at clamped bounds, while settling
+        // off-screen cards fade to 0 before reaching the search bar or panel bottom.
+        let bottom_row_y = QUICK_Y0 + (QUICK_ROWS - 1) as f64 * QUICK_ROW_STEP;
+        let bottom_clip_y = QUICK_H - QUICK_CARD_H;
+        assert_eq!(
+            quick_card_edge_fade(QUICK_Y0 - 8., bottom_row_y, bottom_clip_y, true),
+            1.0
+        );
+        assert_eq!(
+            quick_card_edge_fade(70., bottom_row_y, bottom_clip_y, false),
+            0.0
+        );
+        assert_eq!(
+            quick_card_edge_fade(bottom_clip_y + 4., bottom_row_y, bottom_clip_y, false),
+            0.0
+        );
+        assert_eq!(
+            quick_card_edge_fade(QUICK_Y0, bottom_row_y, bottom_clip_y, false),
+            1.0
+        );
     }
 
     #[test]
@@ -13018,5 +13058,122 @@ mod tests {
         assert_eq!(s.quick_scroll, 0);
         assert_eq!(s.quick_drag_scroll_dir, 0);
         assert_eq!(s.quick_drag_hover, Some(0));
+    }
+
+    #[test]
+    fn quick_drag_wheel_scrolls_and_cancel_messages_reset_autoscroll() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                QUICK_W as i32,
+                QUICK_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+
+            let mut s = create_test_state();
+            s.smoke = true;
+            s.scale = 1.0;
+            s.expanded = true;
+            s.progress = 1.0;
+            s.active_tab = TAB_QUICK;
+            s.tab_from = TAB_QUICK;
+            s.tab_to = TAB_QUICK;
+            s.tab_t = 1.0;
+            s.panel_w = QUICK_W;
+            s.panel_h = QUICK_H;
+            s.quick_items = (0..10)
+                .map(|i| tasks::QuickItem {
+                    name: format!("App {i}"),
+                    command: "notepad".into(),
+                })
+                .collect();
+            s.sync_quick_motion(true);
+            assert!(s.usable());
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            let pack =
+                |x: i16, y: i16| -> isize { ((y as u16 as isize) << 16) | (x as u16 as isize) };
+            let mut r = Rect::default();
+            GetWindowRect(hwnd, &mut r);
+            let wheel_down = ((-120i16 as u16) as usize) << 16;
+            let screen_l =
+                (((r.top + 160) as u16 as isize) << 16) | ((r.left + 100) as u16 as isize);
+
+            let (x0, y0) = quick_card_pos(0);
+            // Pre-threshold press: vertical wheel is consumed without scrolling or switching tabs.
+            procedure(hwnd, 0x201, 0, pack((x0 + 20.) as i16, (y0 + 20.) as i16));
+            assert!(s.quick_drag.is_some_and(|d| !d.active && d.idx == 0));
+            procedure(hwnd, 0x020A, wheel_down, screen_l);
+            assert_eq!(s.quick_scroll, 0);
+            assert_eq!(s.active_tab, TAB_QUICK);
+
+            // Active drag + vertical wheel steps quick_scroll, updates hover, resets dwell, keeps tab.
+            procedure(hwnd, 0x200, 0, pack((x0 + 20.) as i16, 225));
+            assert!(s.quick_drag.is_some_and(|d| d.active));
+            assert_eq!(s.quick_drag_hover, Some(4));
+            s.quick_drag_scroll_dir = 1;
+            s.quick_drag_scroll_t = 0.05;
+            procedure(hwnd, 0x020A, wheel_down, screen_l);
+            assert_eq!(s.quick_scroll, 1);
+            assert_eq!(s.quick_drag_hover, Some(6));
+            assert_eq!(s.quick_drag_scroll_dir, 0);
+            assert_eq!(s.quick_drag_scroll_t, 0.);
+            assert_eq!(s.active_tab, TAB_QUICK);
+
+            // Horizontal wheel during drag is consumed without scrolling or switching tabs.
+            procedure(hwnd, 0x020E, wheel_down, screen_l);
+            assert_eq!(s.quick_scroll, 1);
+            assert_eq!(s.active_tab, TAB_QUICK);
+
+            // Escape cancels active drag, settles dragged item, and resets auto-scroll state.
+            s.quick_drag_scroll_dir = 1;
+            s.quick_drag_scroll_t = 0.1;
+            procedure(hwnd, 0x100, 27, 0);
+            assert!(s.quick_drag.is_none());
+            assert_eq!(s.quick_settling, Some(0));
+            assert!(s.quick_drag_hover.is_none());
+            assert_eq!(s.quick_drag_scroll_dir, 0);
+            assert_eq!(s.quick_drag_scroll_t, 0.);
+
+            // Dragging while scrolled records start_scroll_y and reorders into scrolled overshoot slot.
+            s.quick_scroll = 1;
+            s.quick_scroll_pos = 1.;
+            let moved_name = s.quick_items[2].name.clone();
+            procedure(hwnd, 0x201, 0, pack((x0 + 20.) as i16, (y0 + 20.) as i16));
+            let started = s.quick_drag.unwrap();
+            assert_eq!(started.idx, 2);
+            assert!((started.start_scroll_y - QUICK_ROW_STEP).abs() < 1e-6);
+            procedure(hwnd, 0x200, 0, pack(300, 265));
+            assert_eq!(s.quick_drag_hover, Some(7));
+            procedure(hwnd, 0x202, 0, pack(300, 265));
+            assert!(s.quick_drag.is_none());
+            assert_eq!(s.quick_items[7].name, moved_name);
+            assert_eq!(s.quick_settling, Some(7));
+
+            // WM_CAPTURECHANGED cancels active drag and resets auto-scroll state.
+            procedure(hwnd, 0x201, 0, pack((x0 + 20.) as i16, (y0 + 20.) as i16));
+            procedure(hwnd, 0x200, 0, pack((x0 + 20.) as i16, 225));
+            s.quick_drag_scroll_dir = -1;
+            s.quick_drag_scroll_t = 0.1;
+            procedure(hwnd, 0x215, 0, 0);
+            assert!(s.quick_drag.is_none());
+            assert_eq!(s.quick_settling, Some(2));
+            assert!(s.quick_drag_hover.is_none());
+            assert_eq!(s.quick_drag_scroll_dir, 0);
+            assert_eq!(s.quick_drag_scroll_t, 0.);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
     }
 }
