@@ -178,6 +178,7 @@ extern "system" {
     ) -> i32;
     fn DestroyMenu(menu: Handle) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn GetForegroundWindow() -> Hwnd;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn ChangeWindowMessageFilter(msg: u32, action: u32) -> i32;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
@@ -277,6 +278,7 @@ extern "system" {
         effect: *mut u32,
     ) -> i32;
     fn ILFree(pidl: *mut c_void);
+    fn SHQueryUserNotificationState(state: *mut u32) -> i32;
 }
 #[repr(C)]
 struct OpenFileNameW {
@@ -756,6 +758,25 @@ const TAB_QUICK: usize = 5;
 const TAB_NOTIF: usize = 6;
 const TAB_COUNT: usize = 7;
 pub(crate) const HEADER_SETTINGS: i32 = 11;
+const HEADER_HOVER_SLOTS: usize = TAB_COUNT + 2;
+const HEADER_HOVER_CLEAR: usize = TAB_COUNT;
+const HEADER_HOVER_GEAR: usize = TAB_COUNT + 1;
+const HEADER_HOVER_PILL_ALPHA: f64 = 0.12;
+const HEADER_HOVER_LIFT: f64 = 1.5;
+fn header_hover_slot(hit: i32) -> Option<usize> {
+    if (0..TAB_COUNT as i32).contains(&hit) {
+        Some(hit as usize)
+    } else if hit == 10 {
+        Some(HEADER_HOVER_CLEAR)
+    } else if hit == HEADER_SETTINGS {
+        Some(HEADER_HOVER_GEAR)
+    } else {
+        None
+    }
+}
+fn is_right_aligned_header_hit(hit: i32) -> bool {
+    hit == TAB_NOTIF as i32 || hit == 10 || hit == HEADER_SETTINGS
+}
 fn page_w(tab: usize) -> f64 {
     [NP_W, CAL_W, TODO_W, POMO_W, EXP_W, QUICK_W, NOTIF_W][tab.min(TAB_COUNT - 1)]
 }
@@ -1149,6 +1170,18 @@ struct State {
     shelf_hover: i32,
     shelf_remove_hover: i32,
     tab_hover: i32,
+    header_hover_last: i32,
+    header_hover_clear_tab: usize,
+    header_hover_panel_w: f64,
+    header_hover_x: f64,
+    header_hover_vx: f64,
+    header_hover_w: f64,
+    header_hover_vw: f64,
+    header_hover_a: f64,
+    header_hover_va: f64,
+    header_item_t: [f64; HEADER_HOVER_SLOTS],
+    header_item_v: [f64; HEADER_HOVER_SLOTS],
+    header_hover_moving: bool,
     add_button_hover: bool,
     active_folder: Option<usize>,
     breadcrumb_hover: bool,
@@ -1205,6 +1238,8 @@ struct State {
     cover_checked: std::time::Instant,
     cover_switched: std::time::Instant,
     cover_w: f64,
+    fullscreen_mode: FullscreenMode,
+    fullscreen_checked: Option<std::time::Instant>,
     deep_idle_ticks: u32,
 }
 impl State {
@@ -1475,6 +1510,18 @@ impl State {
             shelf_hover: -1,
             shelf_remove_hover: -1,
             tab_hover: -1,
+            header_hover_last: -1,
+            header_hover_clear_tab: usize::MAX,
+            header_hover_panel_w: 0.,
+            header_hover_x: 0.,
+            header_hover_vx: 0.,
+            header_hover_w: 0.,
+            header_hover_vw: 0.,
+            header_hover_a: 0.,
+            header_hover_va: 0.,
+            header_item_t: [0.; HEADER_HOVER_SLOTS],
+            header_item_v: [0.; HEADER_HOVER_SLOTS],
+            header_hover_moving: false,
             add_button_hover: false,
             active_folder: None,
             breadcrumb_hover: false,
@@ -1517,6 +1564,8 @@ impl State {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            fullscreen_mode: FullscreenMode::None,
+            fullscreen_checked: None,
             deep_idle_ticks: 0,
             settings: loaded_settings,
             main_hwnd: hwnd,
@@ -1593,10 +1642,123 @@ impl State {
         (1. - self.notice_t.clamp(0., 1.) * 2.5).clamp(0., 1.)
             * (1. - self.mini_t.clamp(0., 1.) * 2.5).clamp(0., 1.)
     }
+    /// Collapses transient UI, drags, and typing state when entering fullscreen game mode.
+    fn collapse_for_fullscreen(&mut self) {
+        if self.quick_drag.take().is_some()
+            || self.vol_drag
+            || self.is_dragging
+            || self.drag_source.is_some()
+            || self.dragging_input().is_some()
+        {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+        self.expanded = false;
+        self.notice_hover = false;
+        self.hover = -1;
+        self.pressed = -1;
+        self.shelf_hover = -1;
+        self.shelf_remove_hover = -1;
+        self.tab_hover = -1;
+        self.add_button_hover = false;
+        self.breadcrumb_hover = false;
+        self.drag_source = None;
+        self.drag_target = None;
+        self.is_dragging = false;
+        self.ole_drag_target = None;
+        self.vol_drag = false;
+        self.quick_drag_hover = None;
+        self.quick_settling = None;
+        self.reset_quick_drag_scroll();
+        self.todo_editing = false;
+        self.cal_editing = false;
+        self.quick_editing = false;
+        self.quick_add_mode = false;
+        self.alert_until = None;
+        self.todo_editor.end_interaction();
+        self.end_input_drag();
+    }
+    /// Transitions Wisp between normal desktop mode, Borderless click-through HUD mode,
+    /// and Exclusive fullscreen hidden mode (`SW_HIDE`).
+    unsafe fn apply_fullscreen_mode(&mut self, hwnd: Hwnd, next: FullscreenMode) {
+        let prev = self.fullscreen_mode;
+        if prev == next {
+            return;
+        }
+        self.fullscreen_mode = next;
+        match next {
+            FullscreenMode::Exclusive => {
+                self.collapse_for_fullscreen();
+                self.progress = 0.;
+                self.velocity = 0.;
+                self.notice = None;
+                self.notice_until = None;
+                self.notice_hover = false;
+                self.notice_t = 0.;
+                self.notice_v = 0.;
+                self.notices.clear();
+                self.covered = false;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                self.mini_t = 0.;
+                self.mini_v = 0.;
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_icon(None);
+                }
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, 0);
+                }
+            }
+            FullscreenMode::Borderless => {
+                self.collapse_for_fullscreen();
+                self.covered = false;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                if !hwnd.is_null() {
+                    set_click_through(hwnd, true);
+                    self.layout(hwnd);
+                    if prev == FullscreenMode::Exclusive {
+                        ShowWindow(hwnd, 4);
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            FullscreenMode::None => {
+                if !hwnd.is_null() {
+                    set_click_through(hwnd, false);
+                    if prev == FullscreenMode::Exclusive {
+                        self.layout(hwnd);
+                        ShowWindow(hwnd, 4);
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+        }
+    }
+    /// Polls primary-monitor fullscreen state every 250 ms so Exclusive fullscreen games hide Wisp
+    /// completely and Windowed/Borderless fullscreen games keep Wisp visible as a click-through HUD.
+    unsafe fn update_fullscreen(&mut self, hwnd: Hwnd, now: std::time::Instant) {
+        if self.smoke || self.modal_dialog_open || self.menu_active {
+            return;
+        }
+        let due = self.fullscreen_checked.map_or(true, |t| {
+            now.duration_since(t) >= std::time::Duration::from_millis(250)
+        });
+        if !due {
+            return;
+        }
+        self.fullscreen_checked = Some(now);
+        let next = detect_fullscreen_mode(hwnd, self.settings_win.hwnd());
+        self.apply_fullscreen_mode(hwnd, next);
+    }
     /// Checks a few times a second whether the closed notch would cover another window (say, a maximized
     /// browser's tabs). A change must be seen twice in a row, so windows passing by don't make it flicker.
     unsafe fn update_cover(&mut self, hwnd: Hwnd, now: std::time::Instant) {
-        if self.smoke || !self.settings.minimal_when_covering {
+        if self.smoke
+            || !self.settings.minimal_when_covering
+            || self.fullscreen_mode != FullscreenMode::None
+        {
             self.covered = false;
             return;
         }
@@ -1982,6 +2144,165 @@ impl State {
             TAB_NOTIF => !self.notif_history.is_empty(),
             _ => false,
         }
+    }
+    fn header_target_rect(&self, hit: i32) -> Option<(f64, f64)> {
+        if (0..TAB_COUNT as i32).contains(&hit) {
+            Some(self.tab_x(hit as usize))
+        } else if hit == 10 && self.has_clear(self.active_tab) {
+            Some(clear_rect(self.panel_w_now(), self.active_tab))
+        } else if hit == HEADER_SETTINGS {
+            Some(gear_rect(self.panel_w_now()))
+        } else {
+            None
+        }
+    }
+    fn advance_header_hover(&mut self, dt: f64) -> bool {
+        let cur_w = self.panel_w_now();
+        if !self.expanded && self.progress < 0.01 {
+            let had = self.header_hover_a != 0.
+                || self.header_hover_va != 0.
+                || self.header_item_t.iter().any(|&t| t != 0.)
+                || self.header_item_v.iter().any(|&v| v != 0.);
+            self.header_hover_last = -1;
+            self.header_hover_clear_tab = usize::MAX;
+            self.header_hover_panel_w = cur_w;
+            self.header_hover_a = 0.;
+            self.header_hover_va = 0.;
+            self.header_hover_vx = 0.;
+            self.header_hover_vw = 0.;
+            self.header_item_t = [0.; HEADER_HOVER_SLOTS];
+            self.header_item_v = [0.; HEADER_HOVER_SLOTS];
+            self.header_hover_moving = false;
+            return had;
+        }
+        let active_hit = if self.header_target_rect(self.tab_hover).is_some() {
+            self.tab_hover
+        } else {
+            -1
+        };
+        let anchor = if active_hit >= 0 {
+            active_hit
+        } else {
+            self.header_hover_last
+        };
+        if self.header_hover_a > 0.001
+            && self.header_hover_panel_w > 0.
+            && is_right_aligned_header_hit(anchor)
+        {
+            self.header_hover_x += cur_w - self.header_hover_panel_w;
+        }
+        self.header_hover_panel_w = cur_w;
+        let mut moving = false;
+        let alpha_target = if active_hit >= 0 {
+            let (tx, tw) = self.header_target_rect(active_hit).unwrap();
+            let fresh = self.header_hover_a < 0.02 || self.header_hover_w <= 0.;
+            if self.reduced_motion || fresh {
+                moving |= self.header_hover_x != tx
+                    || self.header_hover_w != tw
+                    || self.header_hover_vx != 0.
+                    || self.header_hover_vw != 0.;
+                self.header_hover_x = tx;
+                self.header_hover_vx = 0.;
+                self.header_hover_w = tw;
+                self.header_hover_vw = 0.;
+            } else {
+                moving |= spring(
+                    &mut self.header_hover_x,
+                    &mut self.header_hover_vx,
+                    tx,
+                    28.,
+                    0.86,
+                    dt,
+                );
+                moving |= spring(
+                    &mut self.header_hover_w,
+                    &mut self.header_hover_vw,
+                    tw,
+                    28.,
+                    0.86,
+                    dt,
+                );
+            }
+            self.header_hover_last = active_hit;
+            if active_hit == 10 {
+                self.header_hover_clear_tab = self.active_tab;
+            }
+            1.
+        } else {
+            if self.header_hover_a > 0.001 {
+                if let Some((tx, tw)) = self.header_target_rect(self.header_hover_last) {
+                    if self.reduced_motion {
+                        self.header_hover_x = tx;
+                        self.header_hover_vx = 0.;
+                        self.header_hover_w = tw;
+                        self.header_hover_vw = 0.;
+                    } else {
+                        moving |= spring(
+                            &mut self.header_hover_x,
+                            &mut self.header_hover_vx,
+                            tx,
+                            28.,
+                            0.86,
+                            dt,
+                        );
+                        moving |= spring(
+                            &mut self.header_hover_w,
+                            &mut self.header_hover_vw,
+                            tw,
+                            28.,
+                            0.86,
+                            dt,
+                        );
+                    }
+                }
+            }
+            0.
+        };
+        if self.reduced_motion {
+            moving |= self.header_hover_a != alpha_target || self.header_hover_va != 0.;
+            self.header_hover_a = alpha_target;
+            self.header_hover_va = 0.;
+        } else {
+            moving |= spring(
+                &mut self.header_hover_a,
+                &mut self.header_hover_va,
+                alpha_target,
+                24.,
+                1.,
+                dt,
+            );
+        }
+        if active_hit < 0 && self.header_hover_a <= 0.001 && self.header_hover_va == 0. {
+            self.header_hover_last = -1;
+            self.header_hover_vx = 0.;
+            self.header_hover_vw = 0.;
+        }
+        let active_slot = header_hover_slot(active_hit);
+        for k in 0..HEADER_HOVER_SLOTS {
+            let target = if active_slot == Some(k) { 1. } else { 0. };
+            if self.reduced_motion {
+                moving |= self.header_item_t[k] != target || self.header_item_v[k] != 0.;
+                self.header_item_t[k] = target;
+                self.header_item_v[k] = 0.;
+            } else {
+                moving |= spring(
+                    &mut self.header_item_t[k],
+                    &mut self.header_item_v[k],
+                    target,
+                    26.,
+                    0.82,
+                    dt,
+                );
+            }
+        }
+        if active_hit != 10
+            && self.header_item_t[HEADER_HOVER_CLEAR] <= 0.001
+            && self.header_item_v[HEADER_HOVER_CLEAR] == 0.
+        {
+            self.header_hover_clear_tab = usize::MAX;
+        }
+        self.header_hover_moving = moving;
+        moving
     }
     /// Header targets: 0..TAB_COUNT page tabs, 10 Clear, 11 Settings popup toggle, 12 folder breadcrumb, -1 none.
     fn header_hit(&self, x: f64, y: f64) -> i32 {
@@ -3114,6 +3435,7 @@ impl State {
             self.clear_quick_add_inputs();
         }
         let quick_animating = self.advance_quick_motion(dt);
+        let header_hover_animating = self.advance_header_hover(dt);
         let pomo_animating = self.advance_pomo_anim(dt);
         let music_animating = self.advance_music_anim(dt);
         let cal_animating = self.advance_cal_anim(dt);
@@ -3154,6 +3476,7 @@ impl State {
             || quick_scroll_animating
             || quick_add_animating
             || quick_animating
+            || header_hover_animating
             || self.ui_animating
     }
     fn advance_pomo_anim(&mut self, dt: f64) -> bool {
@@ -4165,14 +4488,19 @@ impl State {
                     self.notif_shift_v = 0.0;
                     self.notif_shift_idx = 1;
                 }
-                self.notices.push_back(notice);
-                if self.notices.len() > 4 {
-                    self.notices.pop_front();
+                if self.fullscreen_mode != FullscreenMode::Exclusive {
+                    self.notices.push_back(notice);
+                    if self.notices.len() > 4 {
+                        self.notices.pop_front();
+                    }
                 }
             }
-            if received {
+            if received && self.fullscreen_mode != FullscreenMode::Exclusive {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
+        }
+        if self.fullscreen_mode == FullscreenMode::Exclusive {
+            return;
         }
         if let Some(until) = self.notice_until {
             if self.expanded || (now >= until && !self.notice_hover) {
@@ -4389,8 +4717,11 @@ impl State {
     /// without CAPTUREBLT skips layered windows.
     unsafe fn update_backdrop(&mut self) {
         let style = self.settings.bg_style;
-        let wanted =
-            !self.smoke && self.progress > 0.001 && style <= 2 && self.settings.bg_opacity < 100;
+        let wanted = !self.smoke
+            && self.fullscreen_mode == FullscreenMode::None
+            && self.progress > 0.001
+            && style <= 2
+            && self.settings.bg_opacity < 100;
         use std::sync::atomic::Ordering;
         if !wanted {
             if let Ok(mut b) = self.backdrop.lock() {
@@ -4692,28 +5023,33 @@ impl State {
         self.ole_drag_target = None;
         if added || !paths.is_empty() {
             self.active_tab = TAB_SHELF;
-            if !self.expanded {
+            if !self.expanded && self.fullscreen_mode == FullscreenMode::None {
                 self.expanded = true;
                 unsafe {
                     self.layout(hwnd);
                 }
             }
-            unsafe {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+            if self.fullscreen_mode != FullscreenMode::Exclusive {
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
             }
         }
     }
     unsafe fn layout(&self, hwnd: Hwnd) {
+        if self.fullscreen_mode == FullscreenMode::Exclusive {
+            return;
+        }
         let w = self.px(self.panel_w_now());
         let h = self.px(self.panel_h_now());
         SetWindowPos(
             hwnd,
-            -1isize as Hwnd,
+            null_mut(),
             (GetSystemMetrics(0) - w) / 2,
             0,
             w,
             h,
-            0x10,
+            0x10 | 0x04,
         );
     }
 }
@@ -10061,9 +10397,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         let (fx, fw) = s.tab_x(s.tab_from);
         let (tx, tw) = s.tab_x(s.tab_to);
         let t = s.tab_t;
-        if (0..TAB_COUNT as i32).contains(&s.tab_hover) && s.tab_hover as usize != s.active_tab {
-            let (hx, hw) = s.tab_x(s.tab_hover as usize);
-            pill_opt(s, hx, 10., hw, 24., rgb(28, 28, 30), rv, 0.);
+        if s.header_hover_a > 0.001 && s.header_hover_w > 0. {
+            pill_alpha_opt(
+                s,
+                s.header_hover_x,
+                10.,
+                s.header_hover_w,
+                24.,
+                WHITE,
+                HEADER_HOVER_PILL_ALPHA * s.header_hover_a.clamp(0., 1.) * rv,
+                0.,
+            );
         }
         pill_opt(
             s,
@@ -10079,16 +10423,50 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             rv,
             0.,
         );
-        let lit = |i: usize| blend_color(SECONDARY, WHITE, mix[i].0);
-        icon_opt(s, 2, s.tab_x(TAB_MUSIC).0 + 8., 13., lit(TAB_MUSIC), rv, 0.);
-        icon_opt(s, 5, s.tab_x(TAB_CAL).0 + 8., 13., lit(TAB_CAL), rv, 0.);
-        icon_opt(s, 6, s.tab_x(TAB_TODO).0 + 8., 13., lit(TAB_TODO), rv, 0.);
-        icon_opt(s, 7, s.tab_x(TAB_POMO).0 + 8., 12.5, lit(TAB_POMO), rv, 0.);
+        let hover_t = |i: usize| s.header_item_t[i].clamp(0., 1.);
+        let lift = |i: usize| hover_t(i) * HEADER_HOVER_LIFT;
+        let lit = |i: usize| blend_color(SECONDARY, WHITE, mix[i].0.max(hover_t(i) * 0.85));
+        icon_opt(
+            s,
+            2,
+            s.tab_x(TAB_MUSIC).0 + 8.,
+            13. - lift(TAB_MUSIC),
+            lit(TAB_MUSIC),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            5,
+            s.tab_x(TAB_CAL).0 + 8.,
+            13. - lift(TAB_CAL),
+            lit(TAB_CAL),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            6,
+            s.tab_x(TAB_TODO).0 + 8.,
+            13. - lift(TAB_TODO),
+            lit(TAB_TODO),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            7,
+            s.tab_x(TAB_POMO).0 + 8.,
+            12.5 - lift(TAB_POMO),
+            lit(TAB_POMO),
+            rv,
+            0.,
+        );
         if s.pomo.running {
             pill_opt(
                 s,
                 s.tab_x(TAB_POMO).0 + 25.,
-                25.,
+                25. - lift(TAB_POMO),
                 5.,
                 5.,
                 phase_color(s.pomo.phase),
@@ -10096,11 +10474,12 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 0.,
             );
         }
+        let shelf_lift = lift(TAB_SHELF);
         icon_opt(
             s,
             3,
             s.tab_x(TAB_SHELF).0 + 8.,
-            12.5,
+            12.5 - shelf_lift,
             lit(TAB_SHELF),
             rv,
             0.,
@@ -10109,7 +10488,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         if total_count > 0 {
             let bw = s.shelf_tab_w() - 36.;
             let bx = s.tab_x(TAB_SHELF).0 + 28.;
-            pill_opt(s, bx, 15., bw, 14., rgb(66, 66, 70), rv, 0.);
+            pill_opt(s, bx, 15. - shelf_lift, bw, 14., rgb(66, 66, 70), rv, 0.);
             text_opt(
                 dc,
                 s,
@@ -10117,7 +10496,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 &total_count.to_string(),
                 WHITE,
                 bx,
-                14.,
+                14. - shelf_lift,
                 bw,
                 16.,
                 true,
@@ -10129,17 +10508,18 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             s,
             11,
             s.tab_x(TAB_QUICK).0 + 8.,
-            13.,
+            13. - lift(TAB_QUICK),
             lit(TAB_QUICK),
             rv,
             0.,
         );
+        let notif_lift = lift(TAB_NOTIF);
         let bell_hop = s.notif_bell_bounce * 2.5;
         icon_opt(
             s,
             13,
             s.tab_x(TAB_NOTIF).0 + 8.,
-            13. - bell_hop,
+            13. - bell_hop - notif_lift,
             lit(TAB_NOTIF),
             rv,
             0.,
@@ -10150,7 +10530,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             pill_opt(
                 s,
                 s.tab_x(TAB_NOTIF).0 + 22. + bpos,
-                12. + bpos,
+                12. + bpos - notif_lift,
                 bsize,
                 bsize,
                 RED,
@@ -10159,34 +10539,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             );
         }
         let (gx, gw) = gear_rect(cur_w);
-        let gear_hover = s.tab_hover == HEADER_SETTINGS;
         let gear_open = s.settings_win.is_open();
-        if gear_hover || gear_open {
-            pill_opt(
-                s,
-                gx,
-                10.,
-                gw,
-                24.,
-                if gear_open {
-                    rgb(40, 40, 43)
-                } else {
-                    rgb(28, 28, 30)
-                },
-                rv,
-                0.,
-            );
+        let gear_h = hover_t(HEADER_HOVER_GEAR);
+        if gear_open {
+            pill_opt(s, gx, 10., gw, 24., rgb(40, 40, 43), rv, 0.);
         }
         icon_opt(
             s,
             10,
             gx + 8.,
-            13.,
-            if gear_hover || gear_open {
-                WHITE
-            } else {
-                SECONDARY
-            },
+            13. - gear_h * HEADER_HOVER_LIFT,
+            blend_color(SECONDARY, WHITE, if gear_open { 1. } else { gear_h }),
             rv,
             0.,
         );
@@ -10200,16 +10563,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 continue;
             }
             let (cx, cw) = clear_rect(cur_w, tab);
-            let hover = s.tab_hover == 10 && s.active_tab == tab;
-            if hover {
-                pill_opt(s, cx, 10., cw, 24., rgb(40, 40, 43), o, 0.);
-            }
+            let clear_h = if s.header_hover_clear_tab == tab {
+                hover_t(HEADER_HOVER_CLEAR)
+            } else {
+                0.
+            };
             text_opt(
                 dc,
                 s,
                 2,
                 label,
-                if hover { WHITE } else { SECONDARY },
+                blend_color(SECONDARY, WHITE, clear_h),
                 cx,
                 12.,
                 cw,
@@ -10843,12 +11207,23 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 .store(PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
         }
         match msg {
+            0x0021 => return 3,
             0x14 => return 1,
             0x0f => {
+                if s.fullscreen_mode == FullscreenMode::Exclusive {
+                    let mut ps: Paint = std::mem::zeroed();
+                    BeginPaint(hwnd, &mut ps);
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
                 paint(hwnd, s);
                 return 0;
             }
             0x8001 => {
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(s.last_frame).as_secs_f64();
+                s.last_frame = now;
+                s.update_fullscreen(hwnd, now);
                 let web_result = s.web_drop_rx.as_ref().and_then(|rx| match rx.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -10872,14 +11247,19 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             s.shelf_alert = Some(format!("Image download failed: {e}"));
                         }
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
-                if s.shelf_alert.is_some() && !s.expanded {
+                if s.shelf_alert.is_some()
+                    && !s.expanded
+                    && s.fullscreen_mode == FullscreenMode::None
+                {
                     s.expanded = true;
                     s.layout(hwnd);
                 }
                 let updater_changed = s.updater.poll();
-                if updater_changed {
+                if updater_changed && s.fullscreen_mode != FullscreenMode::Exclusive {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 s.ticks += 1;
@@ -10916,7 +11296,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             }
                         }
                         s.request_lyrics();
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 }
                 let replies: Vec<lyrics::Reply> = s
@@ -10929,7 +11311,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.lyrics = reply.status;
                         s.reset_lyric_manual();
                         s.lyric_heights.borrow_mut().clear();
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 }
                 if !s.smoke
@@ -10950,7 +11334,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     if level != s.vol_level || muted != s.vol_muted {
                         s.vol_level = level;
                         s.vol_muted = muted;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 } else if (!s.expanded || s.active_tab != TAB_MUSIC) && !s.volume.app().is_empty() {
                     s.volume.disconnect();
@@ -10984,13 +11370,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.shelf_saved = data;
                     }
                 }
-                let now = std::time::Instant::now();
-                let dt = now.duration_since(s.last_frame).as_secs_f64();
-                s.last_frame = now;
                 if s.pomo.tick(now) {
                     // Like a Live Activity alert: chime, open on the timer page, close again after a few seconds.
                     MessageBeep(0x40);
-                    if !s.smoke {
+                    if !s.smoke && s.fullscreen_mode == FullscreenMode::None {
                         s.active_tab = TAB_POMO;
                         if !s.expanded {
                             s.expanded = true;
@@ -10998,7 +11381,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         }
                         s.alert_until = Some(now + std::time::Duration::from_secs(5));
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 if let Some(until) = s.alert_until {
                     if now >= until {
@@ -11025,10 +11410,13 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let pomo_sec = s.pomo.remaining(now).ceil() as i64;
                 if pomo_sec != s.last_pomo_sec {
                     s.last_pomo_sec = pomo_sec;
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 if (s.todo_editing || s.cal_editing || s.quick_editing || s.quick_add_mode)
                     && s.ticks % 15 == 0
+                    && s.fullscreen_mode != FullscreenMode::Exclusive
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -11058,7 +11446,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.clyric_t != prev_ct
                     || s.notice_t != prev_nt
                     || s.mini_t != prev_mini;
-                if animating {
+                if animating && s.fullscreen_mode != FullscreenMode::Exclusive {
                     if resized {
                         s.layout(hwnd);
                     }
@@ -11073,24 +11461,35 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 // How fast the frame thread runs next (see the thread in main): vsync-locked while the notch
                 // itself moves, a cheaper timer at the display rate while only the waveform or a lyric line
                 // moves (or the panel is open), and ~10 ticks a second when nothing does.
-                let motion = s.smoke
-                    || resized
-                    || settings_sw_moving
-                    || s.ui_animating
-                    || s.tab_t != prev_tab
-                    || s.lyrics_t != prev_lt
-                    || s.is_dragging
-                    || s.dragging_out
-                    || s.quick_drag.is_some_and(|d| d.active)
-                    || s.quick_settling.is_some();
-                let ambient = animating
-                    || s.expanded
-                    || s.media.playing
-                    || s.notice.is_some()
-                    || !s.notices.is_empty()
-                    || s.alert_until.is_some()
-                    || s.lyric_manual_until.is_some()
-                    || (s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading);
+                let exclusive_hidden = s.fullscreen_mode == FullscreenMode::Exclusive;
+                let motion = if exclusive_hidden {
+                    settings_sw_moving
+                } else {
+                    s.smoke
+                        || resized
+                        || settings_sw_moving
+                        || s.header_hover_moving
+                        || s.ui_animating
+                        || s.tab_t != prev_tab
+                        || s.lyrics_t != prev_lt
+                        || s.is_dragging
+                        || s.dragging_out
+                        || s.quick_drag.is_some_and(|d| d.active)
+                        || s.quick_settling.is_some()
+                };
+                let ambient = if exclusive_hidden {
+                    s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading
+                } else {
+                    animating
+                        || s.expanded
+                        || s.media.playing
+                        || s.notice.is_some()
+                        || !s.notices.is_empty()
+                        || s.alert_until.is_some()
+                        || s.lyric_manual_until.is_some()
+                        || (s.settings_win.is_open()
+                            && s.updater.phase == updater::Phase::Downloading)
+                };
                 let pace_target = if motion {
                     PACE_MOTION
                 } else if ambient {
@@ -11133,12 +11532,15 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 if minute_changed {
                     s.last_minute = now_time.minute;
                 }
-                if (!s.expanded && (s.media.playing || s.play_progress > 0.) && !s.reduced_motion)
-                    || (s.expanded
-                        && s.active_tab == TAB_MUSIC
-                        && (s.media.playing || s.lyrics_on)
+                if s.fullscreen_mode != FullscreenMode::Exclusive
+                    && ((!s.expanded
+                        && (s.media.playing || s.play_progress > 0.)
                         && !s.reduced_motion)
-                    || (!s.expanded && !s.media.playing && minute_changed)
+                        || (s.expanded
+                            && s.active_tab == TAB_MUSIC
+                            && (s.media.playing || s.lyrics_on)
+                            && !s.reduced_motion)
+                        || (!s.expanded && !s.media.playing && minute_changed))
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -11212,7 +11614,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         return 0;
                     }
                 }
-                UpdateWindow(hwnd);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    UpdateWindow(hwnd);
+                }
                 return 0;
             }
             0x200 => {
@@ -11242,7 +11646,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.notice_hover = true;
                     return 0;
                 }
-                if !s.smoke && !s.expanded && s.settings.open_on_hover {
+                if !s.smoke
+                    && !s.expanded
+                    && s.settings.open_on_hover
+                    && s.fullscreen_mode == FullscreenMode::None
+                {
                     s.expanded = true;
                     s.layout(hwnd);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -11711,7 +12119,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
-                if s.notice_shown() {
+                if s.notice_shown() && s.fullscreen_mode == FullscreenMode::None {
                     s.open_notice(hwnd);
                     return 0;
                 }
@@ -11857,7 +12265,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             _ => {}
                         }
                     }
-                    if !s.expanded {
+                    if !s.expanded && s.fullscreen_mode == FullscreenMode::None {
                         s.expanded = true;
                         s.layout(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -11994,7 +12402,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x205 => {
-                if s.notice_shown() {
+                if s.notice_shown() && s.fullscreen_mode == FullscreenMode::None {
                     s.notice_until = None;
                     s.notice_hover = false;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -12246,7 +12654,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x8004 => {
-                if s.dragging_out {
+                if s.dragging_out || s.fullscreen_mode != FullscreenMode::None {
                     return 0;
                 }
                 s.expanded = true;
@@ -12273,7 +12681,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 s.is_dragging = false;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8006 => {
@@ -12282,11 +12692,15 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 let paths = &*(w as *const Vec<String>);
                 s.add_shelf_items(paths, hwnd);
-                s.expanded = true;
+                if s.fullscreen_mode == FullscreenMode::None {
+                    s.expanded = true;
+                }
                 s.active_tab = TAB_SHELF;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8008 => {
@@ -12309,15 +12723,19 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     diagnostics::log("WARN","shelf","Browser image drop rejected: no supported HTTPS image source; format details recorded during extraction");
                     s.shelf_alert=Some("This content is not supported. Wisp could not find a direct HTTPS image source. Browser-local or login-protected images may not be accessible.".into());
                 }
-                s.expanded = true;
+                if s.fullscreen_mode == FullscreenMode::None {
+                    s.expanded = true;
+                }
                 s.active_tab = TAB_SHELF;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8007 => {
-                if s.dragging_out {
+                if s.dragging_out || s.fullscreen_mode != FullscreenMode::None {
                     return 0;
                 }
                 let screen_x = w as i32;
@@ -12592,6 +13010,8 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x7e | 0x2e0 => {
+                s.fullscreen_checked = None;
+                s.update_fullscreen(hwnd, std::time::Instant::now());
                 s.layout(hwnd);
                 return 0;
             }
@@ -12629,8 +13049,77 @@ extern "system" {
     fn IsIconic(hwnd: Hwnd) -> i32;
     fn GetClassNameW(hwnd: Hwnd, name: *mut u16, count: i32) -> i32;
 }
-/// Windows hidden by DWM (other virtual desktops, suspended Store apps) still report as visible.
-unsafe fn cloaked(hwnd: Hwnd) -> bool {
+/// Fullscreen state of the active foreground window on the primary display.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FullscreenMode {
+    /// Normal desktop or maximized window: notch is visible and interactive.
+    None,
+    /// Borderless / windowed-fullscreen game or fullscreen browser video on primary display:
+    /// notch stays visible as a passive click-through HUD (`WS_EX_TRANSPARENT`).
+    Borderless,
+    /// Exclusive Direct3D fullscreen (or DXGI topmost fullscreen) on primary display:
+    /// notch hides completely (`SW_HIDE`) with zero paint, layout, or screen capture work.
+    Exclusive,
+}
+struct ForegroundInfo {
+    quns: u32,
+    is_own: bool,
+    is_desktop_or_shell: bool,
+    visible_and_unminimized: bool,
+    rect: Rect,
+    screen_w: i32,
+    screen_h: i32,
+    style: u32,
+    ex_style: u32,
+}
+fn is_desktop_or_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+fn classify_fullscreen_mode(info: &ForegroundInfo) -> FullscreenMode {
+    const QUNS_BUSY: u32 = 2;
+    const QUNS_RUNNING_D3D_FULL_SCREEN: u32 = 3;
+    const QUNS_PRESENTATION_MODE: u32 = 4;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+
+    if info.is_own || info.is_desktop_or_shell || !info.visible_and_unminimized {
+        return FullscreenMode::None;
+    }
+    if info.screen_w <= 0 || info.screen_h <= 0 {
+        return FullscreenMode::None;
+    }
+    let r = info.rect;
+    if r.right <= r.left || r.bottom <= r.top {
+        return FullscreenMode::None;
+    }
+    let cx = r.left + (r.right - r.left) / 2;
+    let cy = r.top + (r.bottom - r.top) / 2;
+    let on_primary = (0..info.screen_w).contains(&cx) && (0..info.screen_h).contains(&cy);
+    if !on_primary {
+        return FullscreenMode::None;
+    }
+    if info.quns == QUNS_RUNNING_D3D_FULL_SCREEN {
+        return FullscreenMode::Exclusive;
+    }
+    let covers_primary =
+        r.left <= 0 && r.top <= 0 && r.right >= info.screen_w && r.bottom >= info.screen_h;
+    if !covers_primary {
+        return FullscreenMode::None;
+    }
+    let has_caption = (info.style & WS_CAPTION) == WS_CAPTION;
+    let is_topmost = (info.ex_style & WS_EX_TOPMOST) != 0;
+    if !has_caption && is_topmost {
+        return FullscreenMode::Exclusive;
+    }
+    if !has_caption || info.quns == QUNS_BUSY || info.quns == QUNS_PRESENTATION_MODE {
+        return FullscreenMode::Borderless;
+    }
+    FullscreenMode::None
+}
+unsafe fn dwm_get_window_attribute(hwnd: Hwnd, attr: u32, out: *mut c_void, size: u32) -> bool {
     static GET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| unsafe {
         let module = LoadLibraryW(wide("dwmapi.dll").as_ptr());
         if module.is_null() {
@@ -12644,8 +13133,65 @@ unsafe fn cloaked(hwnd: Hwnd) -> bool {
     }
     let get: unsafe extern "system" fn(Hwnd, u32, *mut c_void, u32) -> i32 =
         std::mem::transmute(*GET);
+    get(hwnd, attr, out, size) == 0
+}
+/// Visible screen bounds without invisible DWM resize borders; falls back to `GetWindowRect`.
+unsafe fn visible_window_rect(hwnd: Hwnd) -> Rect {
+    let mut r = Rect::default();
+    if dwm_get_window_attribute(
+        hwnd,
+        9,
+        (&mut r as *mut Rect).cast(),
+        size_of::<Rect>() as u32,
+    ) {
+        return r;
+    }
+    GetWindowRect(hwnd, &mut r);
+    r
+}
+/// Windows hidden by DWM (other virtual desktops, suspended Store apps) still report as visible.
+unsafe fn cloaked(hwnd: Hwnd) -> bool {
     let mut value = 0u32;
-    get(hwnd, 14, (&mut value as *mut u32).cast(), 4) == 0 && value != 0
+    dwm_get_window_attribute(hwnd, 14, (&mut value as *mut u32).cast(), 4) && value != 0
+}
+unsafe fn detect_fullscreen_mode(own: Hwnd, settings_hwnd: Hwnd) -> FullscreenMode {
+    let mut quns = 0u32;
+    if SHQueryUserNotificationState(&mut quns) != 0 {
+        quns = 0;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_null() {
+        return if quns == 3 {
+            FullscreenMode::Exclusive
+        } else {
+            FullscreenMode::None
+        };
+    }
+    let is_own = fg == own || (!settings_hwnd.is_null() && fg == settings_hwnd);
+    let visible_and_unminimized = IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 && !cloaked(fg);
+    let mut name = [0u16; 64];
+    let len = GetClassNameW(fg, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+    let class = String::from_utf16_lossy(&name[..len]);
+    let info = ForegroundInfo {
+        quns,
+        is_own,
+        is_desktop_or_shell: is_desktop_or_shell_class(&class),
+        visible_and_unminimized,
+        rect: visible_window_rect(fg),
+        screen_w: GetSystemMetrics(0),
+        screen_h: GetSystemMetrics(1),
+        style: GetWindowLongPtrW(fg, -16) as u32,
+        ex_style: GetWindowLongPtrW(fg, -20) as u32,
+    };
+    classify_fullscreen_mode(&info)
+}
+unsafe fn set_click_through(hwnd: Hwnd, enable: bool) {
+    let ex = GetWindowLongPtrW(hwnd, -20) as u32;
+    let next = if enable { ex | 0x20 } else { ex & !0x20 };
+    if next != ex {
+        SetWindowLongPtrW(hwnd, -20, next as isize);
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, 0x0037);
+    }
 }
 /// True when the topmost real window under `footprint` (screen pixels) is an app window rather than
 /// the desktop: something would sit behind the closed notch. Click-through overlays are ignored.
@@ -12931,7 +13477,7 @@ fn main() {
             return;
         }
         let hwnd = CreateWindowExW(
-            0x80000 | 0x80 | 0x8,
+            0x0800_0000 | 0x80000 | 0x80 | 0x8,
             class.as_ptr(),
             wide("Wisp").as_ptr(),
             0x80000000,
@@ -12970,8 +13516,11 @@ fn main() {
         state.apply_settings();
         state.snap_switches();
         SetWindowLongPtrW(hwnd, -21, (&mut *state) as *mut State as isize);
-        state.layout(hwnd);
-        ShowWindow(hwnd, 4);
+        state.update_fullscreen(hwnd, std::time::Instant::now());
+        if state.fullscreen_mode != FullscreenMode::Exclusive {
+            state.layout(hwnd);
+            ShowWindow(hwnd, 4);
+        }
         updater::health_ready();
         diagnostics::info("app", "Native window initialized successfully");
         let running = state.running.clone();
@@ -13619,6 +14168,18 @@ mod tests {
             shelf_hover: -1,
             shelf_remove_hover: -1,
             tab_hover: -1,
+            header_hover_last: -1,
+            header_hover_clear_tab: usize::MAX,
+            header_hover_panel_w: 0.,
+            header_hover_x: 0.,
+            header_hover_vx: 0.,
+            header_hover_w: 0.,
+            header_hover_vw: 0.,
+            header_hover_a: 0.,
+            header_hover_va: 0.,
+            header_item_t: [0.; HEADER_HOVER_SLOTS],
+            header_item_v: [0.; HEADER_HOVER_SLOTS],
+            header_hover_moving: false,
             add_button_hover: false,
             active_folder: None,
             breadcrumb_hover: false,
@@ -13661,6 +14222,8 @@ mod tests {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            fullscreen_mode: FullscreenMode::None,
+            fullscreen_checked: None,
             deep_idle_ticks: 0,
             settings: settings::Settings::default(),
             main_hwnd: null_mut(),
@@ -15115,5 +15678,447 @@ mod tests {
         assert!(b > 0xa0 && b < 0xff);
         // Pixels outside rect remain untouched.
         assert_eq!(pixels[0], bg);
+    }
+
+    #[test]
+    fn header_hover_pill_glides_morphs_width_and_reacts_per_item() {
+        for tab in 0..TAB_COUNT {
+            assert_eq!(header_hover_slot(tab as i32), Some(tab));
+        }
+        assert_eq!(header_hover_slot(10), Some(HEADER_HOVER_CLEAR));
+        assert_eq!(header_hover_slot(HEADER_SETTINGS), Some(HEADER_HOVER_GEAR));
+        assert_eq!(header_hover_slot(-1), None);
+        assert_eq!(header_hover_slot(12), None);
+
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.progress = 1.0;
+        s.active_tab = TAB_MUSIC;
+        s.tab_from = TAB_MUSIC;
+        s.tab_to = TAB_MUSIC;
+        s.tab_t = 1.0;
+        s.panel_w = NP_W;
+        s.shelf_items.push(create_shelf_item("C:\\temp\\a.txt"));
+
+        // Fresh entry snaps x/w immediately to target and fades alpha + per-item hover in.
+        let (cal_x, cal_w) = s.tab_x(TAB_CAL);
+        s.tab_hover = TAB_CAL as i32;
+        s.advance(0.016);
+        assert!((s.header_hover_x - cal_x).abs() < 1e-6);
+        assert!((s.header_hover_w - cal_w).abs() < 1e-6);
+        assert!(s.header_hover_a > 0. && s.header_hover_a < 1.);
+        assert!(s.header_item_t[TAB_CAL] > 0.);
+        assert!(s.header_hover_moving);
+
+        for _ in 0..40 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_a - 1.).abs() < 0.01);
+        assert!((s.header_item_t[TAB_CAL] - 1.).abs() < 0.01);
+        assert!(!s.header_hover_moving);
+
+        // Sweeping to Shelf (wider due to item count badge) glides x and morphs width smoothly.
+        let (shelf_x, shelf_w) = s.tab_x(TAB_SHELF);
+        assert!(shelf_w > cal_w);
+        s.tab_hover = TAB_SHELF as i32;
+        s.advance(0.016);
+        s.advance(0.016);
+        assert!(s.header_hover_x > cal_x && s.header_hover_x < shelf_x);
+        assert!(s.header_hover_w > cal_w && s.header_hover_w < shelf_w);
+        assert!(s.header_item_t[TAB_CAL] < 1.);
+        assert!(s.header_item_t[TAB_SHELF] > 0.);
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_x - shelf_x).abs() < 0.05);
+        assert!((s.header_hover_w - shelf_w).abs() < 0.05);
+        assert!(s.header_item_t[TAB_CAL] < 0.01);
+        assert!((s.header_item_t[TAB_SHELF] - 1.).abs() < 0.01);
+
+        // Gliding to Gear and Clear (and handling Clear disappearing while hovered).
+        s.tab_hover = HEADER_SETTINGS;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        let (gx, gw) = gear_rect(s.panel_w_now());
+        assert!((s.header_hover_x - gx).abs() < 0.05);
+        assert!((s.header_hover_w - gw).abs() < 0.05);
+        assert!((s.header_item_t[HEADER_HOVER_GEAR] - 1.).abs() < 0.01);
+
+        s.active_tab = TAB_SHELF;
+        s.tab_from = TAB_SHELF;
+        s.tab_to = TAB_SHELF;
+        s.panel_w = EXP_W;
+        s.tab_hover = 10;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        let (cx, cw) = clear_rect(EXP_W, TAB_SHELF);
+        assert!((s.header_hover_x - cx).abs() < 0.05);
+        assert!((s.header_hover_w - cw).abs() < 0.05);
+        assert!((s.header_item_t[HEADER_HOVER_CLEAR] - 1.).abs() < 0.01);
+
+        // Removing the last shelf item hides Clear; hover pill fades out cleanly in place.
+        s.shelf_items.clear();
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!(s.header_hover_a < 0.01);
+        assert!(s.header_item_t[HEADER_HOVER_CLEAR] < 0.01);
+        assert_eq!(s.header_hover_last, -1);
+
+        // Leaving header fades out cleanly; collapsing notch immediately resets hover state.
+        s.tab_hover = TAB_QUICK as i32;
+        for _ in 0..10 {
+            s.advance(0.016);
+        }
+        assert!(s.header_hover_a > 0.2);
+        s.expanded = false;
+        s.progress = 0.;
+        s.advance(0.016);
+        assert_eq!(s.header_hover_a, 0.);
+        assert_eq!(s.header_hover_last, -1);
+        assert!(s.header_item_t.iter().all(|&t| t == 0.));
+        assert!(!s.header_hover_moving);
+
+        // Reduced motion snaps all hover springs in a single tick.
+        s.expanded = true;
+        s.progress = 1.;
+        s.reduced_motion = true;
+        s.tab_hover = TAB_NOTIF as i32;
+        s.advance(0.016);
+        let (nx, nw) = s.tab_x(TAB_NOTIF);
+        assert_eq!(s.header_hover_x, nx);
+        assert_eq!(s.header_hover_w, nw);
+        assert_eq!(s.header_hover_a, 1.);
+        assert_eq!(s.header_item_t[TAB_NOTIF], 1.);
+        assert_eq!(s.header_hover_va, 0.);
+
+        // Right-aligned hover pill rides with panel_w_now() shrink instead of lagging outside right edge.
+        s.reduced_motion = false;
+        s.active_tab = TAB_SHELF;
+        s.tab_from = TAB_SHELF;
+        s.tab_to = TAB_SHELF;
+        s.panel_w = EXP_W;
+        s.tab_hover = HEADER_SETTINGS;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_x - gear_rect(s.panel_w_now()).0).abs() < 0.05);
+        s.active_tab = TAB_NOTIF;
+        s.tab_hover = -1;
+        for _ in 0..5 {
+            s.advance(0.016);
+            let cur_gear_x = gear_rect(s.panel_w_now()).0;
+            assert!((s.header_hover_x - cur_gear_x).abs() < 0.5);
+        }
+
+        // WM_MOUSELEAVE while editing clears tab_hover without collapsing the notch.
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            s.expanded = true;
+            s.todo_editing = true;
+            s.tab_hover = TAB_CAL as i32;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+            procedure(hwnd, 0x2a3, 0, 0);
+            assert!(s.expanded);
+            assert_eq!(s.tab_hover, -1);
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn fullscreen_mode_classifies_exclusive_borderless_maximized_and_secondary_monitors() {
+        const WS_CAPTION: u32 = 0x00C0_0000;
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let base = |rect: Rect, style: u32, ex_style: u32, quns: u32| ForegroundInfo {
+            quns,
+            is_own: false,
+            is_desktop_or_shell: false,
+            visible_and_unminimized: true,
+            rect,
+            screen_w: 1920,
+            screen_h: 1080,
+            style,
+            ex_style,
+        };
+
+        // Normal desktop window.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 100,
+                    top: 100,
+                    right: 1100,
+                    bottom: 800,
+                },
+                WS_CAPTION,
+                0,
+                5,
+            )),
+            FullscreenMode::None
+        );
+        // Normal maximized window with taskbar visible.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                },
+                WS_CAPTION,
+                0,
+                5,
+            )),
+            FullscreenMode::None
+        );
+        // Maximized app covering full monitor with auto-hide taskbar still has WS_CAPTION.
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, WS_CAPTION, 0, 5)),
+            FullscreenMode::None
+        );
+        // Exclusive Direct3D fullscreen (16:9 native).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 3)),
+            FullscreenMode::Exclusive
+        );
+        // Exclusive Direct3D fullscreen at 4:3 stretched resolution (e.g. Valorant 1280x960).
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1280,
+                    bottom: 960,
+                },
+                0,
+                0,
+                3,
+            )),
+            FullscreenMode::Exclusive
+        );
+        // DXGI / FSO borderless topmost fullscreen (QUNS_BUSY = 2, !WS_CAPTION, WS_EX_TOPMOST).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, WS_EX_TOPMOST, 2)),
+            FullscreenMode::Exclusive
+        );
+        // Windowed Fullscreen game (borderless, non-topmost).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 5)),
+            FullscreenMode::Borderless
+        );
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 2)),
+            FullscreenMode::Borderless
+        );
+        // Presentation mode covering primary display.
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, WS_CAPTION, 0, 4)),
+            FullscreenMode::Borderless
+        );
+        // Fullscreen game on secondary monitor (right or left of primary) stays None.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 1920,
+                    top: 0,
+                    right: 3840,
+                    bottom: 1080,
+                },
+                0,
+                WS_EX_TOPMOST,
+                3,
+            )),
+            FullscreenMode::None
+        );
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: -1920,
+                    top: 0,
+                    right: 0,
+                    bottom: 1080,
+                },
+                0,
+                0,
+                3,
+            )),
+            FullscreenMode::None
+        );
+        // Desktop / shell classes, own window, minimized/cloaked, and degenerate rects stay None.
+        assert!(is_desktop_or_shell_class("Progman"));
+        assert!(is_desktop_or_shell_class("WorkerW"));
+        assert!(is_desktop_or_shell_class("Shell_TrayWnd"));
+        assert!(is_desktop_or_shell_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_desktop_or_shell_class("UnrealWindow"));
+
+        let mut shell = base(full, 0, WS_EX_TOPMOST, 3);
+        shell.is_desktop_or_shell = true;
+        assert_eq!(classify_fullscreen_mode(&shell), FullscreenMode::None);
+
+        let mut own = base(full, 0, WS_EX_TOPMOST, 3);
+        own.is_own = true;
+        assert_eq!(classify_fullscreen_mode(&own), FullscreenMode::None);
+
+        let mut hidden = base(full, 0, WS_EX_TOPMOST, 3);
+        hidden.visible_and_unminimized = false;
+        assert_eq!(classify_fullscreen_mode(&hidden), FullscreenMode::None);
+
+        assert_eq!(
+            classify_fullscreen_mode(&base(Rect::default(), 0, 0, 3)),
+            FullscreenMode::None
+        );
+    }
+
+    #[test]
+    fn mouse_activate_never_steals_focus_and_fullscreen_mode_transitions_cleanly() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0x0800_0000 | 0x80,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                COL_W as i32,
+                COL_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, 4);
+
+            let mut s = create_test_state();
+            s.smoke = false;
+            s.settings.open_on_hover = true;
+            s.settings.notifications = true;
+            s.expanded = true;
+            s.progress = 1.0;
+            s.covered = true;
+            s.notice_hover = true;
+            s.quick_add_mode = true;
+            s.todo_editing = true;
+            s.hover = 3;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            // WM_MOUSEACTIVATE (0x0021) must always return MA_NOACTIVATE (3).
+            assert_eq!(procedure(hwnd, 0x0021, 0, 0), 3);
+
+            // update_fullscreen skips polling while modal_dialog_open, menu_active, or smoke is active.
+            let now = std::time::Instant::now();
+            s.modal_dialog_open = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.modal_dialog_open = false;
+            s.menu_active = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.menu_active = false;
+            s.smoke = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.smoke = false;
+
+            // None -> Borderless: collapses UI, clears covered/notice_hover, enables WS_EX_TRANSPARENT, stays visible.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
+            assert_eq!(s.fullscreen_mode, FullscreenMode::Borderless);
+            assert!(!s.expanded);
+            assert!(!s.covered);
+            assert!(!s.notice_hover);
+            assert!(!s.quick_add_mode);
+            assert!(!s.todo_editing);
+            assert_eq!(s.hover, -1);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            // Hover, header click-up, and OLE drag-enter must not expand while in Borderless HUD mode.
+            procedure(hwnd, 0x200, 0, (10 << 16) | 10);
+            assert!(!s.expanded);
+            procedure(hwnd, 0x202, 0, (10 << 16) | 10);
+            assert!(!s.expanded);
+            procedure(hwnd, 0x8004, 0, 0);
+            assert!(!s.expanded);
+
+            // Borderless -> Exclusive: hides window, snaps progress/mini/notice, skips WM_PAINT body.
+            let sample_notice = notify::Notice {
+                aumid: "App.Test".into(),
+                app: "TestApp".into(),
+                title: "Ping".into(),
+                body: "Hello".into(),
+                icon: None,
+                picture: false,
+                circle: false,
+                arrival: 1,
+            };
+            s.notice = Some(sample_notice.clone());
+            s.notices.push_back(sample_notice.clone());
+            s.mini_t = 0.5;
+            s.progress = 0.8;
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Exclusive);
+            assert_eq!(s.fullscreen_mode, FullscreenMode::Exclusive);
+            assert_eq!(s.progress, 0.);
+            assert_eq!(s.mini_t, 0.);
+            assert!(s.notice.is_none());
+            assert!(s.notices.is_empty());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            // WM_PAINT must validate without invoking paint() (renderer is None in test state).
+            assert_eq!(procedure(hwnd, 0x0f, 0, 0), 0);
+
+            // Incoming notifications during Exclusive still log to Notification Center history, no popup.
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.notify_rx = Some(rx);
+            tx.send(sample_notice).unwrap();
+            s.update_notices(hwnd, std::time::Instant::now());
+            assert_eq!(s.notif_history.len(), 1);
+            assert!(s.notif_unread);
+            assert!(s.notice.is_none());
+            assert!(s.notices.is_empty());
+
+            // Exclusive -> Borderless: restores visibility with WS_EX_TRANSPARENT active.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+
+            // Borderless -> None: strips WS_EX_TRANSPARENT immediately, remains visible.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            // None -> Exclusive -> None: hides and restores cleanly without click-through stuck.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Exclusive);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
     }
 }
