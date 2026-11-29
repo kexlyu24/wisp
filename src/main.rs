@@ -980,6 +980,8 @@ struct State {
     quick_drag_lift_v: f64,
     quick_motion: Vec<QuickCardMotion>,
     quick_add_mode: bool,
+    quick_add_t: f64,
+    quick_add_tv: f64,
     quick_name_input: String,
     quick_cmd_input: String,
     quick_add_field: usize,
@@ -1285,6 +1287,8 @@ impl State {
             quick_drag_lift_v: 0.,
             quick_motion: Vec::new(),
             quick_add_mode: false,
+            quick_add_t: 0.,
+            quick_add_tv: 0.,
             quick_name_input: String::new(),
             quick_cmd_input: String::new(),
             quick_add_field: 0,
@@ -2092,6 +2096,13 @@ impl State {
         }
         -1
     }
+    fn clear_quick_add_inputs(&mut self) {
+        self.quick_name_input.clear();
+        self.input_editors[2] = todo_input::Editor::with_limit(80);
+        self.quick_cmd_input.clear();
+        self.input_editors[3] = todo_input::Editor::with_limit(80);
+        self.quick_add_field = 0;
+    }
     fn commit_quick_item(&mut self) {
         let cmd = self.quick_cmd_input.trim().to_string();
         let name = self.quick_name_input.trim().to_string();
@@ -2112,12 +2123,10 @@ impl State {
         if !self.smoke {
             tasks::save_quick_items(&self.quick_items);
         }
-        self.quick_name_input.clear();
-        self.input_editors[2] = todo_input::Editor::with_limit(80);
-        self.quick_cmd_input.clear();
-        self.input_editors[3] = todo_input::Editor::with_limit(80);
+        self.input_editors[2..]
+            .iter_mut()
+            .for_each(todo_input::Editor::end_interaction);
         self.quick_add_mode = false;
-        self.quick_add_field = 0;
     }
     unsafe fn quick_click(&mut self, hwnd: Hwnd, hit: i32) {
         self.end_input_drag();
@@ -2138,14 +2147,14 @@ impl State {
             6002 => {
                 self.quick_add_mode = !self.quick_add_mode;
                 self.quick_editing = false;
-                self.quick_name_input.clear();
-                self.input_editors[2] = todo_input::Editor::with_limit(80);
-                self.quick_cmd_input.clear();
-                self.input_editors[3] = todo_input::Editor::with_limit(80);
-                self.quick_add_field = 0;
                 if self.quick_add_mode {
+                    self.clear_quick_add_inputs();
                     SetForegroundWindow(hwnd);
                     SetFocus(hwnd);
+                } else {
+                    self.input_editors[2..]
+                        .iter_mut()
+                        .for_each(todo_input::Editor::end_interaction);
                 }
             }
             6010 => {
@@ -2163,10 +2172,9 @@ impl State {
             }
             6013 => {
                 self.quick_add_mode = false;
-                self.quick_name_input.clear();
-                self.input_editors[2] = todo_input::Editor::with_limit(80);
-                self.quick_cmd_input.clear();
-                self.input_editors[3] = todo_input::Editor::with_limit(80);
+                self.input_editors[2..]
+                    .iter_mut()
+                    .for_each(todo_input::Editor::end_interaction);
             }
             6099 => {
                 let cmd = self.quick_input.trim().to_string();
@@ -2662,6 +2670,8 @@ impl State {
                 .for_each(todo_input::Editor::end_interaction);
             self.quick_editing = false;
             self.quick_add_mode = false;
+            self.quick_add_t = 0.;
+            self.quick_add_tv = 0.;
         }
         let timer_target = if self.pomo.active() { 1. } else { 0. };
         let timer_animating = if self.reduced_motion {
@@ -2918,6 +2928,30 @@ impl State {
             dt,
         );
         self.settings_win_moving = settings_animating || settings_win_animating;
+        let quick_add_target = if self.quick_add_mode { 1. } else { 0. };
+        let quick_add_animating = if self.reduced_motion {
+            let moving = self.quick_add_t != quick_add_target || self.quick_add_tv != 0.;
+            self.quick_add_t = quick_add_target;
+            self.quick_add_tv = 0.;
+            moving
+        } else {
+            spring(
+                &mut self.quick_add_t,
+                &mut self.quick_add_tv,
+                quick_add_target,
+                22.,
+                0.86,
+                dt,
+            )
+        };
+        if !self.quick_add_mode
+            && self.quick_add_t <= 0.001
+            && (!self.quick_name_input.is_empty()
+                || !self.quick_cmd_input.is_empty()
+                || self.quick_add_field != 0)
+        {
+            self.clear_quick_add_inputs();
+        }
         let quick_animating = self.advance_quick_motion(dt);
         geom_animating
             || play_animating
@@ -2942,6 +2976,7 @@ impl State {
             || notif_bell_animating
             || notif_badge_animating
             || quick_scroll_animating
+            || quick_add_animating
             || quick_animating
     }
     fn clamp_quick_scroll(&mut self, snap: bool) {
@@ -6926,6 +6961,20 @@ unsafe fn draw_quick_icon(s: &State, command: &str, x: f64, y: f64, opacity: f64
         }
     });
 }
+/// Non-overlapping fade and subtle vertical slide for the Quick Access grid <-> "+ Add" composer transition.
+/// Returns `(grid_opacity, grid_dy, form_opacity, form_dy)` for `t` in `0.0..=1.0`.
+fn quick_add_mix(t: f64) -> (f64, f64, f64, f64) {
+    let t = t.clamp(0., 1.);
+    let ss = |a: f64, b: f64, x: f64| {
+        let k = ((x - a) / (b - a)).clamp(0., 1.);
+        k * k * (3. - 2. * k)
+    };
+    let grid_o = 1. - ss(0., 0.38, t);
+    let grid_dy = 10. * t;
+    let form_o = ss(0.32, 1., t);
+    let form_dy = 12. * (1. - t);
+    (grid_o, grid_dy, form_o, form_dy)
+}
 unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     if o <= 0.001 {
         return;
@@ -7027,47 +7076,286 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
     }
 
-    // "+ Add" or "Cancel" button
+    // "+ Add" or "Cancel" button (smooth color blend and midpoint label crossfade)
+    let add_t = s.quick_add_t.clamp(0., 1.);
+    let (grid_o, grid_dy, form_o, form_dy) = quick_add_mix(add_t);
     let add_hover = s.hover == 6002;
-    let add_bg = if s.quick_add_mode {
-        if add_hover {
-            rgb(54, 54, 58)
-        } else {
-            rgb(40, 40, 43)
-        }
-    } else if add_hover {
+    let add_blue = if add_hover {
         rgb(20, 100, 220)
     } else {
         rgb(10, 132, 255)
     };
+    let add_grey = if add_hover {
+        rgb(54, 54, 58)
+    } else {
+        rgb(40, 40, 43)
+    };
+    let add_bg = blend_color(add_blue, add_grey, add_t);
     pill_opt(s, bx, by, bw, bh, add_bg, o, dx);
-    let add_label = if s.quick_add_mode { "Cancel" } else { "+ Add" };
-    text_opt(
-        dc,
-        s,
-        7,
-        add_label,
-        WHITE,
-        bx,
-        by + 1.,
-        bw,
-        bh - 2.,
-        true,
-        o,
-        dx,
-    );
+    let add_label = if add_t >= 0.5 { "Cancel" } else { "+ Add" };
+    let label_o = o * ((add_t - 0.5).abs() * 2.).clamp(0., 1.);
+    if label_o > 0.005 {
+        text_opt(
+            dc,
+            s,
+            7,
+            add_label,
+            WHITE,
+            bx,
+            by + 1.,
+            bw,
+            bh - 2.,
+            true,
+            label_o,
+            dx,
+        );
+    }
 
-    // If in Add Mode: show composer
-    if s.quick_add_mode {
+    // Grid of Quick Access Apps (fades out early while drifting gently down)
+    let go = o * grid_o;
+    if go > 0.005 {
+        let filtered = tasks::filter_quick_items(&s.quick_items, &s.quick_input);
+        if filtered.is_empty() {
+            round_opt(
+                s,
+                24.,
+                86. + grid_dy,
+                QUICK_W - 48.,
+                110.,
+                12.,
+                rgb(28, 28, 30),
+                go,
+                dx,
+            );
+            text_opt(
+                dc,
+                s,
+                0,
+                "No matching app found",
+                SECONDARY,
+                24.,
+                108. + grid_dy,
+                QUICK_W - 48.,
+                24.,
+                true,
+                go,
+                dx,
+            );
+            let run_hint = format!(
+                "Press Enter or click here to run \"{}\"",
+                s.quick_input.trim()
+            );
+            let run_hover = s.hover == 6099;
+            if run_hover {
+                pill_opt(
+                    s,
+                    44.,
+                    144. + grid_dy,
+                    QUICK_W - 88.,
+                    32.,
+                    rgb(40, 40, 46),
+                    go,
+                    dx,
+                );
+            }
+            text_opt(
+                dc,
+                s,
+                2,
+                &run_hint,
+                if run_hover { BLUE } else { TERTIARY },
+                44.,
+                146. + grid_dy,
+                QUICK_W - 88.,
+                28.,
+                true,
+                go,
+                dx,
+            );
+        } else {
+            let start_idx = s.quick_scroll * 2;
+            let scroll_offset_y = s.quick_scroll_pos * QUICK_ROW_STEP;
+            let unfiltered = s.quick_input.trim().is_empty();
+            let dragged = s
+                .quick_drag
+                .filter(|(_, _, _, active)| *active)
+                .map(|(i, _, _, _)| i);
+            let top_card = dragged.or(s.quick_settling);
+            if unfiltered && dragged.is_some() {
+                if let Some(slot) = s.quick_drag_hover {
+                    if slot >= start_idx && slot < start_idx + 6 {
+                        let (tx, gy) = quick_card_pos(slot);
+                        let ty = gy - scroll_offset_y + grid_dy;
+                        round_opt(
+                            s,
+                            tx,
+                            ty,
+                            QUICK_CARD_W,
+                            QUICK_CARD_H,
+                            10.,
+                            rgb(22, 22, 24),
+                            go * s.quick_drag_lift,
+                            dx,
+                        );
+                    }
+                }
+            }
+            let total_rows = filtered.len().div_ceil(2);
+            let first_row = (s.quick_scroll_pos.floor() as isize - 1).max(0) as usize;
+            let last_row = (s.quick_scroll_pos.ceil() as usize + QUICK_ROWS).min(total_rows);
+            let vis_start = (first_row * 2).min(filtered.len());
+            let vis_end = (last_row * 2).min(filtered.len());
+            let mut order: Vec<usize> = (vis_start..vis_end).collect();
+            if let Some(tc) = top_card {
+                if tc < filtered.len() && !order.contains(&tc) {
+                    order.push(tc);
+                }
+            }
+            order.sort_by_key(|idx| Some(*idx) == top_card);
+            let bottom_row_y = QUICK_Y0 + (QUICK_ROWS - 1) as f64 * QUICK_ROW_STEP;
+            let bottom_clip_y = QUICK_H - QUICK_CARD_H;
+            for item_idx in order {
+                let (cx, gy) = if unfiltered && item_idx < s.quick_motion.len() {
+                    (s.quick_motion[item_idx].x, s.quick_motion[item_idx].y)
+                } else {
+                    quick_card_pos(item_idx)
+                };
+                let cy = gy - scroll_offset_y;
+                let draw_y = cy + grid_dy;
+                let hit_launch = 8000 + item_idx as i32;
+                let hit_del = 7000 + item_idx as i32;
+                let card_hover = dragged.is_none() && s.hover == hit_launch;
+                let del_hover = dragged.is_none() && s.hover == hit_del;
+                let lifted = Some(item_idx) == top_card && s.quick_drag_lift > 0.01;
+                let edge_fade = if lifted {
+                    1.0
+                } else if cy < QUICK_Y0 {
+                    let t = ((cy - 74.) / (QUICK_Y0 - 74.)).clamp(0., 1.);
+                    t * t * (3. - 2. * t)
+                } else if cy > bottom_row_y {
+                    let t = ((bottom_clip_y - cy) / (bottom_clip_y - bottom_row_y)).clamp(0., 1.);
+                    t * t * (3. - 2. * t)
+                } else {
+                    1.0
+                };
+                let card_o = go * edge_fade;
+                if card_o <= 0.001 {
+                    continue;
+                }
+                if lifted {
+                    round_opt(
+                        s,
+                        cx,
+                        draw_y + 3. * s.quick_drag_lift,
+                        QUICK_CARD_W,
+                        QUICK_CARD_H,
+                        10.,
+                        rgb(0, 0, 0),
+                        card_o * 0.42 * s.quick_drag_lift,
+                        dx,
+                    );
+                }
+                let bg = if lifted {
+                    blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift)
+                } else if card_hover {
+                    rgb(40, 40, 44)
+                } else {
+                    rgb(28, 28, 30)
+                };
+                round_opt(
+                    s,
+                    cx,
+                    draw_y,
+                    QUICK_CARD_W,
+                    QUICK_CARD_H,
+                    10.,
+                    bg,
+                    card_o,
+                    dx,
+                );
+
+                draw_quick_icon(
+                    s,
+                    &filtered[item_idx].command,
+                    cx + 7.,
+                    draw_y + 7.,
+                    card_o,
+                    dx,
+                );
+                let text_w = if card_hover || del_hover {
+                    QUICK_CARD_W - 74.
+                } else {
+                    QUICK_CARD_W - 52.
+                };
+                text_opt(
+                    dc,
+                    s,
+                    7,
+                    &filtered[item_idx].name,
+                    WHITE,
+                    cx + 44.,
+                    draw_y + 13.,
+                    text_w,
+                    18.,
+                    false,
+                    card_o,
+                    dx,
+                );
+                if card_hover || del_hover {
+                    let del_bg = if del_hover {
+                        rgb(255, 69, 58)
+                    } else {
+                        rgb(44, 44, 48)
+                    };
+                    pill_opt(
+                        s,
+                        cx + QUICK_CARD_W - 24.,
+                        draw_y + 14.,
+                        16.,
+                        16.,
+                        del_bg,
+                        card_o,
+                        dx,
+                    );
+                    text_opt(
+                        dc,
+                        s,
+                        3,
+                        "x",
+                        WHITE,
+                        cx + QUICK_CARD_W - 24.,
+                        draw_y + 13.,
+                        16.,
+                        16.,
+                        true,
+                        card_o,
+                        dx,
+                    );
+                }
+            }
+            if total_rows > QUICK_ROWS {
+                let track = QUICK_ROW_STEP * QUICK_ROWS as f64 - QUICK_CARD_GAP_Y;
+                let h = (track * QUICK_ROWS as f64 / total_rows as f64).max(14.);
+                let scroll_ratio =
+                    (s.quick_scroll_pos / (total_rows - QUICK_ROWS) as f64).clamp(0., 1.);
+                let y = QUICK_Y0 + (track - h) * scroll_ratio + grid_dy;
+                pill_opt(s, QUICK_W - 12., y, 3., h, rgb(72, 72, 76), go, dx);
+            }
+        }
+    }
+
+    // Add Shortcut composer (fades in after grid clears while gliding gently upward)
+    let fo = o * form_o;
+    if fo > 0.005 {
         round_opt(
             s,
             24.,
-            86.,
+            86. + form_dy,
             QUICK_W - 48.,
             150.,
             12.,
             rgb(28, 28, 30),
-            o,
+            fo,
             dx,
         );
         text_opt(
@@ -7077,11 +7365,11 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             "Add Shortcut",
             WHITE,
             36.,
-            94.,
+            94. + form_dy,
             200.,
             20.,
             false,
-            o,
+            fo,
             dx,
         );
 
@@ -7089,23 +7377,23 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         let n_sel = s.quick_add_field == 0;
         let n_hover = s.hover == 6010;
         if n_sel {
-            round_opt(s, 36., 122., QUICK_W - 72., 28., 8., BLUE, o, dx);
+            round_opt(s, 36., 122. + form_dy, QUICK_W - 72., 28., 8., BLUE, fo, dx);
             round_opt(
                 s,
                 37.5,
-                123.5,
+                123.5 + form_dy,
                 QUICK_W - 75.,
                 25.,
                 6.5,
                 rgb(36, 36, 40),
-                o,
+                fo,
                 dx,
             );
         } else {
             round_opt(
                 s,
                 36.,
-                122.,
+                122. + form_dy,
                 QUICK_W - 72.,
                 28.,
                 8.,
@@ -7114,7 +7402,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 } else {
                     rgb(36, 36, 40)
                 },
-                o,
+                fo,
                 dx,
             );
         }
@@ -7124,37 +7412,37 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             &s.input_editors[2],
             &s.quick_name_input,
             "Name (e.g. Chrome, Discord)",
-            n_sel,
+            n_sel && s.quick_add_mode,
             2,
             46.,
-            125.0,
+            125.0 + form_dy,
             QUICK_W - 92.,
             22.,
             dx,
-            o,
+            fo,
         );
 
         // Field 1: Command / Path
         let c_sel = s.quick_add_field == 1;
         let c_hover = s.hover == 6011;
         if c_sel {
-            round_opt(s, 36., 158., QUICK_W - 72., 28., 8., BLUE, o, dx);
+            round_opt(s, 36., 158. + form_dy, QUICK_W - 72., 28., 8., BLUE, fo, dx);
             round_opt(
                 s,
                 37.5,
-                159.5,
+                159.5 + form_dy,
                 QUICK_W - 75.,
                 25.,
                 6.5,
                 rgb(36, 36, 40),
-                o,
+                fo,
                 dx,
             );
         } else {
             round_opt(
                 s,
                 36.,
-                158.,
+                158. + form_dy,
                 QUICK_W - 72.,
                 28.,
                 8.,
@@ -7163,7 +7451,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 } else {
                     rgb(36, 36, 40)
                 },
-                o,
+                fo,
                 dx,
             );
         }
@@ -7173,14 +7461,14 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             &s.input_editors[3],
             &s.quick_cmd_input,
             "Command / Path (e.g. chrome.exe, code, calc)",
-            c_sel,
+            c_sel && s.quick_add_mode,
             2,
             46.,
-            161.0,
+            161.0 + form_dy,
             QUICK_W - 92.,
             22.,
             dx,
-            o,
+            fo,
         );
 
         // Cancel and Save buttons
@@ -7188,7 +7476,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         pill_opt(
             s,
             QUICK_W - 176.,
-            198.,
+            198. + form_dy,
             64.,
             26.,
             if cancel_hover {
@@ -7196,7 +7484,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             } else {
                 rgb(36, 36, 40)
             },
-            o,
+            fo,
             dx,
         );
         text_opt(
@@ -7206,11 +7494,11 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             "Cancel",
             if cancel_hover { WHITE } else { SECONDARY },
             QUICK_W - 176.,
-            199.,
+            199. + form_dy,
             64.,
             24.,
             true,
-            o,
+            fo,
             dx,
         );
 
@@ -7224,7 +7512,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         } else {
             rgb(10, 132, 255)
         };
-        pill_opt(s, QUICK_W - 104., 198., 68., 26., save_bg, o, dx);
+        pill_opt(s, QUICK_W - 104., 198. + form_dy, 68., 26., save_bg, fo, dx);
         text_opt(
             dc,
             s,
@@ -7232,217 +7520,13 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             "Save",
             if can_save { WHITE } else { TERTIARY },
             QUICK_W - 104.,
-            199.,
+            199. + form_dy,
             68.,
             24.,
             true,
-            o,
+            fo,
             dx,
         );
-        return;
-    }
-
-    // Grid of Quick Access Apps
-    let filtered = tasks::filter_quick_items(&s.quick_items, &s.quick_input);
-    if filtered.is_empty() {
-        round_opt(
-            s,
-            24.,
-            86.,
-            QUICK_W - 48.,
-            110.,
-            12.,
-            rgb(28, 28, 30),
-            o,
-            dx,
-        );
-        text_opt(
-            dc,
-            s,
-            0,
-            "No matching app found",
-            SECONDARY,
-            24.,
-            108.,
-            QUICK_W - 48.,
-            24.,
-            true,
-            o,
-            dx,
-        );
-        let run_hint = format!(
-            "Press Enter or click here to run \"{}\"",
-            s.quick_input.trim()
-        );
-        let run_hover = s.hover == 6099;
-        if run_hover {
-            pill_opt(s, 44., 144., QUICK_W - 88., 32., rgb(40, 40, 46), o, dx);
-        }
-        text_opt(
-            dc,
-            s,
-            2,
-            &run_hint,
-            if run_hover { BLUE } else { TERTIARY },
-            44.,
-            146.,
-            QUICK_W - 88.,
-            28.,
-            true,
-            o,
-            dx,
-        );
-        return;
-    }
-
-    let start_idx = s.quick_scroll * 2;
-    let scroll_offset_y = s.quick_scroll_pos * QUICK_ROW_STEP;
-    let unfiltered = s.quick_input.trim().is_empty();
-    let dragged = s
-        .quick_drag
-        .filter(|(_, _, _, active)| *active)
-        .map(|(i, _, _, _)| i);
-    let top_card = dragged.or(s.quick_settling);
-    if unfiltered && dragged.is_some() {
-        if let Some(slot) = s.quick_drag_hover {
-            if slot >= start_idx && slot < start_idx + 6 {
-                let (tx, gy) = quick_card_pos(slot);
-                let ty = gy - scroll_offset_y;
-                round_opt(
-                    s,
-                    tx,
-                    ty,
-                    QUICK_CARD_W,
-                    QUICK_CARD_H,
-                    10.,
-                    rgb(22, 22, 24),
-                    o * s.quick_drag_lift,
-                    dx,
-                );
-            }
-        }
-    }
-    let total_rows = filtered.len().div_ceil(2);
-    let first_row = (s.quick_scroll_pos.floor() as isize - 1).max(0) as usize;
-    let last_row = (s.quick_scroll_pos.ceil() as usize + QUICK_ROWS).min(total_rows);
-    let vis_start = (first_row * 2).min(filtered.len());
-    let vis_end = (last_row * 2).min(filtered.len());
-    let mut order: Vec<usize> = (vis_start..vis_end).collect();
-    if let Some(tc) = top_card {
-        if tc < filtered.len() && !order.contains(&tc) {
-            order.push(tc);
-        }
-    }
-    order.sort_by_key(|idx| Some(*idx) == top_card);
-    let bottom_row_y = QUICK_Y0 + (QUICK_ROWS - 1) as f64 * QUICK_ROW_STEP;
-    let bottom_clip_y = QUICK_H - QUICK_CARD_H;
-    for item_idx in order {
-        let (cx, gy) = if unfiltered && item_idx < s.quick_motion.len() {
-            (s.quick_motion[item_idx].x, s.quick_motion[item_idx].y)
-        } else {
-            quick_card_pos(item_idx)
-        };
-        let cy = gy - scroll_offset_y;
-        let hit_launch = 8000 + item_idx as i32;
-        let hit_del = 7000 + item_idx as i32;
-        let card_hover = dragged.is_none() && s.hover == hit_launch;
-        let del_hover = dragged.is_none() && s.hover == hit_del;
-        let lifted = Some(item_idx) == top_card && s.quick_drag_lift > 0.01;
-        let edge_fade = if lifted {
-            1.0
-        } else if cy < QUICK_Y0 {
-            let t = ((cy - 74.) / (QUICK_Y0 - 74.)).clamp(0., 1.);
-            t * t * (3. - 2. * t)
-        } else if cy > bottom_row_y {
-            let t = ((bottom_clip_y - cy) / (bottom_clip_y - bottom_row_y)).clamp(0., 1.);
-            t * t * (3. - 2. * t)
-        } else {
-            1.0
-        };
-        let card_o = o * edge_fade;
-        if card_o <= 0.001 {
-            continue;
-        }
-        if lifted {
-            round_opt(
-                s,
-                cx,
-                cy + 3. * s.quick_drag_lift,
-                QUICK_CARD_W,
-                QUICK_CARD_H,
-                10.,
-                rgb(0, 0, 0),
-                card_o * 0.42 * s.quick_drag_lift,
-                dx,
-            );
-        }
-        let bg = if lifted {
-            blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift)
-        } else if card_hover {
-            rgb(40, 40, 44)
-        } else {
-            rgb(28, 28, 30)
-        };
-        round_opt(s, cx, cy, QUICK_CARD_W, QUICK_CARD_H, 10., bg, card_o, dx);
-
-        draw_quick_icon(s, &filtered[item_idx].command, cx + 7., cy + 7., card_o, dx);
-        let text_w = if card_hover || del_hover {
-            QUICK_CARD_W - 74.
-        } else {
-            QUICK_CARD_W - 52.
-        };
-        text_opt(
-            dc,
-            s,
-            7,
-            &filtered[item_idx].name,
-            WHITE,
-            cx + 44.,
-            cy + 13.,
-            text_w,
-            18.,
-            false,
-            card_o,
-            dx,
-        );
-        if card_hover || del_hover {
-            let del_bg = if del_hover {
-                rgb(255, 69, 58)
-            } else {
-                rgb(44, 44, 48)
-            };
-            pill_opt(
-                s,
-                cx + QUICK_CARD_W - 24.,
-                cy + 14.,
-                16.,
-                16.,
-                del_bg,
-                card_o,
-                dx,
-            );
-            text_opt(
-                dc,
-                s,
-                3,
-                "x",
-                WHITE,
-                cx + QUICK_CARD_W - 24.,
-                cy + 13.,
-                16.,
-                16.,
-                true,
-                card_o,
-                dx,
-            );
-        }
-    }
-    if total_rows > QUICK_ROWS {
-        let track = QUICK_ROW_STEP * QUICK_ROWS as f64 - QUICK_CARD_GAP_Y;
-        let h = (track * QUICK_ROWS as f64 / total_rows as f64).max(14.);
-        let scroll_ratio = (s.quick_scroll_pos / (total_rows - QUICK_ROWS) as f64).clamp(0., 1.);
-        let y = QUICK_Y0 + (track - h) * scroll_ratio;
-        pill_opt(s, QUICK_W - 12., y, 3., h, rgb(72, 72, 76), o, dx);
     }
 }
 // Apple Clock timer layout: progress ring with the countdown, phase picker, and Reset / Start pills.
@@ -11489,6 +11573,8 @@ mod tests {
             quick_drag_lift_v: 0.,
             quick_motion: Vec::new(),
             quick_add_mode: false,
+            quick_add_t: 0.,
+            quick_add_tv: 0.,
             quick_name_input: String::new(),
             quick_cmd_input: String::new(),
             quick_add_field: 0,
@@ -12323,5 +12409,69 @@ mod tests {
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn quick_add_spring_animates_snaps_on_reduced_motion_and_resets_on_leave() {
+        let (go0, gdy0, fo0, fdy0) = quick_add_mix(0.);
+        assert!((go0 - 1.).abs() < 1e-6 && gdy0 == 0. && fo0 == 0. && (fdy0 - 12.).abs() < 1e-6);
+        let (go1, gdy1, fo1, fdy1) = quick_add_mix(1.);
+        assert!(go1 == 0. && (gdy1 - 10.).abs() < 1e-6 && (fo1 - 1.).abs() < 1e-6 && fdy1 == 0.);
+        // Out-of-range spring overshoot clamps cleanly.
+        assert_eq!(quick_add_mix(-0.05), quick_add_mix(0.));
+        assert_eq!(quick_add_mix(1.05), quick_add_mix(1.));
+        // Mid-crossover avoids double-exposure.
+        let (gom, _, fom, _) = quick_add_mix(0.35);
+        assert!(gom < 0.2 && fom < 0.1);
+
+        let mut s = create_test_state();
+        s.smoke = true;
+        s.expanded = true;
+        s.active_tab = TAB_QUICK;
+        s.quick_add_mode = true;
+
+        assert!(s.advance(0.016));
+        assert!(s.quick_add_t > 0. && s.quick_add_t < 1.);
+
+        // Reduced motion snaps immediately with zero velocity.
+        s.reduced_motion = true;
+        s.advance(0.016);
+        assert_eq!(s.quick_add_t, 1.);
+        assert_eq!(s.quick_add_tv, 0.);
+
+        // Committing keeps typed inputs intact while fading out, then clears once hidden.
+        s.reduced_motion = false;
+        s.quick_name_input = "Calc".into();
+        s.quick_cmd_input = "calc".into();
+        s.commit_quick_item();
+        assert!(!s.quick_add_mode);
+        s.advance(0.016);
+        assert!(s.quick_add_t > 0.32);
+        assert_eq!(s.quick_name_input, "Calc");
+        assert_eq!(s.quick_cmd_input, "calc");
+        for _ in 0..80 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_add_t, 0.);
+        assert!(s.quick_name_input.is_empty());
+        assert!(s.quick_cmd_input.is_empty());
+
+        // Leaving Quick Access or collapsing clears quick_add_mode and snaps quick_add_t to 0.
+        s.quick_add_mode = true;
+        s.quick_add_t = 1.;
+        s.active_tab = TAB_MUSIC;
+        s.advance(0.016);
+        assert!(!s.quick_add_mode);
+        assert_eq!(s.quick_add_t, 0.);
+        assert_eq!(s.quick_add_tv, 0.);
+
+        s.active_tab = TAB_QUICK;
+        s.quick_add_mode = true;
+        s.quick_add_t = 1.;
+        s.expanded = false;
+        s.advance(0.016);
+        assert!(!s.quick_add_mode);
+        assert_eq!(s.quick_add_t, 0.);
+        assert_eq!(s.quick_add_tv, 0.);
     }
 }
