@@ -12328,7 +12328,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
 /// Frame-thread pace, chosen by the UI thread at the end of each tick.
 const PACE_IDLE: u8 = 0;
 const PACE_AMBIENT: u8 = 1;
-const PACE_MOTION: u8 = 2;
+pub(crate) const PACE_MOTION: u8 = 2;
 #[link(name = "user32")]
 extern "system" {
     fn GetDC(hwnd: Hwnd) -> Handle;

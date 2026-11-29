@@ -118,6 +118,22 @@ pub struct SettingsWindow {
     framing_v: f64,
     auto_switch_t: f64,
     auto_switch_v: f64,
+    nav_hover: crate::HoverBox,
+    switch_hover: crate::HoverBox,
+    close_hover: f64,
+    close_hover_v: f64,
+    quit_hover: f64,
+    quit_hover_v: f64,
+    style_hover: [f64; 5],
+    style_hover_v: [f64; 5],
+    framing_hover: [f64; 3],
+    framing_hover_v: [f64; 3],
+    opacity_hover: [f64; 4],
+    opacity_hover_v: [f64; 4],
+    btn_hover: [f64; 4],
+    btn_hover_v: [f64; 4],
+    blur_th_t: f64,
+    blur_th_v: f64,
     pos: Option<(i32, i32)>,
 }
 
@@ -155,6 +171,22 @@ impl SettingsWindow {
             framing_v: 0.,
             auto_switch_t: 0.,
             auto_switch_v: 0.,
+            nav_hover: crate::HoverBox::default(),
+            switch_hover: crate::HoverBox::default(),
+            close_hover: 0.,
+            close_hover_v: 0.,
+            quit_hover: 0.,
+            quit_hover_v: 0.,
+            style_hover: [0.; 5],
+            style_hover_v: [0.; 5],
+            framing_hover: [0.; 3],
+            framing_hover_v: [0.; 3],
+            opacity_hover: [0.; 4],
+            opacity_hover_v: [0.; 4],
+            btn_hover: [0.; 4],
+            btn_hover_v: [0.; 4],
+            blur_th_t: 0.,
+            blur_th_v: 0.,
             pos: None,
         }
     }
@@ -193,9 +225,29 @@ impl SettingsWindow {
             };
             self.section_t = 0.;
             self.section_v = 0.;
+            self.switch_hover.reset();
         }
         self.section = section;
         self.pressed = HIT_NONE;
+    }
+
+    fn reset_hover_springs(&mut self) {
+        self.nav_hover.reset();
+        self.switch_hover.reset();
+        self.close_hover = 0.;
+        self.close_hover_v = 0.;
+        self.quit_hover = 0.;
+        self.quit_hover_v = 0.;
+        self.style_hover = [0.; 5];
+        self.style_hover_v = [0.; 5];
+        self.framing_hover = [0.; 3];
+        self.framing_hover_v = [0.; 3];
+        self.opacity_hover = [0.; 4];
+        self.opacity_hover_v = [0.; 4];
+        self.btn_hover = [0.; 4];
+        self.btn_hover_v = [0.; 4];
+        self.blur_th_t = 0.;
+        self.blur_th_v = 0.;
     }
 
     #[cfg(test)]
@@ -307,9 +359,179 @@ impl SettingsWindow {
             }
         }
 
+        if self.is_visible() {
+            let nav_rect = |i: i32| -> Option<(f64, f64, f64, f64)> {
+                if !(0..NAV_LABELS.len() as i32).contains(&i) {
+                    return None;
+                }
+                Some((NAV_X, NAV_Y0 + i as f64 * NAV_STEP, NAV_W, NAV_H))
+            };
+            let nav_hit =
+                if (HIT_NAV_BASE..HIT_NAV_BASE + NAV_LABELS.len() as i32).contains(&self.hover) {
+                    let i = self.hover - HIT_NAV_BASE;
+                    if self.section as i32 != i {
+                        nav_rect(i).map(|(x, y, w, h)| (i, x, y, w, h))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            let nav_anchor = nav_rect(self.nav_hover.last);
+            moving |= self
+                .nav_hover
+                .advance(nav_hit, nav_anchor, reduced_motion, dt);
+
+            let sw_rect = |hit: i32| -> Option<(f64, f64, f64, f64)> {
+                match self.section {
+                    SettingsSection::Notch
+                        if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + 4).contains(&hit) =>
+                    {
+                        let k = (hit - HIT_SWITCH_BASE) as f64;
+                        Some((
+                            CONTENT_X + 4.,
+                            SWITCH_CARD_Y + k * SWITCH_ROW_H + 4.,
+                            CONTENT_W - 8.,
+                            SWITCH_ROW_H - 8.,
+                        ))
+                    }
+                    SettingsSection::General
+                        if (HIT_SWITCH_BASE + 4..HIT_SWITCH_BASE + 7).contains(&hit) =>
+                    {
+                        let k = (hit - (HIT_SWITCH_BASE + 4)) as f64;
+                        Some((
+                            CONTENT_X + 4.,
+                            SWITCH_CARD_Y + k * SWITCH_ROW_H + 4.,
+                            CONTENT_W - 8.,
+                            SWITCH_ROW_H - 8.,
+                        ))
+                    }
+                    SettingsSection::Updates if hit == HIT_UPD_AUTO => Some((
+                        CONTENT_X + 4.,
+                        UPD_CARD_Y + 4.,
+                        CONTENT_W - 8.,
+                        UPD_AUTO_H - 8.,
+                    )),
+                    _ => None,
+                }
+            };
+            let sw_active_hit = if sw_rect(self.pressed).is_some() {
+                self.pressed
+            } else {
+                self.hover
+            };
+            let sw_target = sw_rect(sw_active_hit).map(|(x, y, w, h)| (sw_active_hit, x, y, w, h));
+            let sw_anchor = sw_rect(self.switch_hover.last);
+            moving |= self
+                .switch_hover
+                .advance(sw_target, sw_anchor, reduced_motion, dt);
+
+            moving |= crate::spring_to(
+                &mut self.close_hover,
+                &mut self.close_hover_v,
+                if self.hover == HIT_CLOSE || self.pressed == HIT_CLOSE {
+                    1.
+                } else {
+                    0.
+                },
+                26.,
+                0.86,
+                reduced_motion,
+                dt,
+            );
+            moving |= crate::spring_to(
+                &mut self.quit_hover,
+                &mut self.quit_hover_v,
+                if self.hover == HIT_QUIT || self.pressed == HIT_QUIT {
+                    1.
+                } else {
+                    0.
+                },
+                26.,
+                0.86,
+                reduced_motion,
+                dt,
+            );
+            let on_app = self.section == SettingsSection::Appearance;
+            for i in 0..5 {
+                let hit = HIT_BG_STYLE_BASE + i as i32;
+                let hot = on_app && (self.hover == hit || self.pressed == hit);
+                moving |= crate::spring_to(
+                    &mut self.style_hover[i],
+                    &mut self.style_hover_v[i],
+                    if hot { 1. } else { 0. },
+                    26.,
+                    0.86,
+                    reduced_motion,
+                    dt,
+                );
+            }
+            for i in 0..3 {
+                let hit = HIT_BG_POS_BASE + i as i32;
+                let hot = on_app && (self.hover == hit || self.pressed == hit);
+                moving |= crate::spring_to(
+                    &mut self.framing_hover[i],
+                    &mut self.framing_hover_v[i],
+                    if hot { 1. } else { 0. },
+                    26.,
+                    0.86,
+                    reduced_motion,
+                    dt,
+                );
+            }
+            for i in 0..4 {
+                let hit = HIT_BG_OPACITY_BASE + i as i32;
+                let hot = on_app && (self.hover == hit || self.pressed == hit);
+                moving |= crate::spring_to(
+                    &mut self.opacity_hover[i],
+                    &mut self.opacity_hover_v[i],
+                    if hot { 1. } else { 0. },
+                    26.,
+                    0.86,
+                    reduced_motion,
+                    dt,
+                );
+            }
+            let btn_hits = [
+                (HIT_BG_CHOOSE, on_app),
+                (HIT_BG_RESET, on_app),
+                (HIT_UPD_ACTION, self.section == SettingsSection::Updates),
+                (HIT_UPD_CANCEL, self.section == SettingsSection::Updates),
+            ];
+            for (i, &(hit, ok)) in btn_hits.iter().enumerate() {
+                moving |= crate::spring_to(
+                    &mut self.btn_hover[i],
+                    &mut self.btn_hover_v[i],
+                    if ok && (self.hover == hit || self.pressed == hit) {
+                        1.
+                    } else {
+                        0.
+                    },
+                    26.,
+                    0.86,
+                    reduced_motion,
+                    dt,
+                );
+            }
+            moving |= crate::spring_to(
+                &mut self.blur_th_t,
+                &mut self.blur_th_v,
+                if on_app && (self.hover == HIT_BG_BLUR || self.blur_drag) {
+                    1.
+                } else {
+                    0.
+                },
+                26.,
+                0.84,
+                reduced_motion,
+                dt,
+            );
+        }
+
         if !self.open && self.open_t <= 0.004 {
             self.open_t = 0.;
             self.open_v = 0.;
+            self.reset_hover_springs();
             if !self.hwnd.is_null() {
                 unsafe {
                     ShowWindow(self.hwnd, 0);
@@ -808,59 +1030,53 @@ impl SettingsWindow {
         }
         draw_text(7, "Wisp Settings", WHITE, 40., 10., 180., 20., false);
 
-        let close_hot = sw.hover == HIT_CLOSE || sw.pressed == HIT_CLOSE;
-        if close_hot {
-            r.round(
+        let close_h = sw.close_hover.clamp(0., 1.);
+        if close_h > 0.005 {
+            let alpha = if sw.pressed == HIT_CLOSE { 0.20 } else { 0.14 } * close_h;
+            r.round_alpha(
                 CLOSE_X,
                 CLOSE_Y,
                 CLOSE_SIZE,
                 CLOSE_SIZE,
                 CLOSE_SIZE / 2.,
-                if sw.pressed == HIT_CLOSE {
-                    rgb(54, 54, 58)
-                } else {
-                    rgb(44, 44, 46)
-                },
+                WHITE,
+                alpha,
             );
         }
         let cx = CLOSE_X + CLOSE_SIZE / 2.;
         let cy = CLOSE_Y + CLOSE_SIZE / 2.;
-        let ccol = if close_hot { WHITE } else { SECONDARY };
+        let ccol = blend_color(SECONDARY, WHITE, close_h);
         r.stroke(&[(cx - 4., cy - 4.), (cx + 4., cy + 4.)], false, 1.6, ccol);
         r.stroke(&[(cx + 4., cy - 4.), (cx - 4., cy + 4.)], false, 1.6, ccol);
 
-        // 3. Left sidebar: hover pills, gliding blue active pill, 4 categories + footer
-        for i in 0..NAV_LABELS.len() {
-            let ny = NAV_Y0 + i as f64 * NAV_STEP;
-            let hit = HIT_NAV_BASE + i as i32;
-            let active = sw.section as usize == i;
-            if !active && (sw.pressed == hit || sw.hover == hit) {
-                r.round(
-                    NAV_X,
-                    ny,
-                    NAV_W,
-                    NAV_H,
-                    8.,
-                    if sw.pressed == hit {
-                        rgb(36, 36, 40)
-                    } else {
-                        CARD_BG
-                    },
-                );
-            }
+        // 3. Left sidebar: gliding hover pill, gliding blue active pill, 4 categories + footer
+        if sw.nav_hover.a > 0.001 && sw.nav_hover.w > 0. {
+            let pressed_nav =
+                (HIT_NAV_BASE..HIT_NAV_BASE + NAV_LABELS.len() as i32).contains(&sw.pressed);
+            let nav_a = if pressed_nav { 0.14 } else { 0.09 } * sw.nav_hover.a.clamp(0., 1.);
+            r.round_alpha(
+                sw.nav_hover.x,
+                sw.nav_hover.y,
+                sw.nav_hover.w,
+                sw.nav_hover.h,
+                8.,
+                WHITE,
+                nav_a,
+            );
         }
         r.round(NAV_X, sw.nav_y, NAV_W, NAV_H, 8., BLUE);
         for (i, label) in NAV_LABELS.iter().enumerate() {
             let ny = NAV_Y0 + i as f64 * NAV_STEP;
-            let hit = HIT_NAV_BASE + i as i32;
             let active = sw.section as usize == i;
-            let hot = sw.hover == hit;
             let proximity = (1. - ((sw.nav_y - ny).abs() / NAV_STEP)).clamp(0., 1.);
-            let fg = if hot {
-                WHITE
+            let hover_prox = if sw.nav_hover.a > 0.001 {
+                (1. - ((sw.nav_hover.y - ny).abs() / NAV_STEP)).clamp(0., 1.)
+                    * sw.nav_hover.a.clamp(0., 1.)
+                    * 0.85
             } else {
-                blend_color(SECONDARY, WHITE, proximity)
+                0.
             };
+            let fg = blend_color(SECONDARY, WHITE, proximity.max(hover_prox));
             draw_sidebar_icon(r, i, NAV_X + 10., ny + 9., fg);
             draw_text(
                 if active { 7 } else { 2 },
@@ -886,13 +1102,12 @@ impl SettingsWindow {
             18.,
             false,
         );
-        let quit_bg = if sw.pressed == HIT_QUIT {
-            rgb(54, 54, 58)
-        } else if sw.hover == HIT_QUIT {
-            rgb(44, 44, 46)
+        let quit_target = if sw.pressed == HIT_QUIT {
+            rgb(56, 56, 62)
         } else {
-            CARD_BG
+            rgb(46, 46, 50)
         };
+        let quit_bg = blend_color(CARD_BG, quit_target, sw.quit_hover.clamp(0., 1.));
         r.round(QUIT_X, QUIT_Y, QUIT_W, QUIT_H, 8., quit_bg);
         draw_text(2, "Quit Wisp", WHITE, QUIT_X, QUIT_Y, QUIT_W, QUIT_H, true);
 
@@ -956,23 +1171,23 @@ impl SettingsWindow {
                     12.,
                     cf(CARD_BG),
                 );
+                if sw.switch_hover.a > 0.001 && sw.switch_hover.w > 0. {
+                    let sw_pressed = (HIT_SWITCH_BASE..HIT_SWITCH_BASE + 4).contains(&sw.pressed);
+                    let a = if sw_pressed { 0.14 } else { 0.08 }
+                        * sw.switch_hover.a.clamp(0., 1.)
+                        * content_a;
+                    r.round_alpha(
+                        sw.switch_hover.x,
+                        cy_off(sw.switch_hover.y),
+                        sw.switch_hover.w,
+                        sw.switch_hover.h,
+                        8.,
+                        WHITE,
+                        a,
+                    );
+                }
                 for (k, &(title, sub)) in NOTCH_ROWS.iter().enumerate() {
                     let ry = SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H;
-                    let hit = HIT_SWITCH_BASE + k as i32;
-                    if sw.hover == hit || sw.pressed == hit {
-                        r.round(
-                            CONTENT_X + 4.,
-                            cy_off(ry + 4.),
-                            CONTENT_W - 8.,
-                            SWITCH_ROW_H - 8.,
-                            8.,
-                            cf(if sw.pressed == hit {
-                                rgb(50, 50, 54)
-                            } else {
-                                rgb(38, 38, 42)
-                            }),
-                        );
-                    }
                     draw_c_text(
                         7,
                         title,
@@ -1050,24 +1265,25 @@ impl SettingsWindow {
                     12.,
                     cf(CARD_BG),
                 );
+                if sw.switch_hover.a > 0.001 && sw.switch_hover.w > 0. {
+                    let sw_pressed =
+                        (HIT_SWITCH_BASE + 4..HIT_SWITCH_BASE + 7).contains(&sw.pressed);
+                    let a = if sw_pressed { 0.14 } else { 0.08 }
+                        * sw.switch_hover.a.clamp(0., 1.)
+                        * content_a;
+                    r.round_alpha(
+                        sw.switch_hover.x,
+                        cy_off(sw.switch_hover.y),
+                        sw.switch_hover.w,
+                        sw.switch_hover.h,
+                        8.,
+                        WHITE,
+                        a,
+                    );
+                }
                 for (k, &(title, sub)) in GENERAL_ROWS.iter().enumerate() {
                     let idx = 4 + k;
                     let ry = SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H;
-                    let hit = HIT_SWITCH_BASE + idx as i32;
-                    if sw.hover == hit || sw.pressed == hit {
-                        r.round(
-                            CONTENT_X + 4.,
-                            cy_off(ry + 4.),
-                            CONTENT_W - 8.,
-                            SWITCH_ROW_H - 8.,
-                            8.,
-                            cf(if sw.pressed == hit {
-                                rgb(50, 50, 54)
-                            } else {
-                                rgb(38, 38, 42)
-                            }),
-                        );
-                    }
                     draw_c_text(
                         7,
                         title,
@@ -1144,13 +1360,20 @@ impl SettingsWindow {
                     12.,
                     cf(CARD_BG),
                 );
-                // Hover fills behind the gliding active style tile highlight
+                // Smooth hover fills behind the gliding active style tile highlight
                 for i in 0..BG_STYLE_NAMES.len() {
                     let tr = style_tile_rect(i);
-                    let hit = HIT_BG_STYLE_BASE + i as i32;
-                    let active = state.settings.bg_style == i as u32;
-                    if !active && (sw.hover == hit || sw.pressed == hit) {
-                        r.round(tr.0, cy_off(tr.1), tr.2, tr.3, 8., cf(rgb(36, 36, 40)));
+                    let h = sw.style_hover[i].clamp(0., 1.);
+                    if h > 0.005 {
+                        r.round_alpha(
+                            tr.0,
+                            cy_off(tr.1),
+                            tr.2,
+                            tr.3,
+                            8.,
+                            WHITE,
+                            0.08 * h * content_a,
+                        );
                     }
                 }
                 let tr0 = style_tile_rect(0);
@@ -1175,9 +1398,8 @@ impl SettingsWindow {
                 );
                 for (i, &name) in BG_STYLE_NAMES.iter().enumerate() {
                     let tr = style_tile_rect(i);
-                    let hit = HIT_BG_STYLE_BASE + i as i32;
                     let active = state.settings.bg_style == i as u32;
-                    let hot = sw.hover == hit;
+                    let h = sw.style_hover[i].clamp(0., 1.);
                     r.round(
                         tr.0 + 6.,
                         cy_off(tr.1 + 5.),
@@ -1189,7 +1411,7 @@ impl SettingsWindow {
                     draw_c_text(
                         3,
                         name,
-                        if active || hot { WHITE } else { SECONDARY },
+                        blend_color(SECONDARY, WHITE, if active { 1. } else { h }),
                         tr.0,
                         tr.1 + 32.,
                         tr.2,
@@ -1221,13 +1443,13 @@ impl SettingsWindow {
                         false,
                     );
                     let (choose_r, reset_r) = image_button_rects(ry, has_img);
-                    let c_bg = if sw.pressed == HIT_BG_CHOOSE {
+                    let c_target = if sw.pressed == HIT_BG_CHOOSE {
                         rgb(58, 58, 62)
-                    } else if sw.hover == HIT_BG_CHOOSE {
-                        rgb(50, 50, 54)
                     } else {
-                        rgb(42, 42, 46)
+                        rgb(52, 52, 56)
                     };
+                    let c_bg =
+                        blend_color(rgb(42, 42, 46), c_target, sw.btn_hover[0].clamp(0., 1.));
                     r.round(
                         choose_r.0,
                         cy_off(choose_r.1),
@@ -1247,15 +1469,24 @@ impl SettingsWindow {
                         true,
                     );
                     if let Some(rr) = reset_r {
-                        let r_bg = if sw.pressed == HIT_BG_RESET {
+                        let r_h = sw.btn_hover[1].clamp(0., 1.);
+                        let r_target = if sw.pressed == HIT_BG_RESET {
                             rgb(58, 58, 62)
-                        } else if sw.hover == HIT_BG_RESET {
-                            rgb(50, 50, 54)
                         } else {
-                            rgb(42, 42, 46)
+                            rgb(52, 52, 56)
                         };
+                        let r_bg = blend_color(rgb(42, 42, 46), r_target, r_h);
                         r.round(rr.0, cy_off(rr.1), rr.2, rr.3, 12., cf(r_bg));
-                        draw_c_text(3, "Reset", SECONDARY, rr.0, rr.1, rr.2, rr.3, true);
+                        draw_c_text(
+                            3,
+                            "Reset",
+                            blend_color(SECONDARY, WHITE, r_h),
+                            rr.0,
+                            rr.1,
+                            rr.2,
+                            rr.3,
+                            true,
+                        );
                     }
                     r.round(
                         CONTENT_X + 14.,
@@ -1281,12 +1512,8 @@ impl SettingsWindow {
                     const POS: [(&str, u32); 3] = [("Top", 1), ("Center", 0), ("Bottom", 2)];
                     for i in 0..POS.len() {
                         let pr = framing_pill_rect(ry, i);
-                        let hit = HIT_BG_POS_BASE + i as i32;
-                        let bg = if sw.hover == hit || sw.pressed == hit {
-                            rgb(44, 44, 48)
-                        } else {
-                            WIN_BG
-                        };
+                        let bg =
+                            blend_color(WIN_BG, rgb(46, 46, 52), sw.framing_hover[i].clamp(0., 1.));
                         r.round(pr.0, cy_off(pr.1), pr.2, pr.3, 12., cf(bg));
                     }
                     let fp0 = framing_pill_rect(ry, 0);
@@ -1295,16 +1522,12 @@ impl SettingsWindow {
                     r.round(fx, cy_off(fp0.1), fp0.2, fp0.3, 12., cf(rgb(62, 62, 68)));
                     for (i, &(lbl, val)) in POS.iter().enumerate() {
                         let pr = framing_pill_rect(ry, i);
-                        let hit = HIT_BG_POS_BASE + i as i32;
                         let active = state.settings.bg_pos == val;
+                        let h = sw.framing_hover[i].clamp(0., 1.);
                         draw_c_text(
                             3,
                             lbl,
-                            if active || sw.hover == hit {
-                                WHITE
-                            } else {
-                                SECONDARY
-                            },
+                            blend_color(SECONDARY, WHITE, if active { 1. } else { h }),
                             pr.0,
                             pr.1,
                             pr.2,
@@ -1348,8 +1571,8 @@ impl SettingsWindow {
                         18.,
                         true,
                     );
-                    let active = sw.hover == HIT_BG_BLUR || sw.blur_drag;
-                    let th = if active { 6. } else { 4. };
+                    let bt = sw.blur_th_t.clamp(0., 1.);
+                    let th = 4. + 2. * bt;
                     let track_y = cy_off(ry + 36.);
                     let frac = (state.settings.bg_blur as f64 / 30.).clamp(0., 1.);
                     let thumb_x = BLUR_TRACK_X0 + frac * (BLUR_TRACK_X1 - BLUR_TRACK_X0);
@@ -1371,7 +1594,7 @@ impl SettingsWindow {
                             cf(BLUE),
                         );
                     }
-                    let knob = if active { 16. } else { 14. };
+                    let knob = 14. + 2. * bt;
                     r.round(
                         thumb_x - knob / 2.,
                         track_y - knob / 2.,
@@ -1406,12 +1629,8 @@ impl SettingsWindow {
                     [(70, "70%"), (80, "80%"), (90, "90%"), (100, "100%")];
                 for i in 0..OPS.len() {
                     let pr = opacity_pill_rect(oy, i);
-                    let hit = HIT_BG_OPACITY_BASE + i as i32;
-                    let bg = if sw.hover == hit || sw.pressed == hit {
-                        rgb(44, 44, 48)
-                    } else {
-                        WIN_BG
-                    };
+                    let bg =
+                        blend_color(WIN_BG, rgb(46, 46, 52), sw.opacity_hover[i].clamp(0., 1.));
                     r.round(pr.0, cy_off(pr.1), pr.2, pr.3, 12., cf(bg));
                 }
                 let op0 = opacity_pill_rect(oy, 0);
@@ -1420,16 +1639,12 @@ impl SettingsWindow {
                 r.round(ox, cy_off(op0.1), op0.2, op0.3, 12., cf(rgb(62, 62, 68)));
                 for (i, &(val, lbl)) in OPS.iter().enumerate() {
                     let pr = opacity_pill_rect(oy, i);
-                    let hit = HIT_BG_OPACITY_BASE + i as i32;
                     let active = state.settings.bg_opacity == val;
+                    let h = sw.opacity_hover[i].clamp(0., 1.);
                     draw_c_text(
                         3,
                         lbl,
-                        if active || sw.hover == hit {
-                            WHITE
-                        } else {
-                            SECONDARY
-                        },
+                        blend_color(SECONDARY, WHITE, if active { 1. } else { h }),
                         pr.0,
                         pr.1,
                         pr.2,
@@ -1476,18 +1691,21 @@ impl SettingsWindow {
                     12.,
                     cf(CARD_BG),
                 );
-                if sw.hover == HIT_UPD_AUTO || sw.pressed == HIT_UPD_AUTO {
-                    r.round(
-                        CONTENT_X + 4.,
-                        cy_off(UPD_CARD_Y + 4.),
-                        CONTENT_W - 8.,
-                        UPD_AUTO_H - 8.,
+                if sw.switch_hover.a > 0.001 && sw.switch_hover.w > 0. {
+                    let a = if sw.pressed == HIT_UPD_AUTO {
+                        0.14
+                    } else {
+                        0.08
+                    } * sw.switch_hover.a.clamp(0., 1.)
+                        * content_a;
+                    r.round_alpha(
+                        sw.switch_hover.x,
+                        cy_off(sw.switch_hover.y),
+                        sw.switch_hover.w,
+                        sw.switch_hover.h,
                         8.,
-                        cf(if sw.pressed == HIT_UPD_AUTO {
-                            rgb(50, 50, 54)
-                        } else {
-                            rgb(38, 38, 42)
-                        }),
+                        WHITE,
+                        a,
                     );
                 }
                 draw_c_text(
@@ -1555,12 +1773,13 @@ impl SettingsWindow {
                     _ => "Check for updates",
                 };
                 let enabled = u.action_enabled();
+                let act_h = sw.btn_hover[2].clamp(0., 1.);
                 let act_bg = if !enabled {
                     rgb(45, 45, 48)
                 } else if sw.pressed == HIT_UPD_ACTION {
                     blend_color(BLUE, rgb(0, 0, 0), 0.18)
                 } else {
-                    BLUE
+                    blend_color(BLUE, rgb(32, 150, 255), act_h * 0.7)
                 };
                 r.round(
                     UPD_ACTION_X,
@@ -1626,13 +1845,16 @@ impl SettingsWindow {
                         16.,
                         true,
                     );
-                    let cancel_bg = if sw.pressed == HIT_UPD_CANCEL {
-                        rgb(54, 54, 58)
-                    } else if sw.hover == HIT_UPD_CANCEL {
-                        rgb(44, 44, 48)
+                    let cancel_target = if sw.pressed == HIT_UPD_CANCEL {
+                        rgb(56, 56, 62)
                     } else {
-                        rgb(36, 36, 40)
+                        rgb(46, 46, 52)
                     };
+                    let cancel_bg = blend_color(
+                        rgb(36, 36, 40),
+                        cancel_target,
+                        sw.btn_hover[3].clamp(0., 1.),
+                    );
                     r.round(
                         UPD_CANCEL_X,
                         cy_off(UPD_CANCEL_Y),
@@ -1923,6 +2145,8 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             let hit = hit_test(SettingsWindow::hit_context(s), x, y);
             if s.settings_win.hover != hit {
                 s.settings_win.hover = hit;
+                s.pace
+                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
                 SettingsWindow::paint(s);
             }
             0
@@ -1938,6 +2162,8 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 changed = true;
             }
             if changed {
+                s.pace
+                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
                 SettingsWindow::paint(s);
             }
             0
