@@ -138,7 +138,9 @@ pub fn start() -> (Sender<Request>, Receiver<Reply>) {
 fn fetch(client: &HttpClient, req: &Request) -> Status {
     let status = lrclib(client, req);
     match status {
-        Status::NotFound | Status::Plain(_) | Status::Failed => netease(client, req).unwrap_or(status),
+        Status::NotFound | Status::Plain(_) | Status::Failed => {
+            netease(client, req).unwrap_or(status)
+        }
         _ => status,
     }
 }
@@ -209,15 +211,16 @@ fn lrclib_urls(req: &Request) -> Vec<String> {
     urls
 }
 
-/// Tries an exact `/get`, then progressively looser searches, stopping at the first synced (or
-/// instrumental) answer. An overloaded server is only reported as `Failed`, never as "not found",
-/// so the worker keeps retrying.
+/// Tries an exact `/get`, then progressively looser artist-matched searches, and finally a strict
+/// title+duration fallback for artist rebrands (e.g. `Jace!` <-> `iayze`), stopping at the first
+/// synced (or instrumental) answer. An overloaded server is only reported as `Failed`, never as
+/// "not found", so the worker keeps retrying.
 fn lrclib(client: &HttpClient, req: &Request) -> Status {
     let urls = lrclib_urls(req);
 
     let (mut plain, mut unreachable): (Option<Vec<String>>, usize) = (None, 0);
     for url in urls {
-        match classify(http_get(client, &url)) {
+        match classify_for(http_get(client, &url), req, true) {
             Some(status @ (Status::Synced(_) | Status::Instrumental)) => return status,
             Some(Status::Plain(lines)) if plain.is_none() && !lines.is_empty() => {
                 plain = Some(lines);
@@ -231,6 +234,23 @@ fn lrclib(client: &HttpClient, req: &Request) -> Status {
                 };
             }
             None => unreachable += 1,
+        }
+    }
+    if req.duration > 0 {
+        let title = clean_title(&req.title);
+        if !title.is_empty() {
+            let url = format!(
+                "https://lrclib.net/api/search?track_name={}",
+                encode(&title)
+            );
+            match classify_for(http_get(client, &url), req, false) {
+                Some(status @ (Status::Synced(_) | Status::Instrumental)) => return status,
+                Some(Status::Plain(lines)) if plain.is_none() && !lines.is_empty() => {
+                    plain = Some(lines);
+                }
+                Some(_) => {}
+                None => unreachable += 1,
+            }
         }
     }
     if let Some(lines) = plain {
@@ -382,9 +402,22 @@ fn is_credit(text: &str) -> bool {
 }
 
 /// 200 is an answer, 404 is "no match"; anything else (503 overload, 429, no connection) is `None`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn classify(response: Option<(i32, String)>) -> Option<Status> {
     match response {
         Some((200, body)) => Some(parse_record(&body)),
+        Some((404, _)) => Some(Status::NotFound),
+        _ => None,
+    }
+}
+
+fn classify_for(
+    response: Option<(i32, String)>,
+    req: &Request,
+    require_artist: bool,
+) -> Option<Status> {
+    match response {
+        Some((200, body)) => Some(parse_record_for(&body, req, require_artist)),
         Some((404, _)) => Some(Status::NotFound),
         _ => None,
     }
@@ -796,19 +829,17 @@ pub fn clean_artist(artist: &str) -> String {
             s = next;
             continue;
         }
-        let stripped_handle = [('(', ')'), ('[', ']')]
-            .iter()
-            .find_map(|&(open, close)| {
-                let inner_and_before = s.strip_suffix(close)?;
-                let open_idx = inner_and_before.rfind(open)?;
-                let inner = inner_and_before[open_idx + open.len_utf8()..].trim();
-                if inner.starts_with('@') && inner.len() > 1 {
-                    let stem = s[..open_idx].trim();
-                    (!stem.is_empty()).then_some(stem)
-                } else {
-                    None
-                }
-            });
+        let stripped_handle = [('(', ')'), ('[', ']')].iter().find_map(|&(open, close)| {
+            let inner_and_before = s.strip_suffix(close)?;
+            let open_idx = inner_and_before.rfind(open)?;
+            let inner = inner_and_before[open_idx + open.len_utf8()..].trim();
+            if inner.starts_with('@') && inner.len() > 1 {
+                let stem = s[..open_idx].trim();
+                (!stem.is_empty()).then_some(stem)
+            } else {
+                None
+            }
+        });
         match stripped_handle {
             Some(next) => s = next,
             None => break,
@@ -1007,6 +1038,190 @@ fn http_get(client: &HttpClient, url: &str) -> Option<(i32, String)> {
         .ok()?
         .to_string();
     Some((code, body))
+}
+
+fn parse_entry(item: &serde_json::Value) -> Status {
+    if let Some(text) = item["syncedLyrics"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+    {
+        let lines = parse_lrc(text);
+        if !lines.is_empty() {
+            return Status::Synced(lines);
+        }
+    }
+    if item["instrumental"].as_bool() == Some(true) {
+        return Status::Instrumental;
+    }
+    if let Some(text) = item["plainLyrics"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+    {
+        let lines = parse_plain(text);
+        if !lines.is_empty() {
+            return Status::Plain(lines);
+        }
+    }
+    Status::NotFound
+}
+
+fn status_tier(status: &Status) -> u8 {
+    match status {
+        Status::Synced(_) => 0,
+        Status::Instrumental => 1,
+        Status::Plain(_) => 2,
+        _ => 3,
+    }
+}
+
+fn lrclib_artist_matches(item_artist: &str, target_artist: &str) -> bool {
+    if target_artist.is_empty() {
+        return true;
+    }
+    let raw = normalize(item_artist);
+    let primary = normalize(&primary_artist(item_artist));
+    [raw, primary]
+        .iter()
+        .any(|a| !a.is_empty() && (a.contains(target_artist) || target_artist.contains(a.as_str())))
+}
+
+fn lrclib_title_rank(item_title: &str, raw_target: &str, clean_target: &str) -> Option<u8> {
+    let n_raw = normalize(item_title);
+    if n_raw.is_empty() {
+        return None;
+    }
+    if n_raw == raw_target || n_raw == clean_target {
+        return Some(0);
+    }
+    let n_clean = normalize(&clean_title(item_title));
+    if !n_clean.is_empty() && (n_clean == raw_target || n_clean == clean_target) {
+        return Some(1);
+    }
+    None
+}
+
+/// Validates a `/get` object or `/search` array against the requested track so LRCLIB search
+/// never picks a wrong sequel/remix (e.g. `Fuck Iayze, Pt. 3` for `Fuck iayze!`).
+/// When `require_artist` is `false` (the track-only rebrand fallback), requires an exact title
+/// match, duration within ±3 s, and either a matching album or a multi-word title with a single
+/// unique matching artist.
+pub fn parse_record_for(json: &str, req: &Request, require_artist: bool) -> Status {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Status::NotFound;
+    };
+    if doc.is_object() {
+        return parse_entry(&doc);
+    }
+    let Some(items) = doc.as_array() else {
+        return Status::NotFound;
+    };
+
+    let primary_raw = normalize(&req.title);
+    let primary_clean = normalize(&clean_title(&req.title));
+    let primary_art = normalize(&primary_artist(&req.artist));
+
+    if require_artist {
+        let mut targets = vec![(primary_raw, primary_clean, primary_art)];
+        for (parsed_artist, parsed_title) in split_fallback_pairs(&req.title) {
+            targets.push((
+                normalize(&parsed_title),
+                normalize(&clean_title(&parsed_title)),
+                normalize(&primary_artist(&parsed_artist)),
+            ));
+        }
+        let mut best: Option<((u8, u8, u8, i64), Status)> = None;
+        for item in items {
+            let status = parse_entry(item);
+            let tier = status_tier(&status);
+            if tier >= 3 {
+                continue;
+            }
+            let item_title = item["trackName"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .unwrap_or("");
+            let item_artist = item["artistName"].as_str().unwrap_or("");
+            let Some(title_rank) = targets
+                .iter()
+                .filter(|(_, _, art)| lrclib_artist_matches(item_artist, art))
+                .filter_map(|(raw, clean, _)| lrclib_title_rank(item_title, raw, clean))
+                .min()
+            else {
+                continue;
+            };
+            let item_dur = item["duration"].as_f64().unwrap_or(0.);
+            let dur_diff = if req.duration > 0 && item_dur > 0. {
+                (item_dur - req.duration as f64).abs()
+            } else {
+                0.
+            };
+            let within_5s = if dur_diff <= 5. { 0u8 } else { 1u8 };
+            let key = (
+                tier,
+                within_5s,
+                title_rank,
+                (dur_diff * 100.).round() as i64,
+            );
+            if best.as_ref().is_none_or(|(b, _)| key < *b) {
+                best = Some((key, status));
+            }
+        }
+        return best.map_or(Status::NotFound, |(_, s)| s);
+    }
+
+    // Strict artist-rebrand fallback (`require_artist == false`): needs duration + exact title.
+    if req.duration <= 0 {
+        return Status::NotFound;
+    }
+    let req_album = normalize(&req.album);
+    let mut matches: Vec<(String, bool, (u8, i64), Status)> = Vec::new();
+    for item in items {
+        let status = parse_entry(item);
+        let tier = status_tier(&status);
+        if tier >= 3 {
+            continue;
+        }
+        let item_title = item["trackName"]
+            .as_str()
+            .or_else(|| item["name"].as_str())
+            .unwrap_or("");
+        if lrclib_title_rank(item_title, &primary_raw, &primary_clean) != Some(0) {
+            continue;
+        }
+        let item_dur = item["duration"].as_f64().unwrap_or(0.);
+        if item_dur <= 0. {
+            continue;
+        }
+        let dur_diff = (item_dur - req.duration as f64).abs();
+        if dur_diff > 3. {
+            continue;
+        }
+        let item_artist = normalize(&primary_artist(item["artistName"].as_str().unwrap_or("")));
+        let album_match = !req_album.is_empty()
+            && normalize(item["albumName"].as_str().unwrap_or("")) == req_album;
+        let key = (tier, (dur_diff * 100.).round() as i64);
+        matches.push((item_artist, album_match, key, status));
+    }
+    if matches.is_empty() {
+        return Status::NotFound;
+    }
+    if matches.iter().any(|(_, album_match, _, _)| *album_match) {
+        matches.retain(|(_, album_match, _, _)| *album_match);
+    } else {
+        let multi_word = primary_raw.split_whitespace().count() >= 2
+            || primary_clean.split_whitespace().count() >= 2;
+        if !multi_word {
+            return Status::NotFound;
+        }
+        let first_artist = &matches[0].0;
+        if first_artist.is_empty() || matches.iter().any(|(a, _, _, _)| a != first_artist) {
+            return Status::NotFound;
+        }
+    }
+    matches
+        .into_iter()
+        .min_by_key(|(_, _, key, _)| *key)
+        .map_or(Status::NotFound, |(_, _, _, s)| s)
 }
 
 /// Interprets a `/get` object or a `/search` array: synced lyrics win, then instrumental, then plain.
@@ -1706,5 +1921,53 @@ mod tests {
                 .any(|u| u.contains("track_name=Eye&artist_name=Jace%21")),
             "expected cleaned SoundCloud URL in {urls:?}"
         );
+    }
+
+    #[test]
+    fn lrclib_search_rejects_wrong_sequels_prefers_closest_duration_and_handles_artist_rebrands() {
+        // LRCLIB artist search for "Fuck iayze!" by "Jace!" returns Pt. 3 / Pt. 2 / Pt. 4 —
+        // all must be rejected instead of returning the wrong sequel's lyrics.
+        let wrong_sequels = r#"[
+            {"id":12337993,"trackName":"Fuck Iayze, Pt. 3","artistName":"Jace!","duration":132.0,"syncedLyrics":"[00:01.00]Wrong Pt 3"},
+            {"id":23263342,"trackName":"Fuck iayze, Pt. 2 (Dear Dad)","artistName":"Jace!","duration":121.0,"syncedLyrics":"[00:01.00]Wrong Pt 2"},
+            {"id":10910659,"trackName":"Let\u2019s Diss Jace (Fuck iayze 4)","artistName":"Jace!","duration":119.0,"syncedLyrics":"[00:01.00]Wrong Pt 4"}
+        ]"#;
+        let req = request("Fuck iayze!", "Jace!", 142);
+        assert!(matches!(
+            parse_record_for(wrong_sequels, &req, true),
+            Status::NotFound
+        ));
+
+        // Track-only rebrand fallback finds exact title "Fuck iayze!" under old artist "iayze"
+        // (143 s vs 142 s) while still ignoring Pt. 2/3/4.
+        let rebrand_results = r#"[
+            {"id":14029506,"trackName":"Fuck iayze!","artistName":"iayze","duration":143.0,"syncedLyrics":"[00:01.00]Right track"},
+            {"id":12337993,"trackName":"Fuck Iayze, Pt. 3","artistName":"Jace!","duration":132.0,"syncedLyrics":"[00:01.00]Wrong Pt 3"}
+        ]"#;
+        assert!(matches!(
+            parse_record_for(rebrand_results, &req, false),
+            Status::Synced(ref l) if l[0].text == "Right track"
+        ));
+
+        // Generic single-word titles without matching album must NOT match an unrelated artist.
+        let generic_req = request("Home", "Indie Artist", 200);
+        let generic_results = r#"[
+            {"id":1,"trackName":"Home","artistName":"Other Band","duration":200.0,"syncedLyrics":"[00:01.00]Other song"}
+        ]"#;
+        assert!(matches!(
+            parse_record_for(generic_results, &generic_req, false),
+            Status::NotFound
+        ));
+
+        // Multiple matching durations with same artist+title pick the closest duration (118 s over 120 s).
+        let eye_req = request("Eye", "Jace!", 118);
+        let eye_results = r#"[
+            {"id":1,"trackName":"Eye","artistName":"Jace!","duration":120.0,"syncedLyrics":"[00:01.00]2:00 version"},
+            {"id":2,"trackName":"Eye","artistName":"Jace!","duration":118.0,"syncedLyrics":"[00:01.00]1:58 version"}
+        ]"#;
+        assert!(matches!(
+            parse_record_for(eye_results, &eye_req, true),
+            Status::Synced(ref l) if l[0].text == "1:58 version"
+        ));
     }
 }
