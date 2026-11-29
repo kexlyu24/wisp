@@ -10499,7 +10499,30 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
-                if s.quick_drag.is_some() {
+                if let Some(drag) = s.quick_drag {
+                    if msg == 0x020a
+                        && drag.active
+                        && s.active_tab == TAB_QUICK
+                        && !s.quick_add_mode
+                    {
+                        let max_scroll = quick_max_scroll(s.quick_items.len());
+                        if max_scroll > 0 {
+                            s.quick_scroll = if delta < 0. {
+                                (s.quick_scroll + 1).min(max_scroll)
+                            } else {
+                                s.quick_scroll.saturating_sub(1)
+                            };
+                            s.reset_quick_drag_scroll();
+                            let (px, py) = s.quick_pointer;
+                            s.quick_drag_hover = quick_drag_drop_target(
+                                px,
+                                py,
+                                s.quick_scroll * 2,
+                                s.quick_items.len(),
+                            );
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
                     return 0;
                 }
                 if msg == 0x020a
@@ -12862,5 +12885,138 @@ mod tests {
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn quick_drag_drop_target_clamps_edge_overshoot_for_scrollable_grid() {
+        // Edge scroll zone classification
+        assert_eq!(
+            quick_drag_scroll_zone(100., 20.),
+            Some((-1, QUICK_DRAG_SCROLL_FAST))
+        );
+        assert_eq!(
+            quick_drag_scroll_zone(100., 100.),
+            Some((-1, QUICK_DRAG_SCROLL_SLOW))
+        );
+        assert_eq!(quick_drag_scroll_zone(100., 160.), None);
+        assert_eq!(
+            quick_drag_scroll_zone(100., 225.),
+            Some((1, QUICK_DRAG_SCROLL_SLOW))
+        );
+        assert_eq!(
+            quick_drag_scroll_zone(100., 265.),
+            Some((1, QUICK_DRAG_SCROLL_FAST))
+        );
+        assert_eq!(
+            quick_drag_scroll_zone(100., QUICK_H + QUICK_DRAG_OVERSHOOT_BOT + 10.),
+            None
+        );
+        assert_eq!(quick_drag_scroll_zone(-40., 225.), None);
+        assert_eq!(quick_drag_scroll_zone(QUICK_W + 40., 225.), None);
+
+        // Scrollable list (10 items -> max_scroll = 2) clamps top/bottom overshoot to visible slots
+        assert_eq!(quick_drag_drop_target(80., 265., 2, 10), Some(6));
+        assert_eq!(quick_drag_drop_target(300., 265., 4, 10), Some(9));
+        assert_eq!(quick_drag_drop_target(80., 20., 2, 10), Some(2));
+        assert_eq!(
+            quick_drag_drop_target(80., QUICK_H + QUICK_DRAG_OVERSHOOT_BOT + 5., 2, 10),
+            None
+        );
+        assert_eq!(quick_drag_drop_target(4., 265., 2, 10), None);
+        assert_eq!(quick_drag_drop_target(QUICK_W - 4., 265., 2, 10), None);
+
+        // Non-scrollable list (6 items -> max_scroll = 0) never accepts out-of-grid overshoot
+        assert_eq!(quick_drag_drop_target(80., 265., 0, 6), None);
+        assert_eq!(quick_drag_drop_target(80., 20., 0, 6), None);
+    }
+
+    #[test]
+    fn quick_drag_autoscroll_steps_glues_card_and_updates_hover() {
+        let mut s = create_test_state();
+        s.active_tab = TAB_QUICK;
+        s.tab_to = TAB_QUICK;
+        s.panel_w = QUICK_W;
+        s.panel_h = QUICK_H;
+        s.expanded = true;
+        while s.quick_items.len() < 10 {
+            s.quick_items.push(tasks::QuickItem {
+                name: format!("App {}", s.quick_items.len()),
+                command: "notepad".into(),
+            });
+        }
+        s.sync_quick_motion(true);
+
+        let (x0, y0) = quick_card_pos(0);
+        // Pre-threshold drag (active = false) never auto-scrolls.
+        s.quick_drag = Some(QuickDrag {
+            idx: 0,
+            sx: x0 + 20.,
+            sy: y0 + 20.,
+            start_scroll_y: 0.,
+            active: false,
+        });
+        s.quick_pointer = (x0 + 20., 225.);
+        for _ in 0..20 {
+            s.advance(0.05);
+        }
+        assert_eq!(s.quick_scroll, 0);
+        assert_eq!(s.quick_drag_scroll_dir, 0);
+
+        // Active drag in bottom slow zone dwells ~0.18s before stepping to row 1, then row 2.
+        s.quick_drag = Some(QuickDrag {
+            idx: 0,
+            sx: x0 + 20.,
+            sy: y0 + 20.,
+            start_scroll_y: 0.,
+            active: true,
+        });
+        s.quick_drag_hover = quick_drag_drop_target(x0 + 20., 225., 0, s.quick_items.len());
+        assert_eq!(s.quick_drag_hover, Some(4));
+
+        // First tick arms dwell; next 9 ticks (0.144s < 0.18s) must not scroll yet.
+        for _ in 0..10 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_scroll, 0);
+        assert_eq!(s.quick_drag_scroll_dir, 1);
+
+        // Passing 0.18s steps quick_scroll 0 -> 1 and updates hover to slot 6 (bottom-left of row 1..3).
+        for _ in 0..4 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_scroll, 1);
+        assert_eq!(s.quick_drag_hover, Some(6));
+
+        // Passing repeat interval (~0.28s) steps quick_scroll 1 -> 2 (max_scroll) and stops timer.
+        for _ in 0..20 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_scroll, 2);
+        assert_eq!(s.quick_drag_hover, Some(8));
+        assert_eq!(s.quick_drag_scroll_dir, 0);
+
+        // Dragged card's screen Y stays glued to pointer (clamped inside viewport) despite scroll=2.
+        s.reduced_motion = true;
+        s.advance(0.016);
+        assert_eq!(s.quick_scroll_pos, 2.);
+        let clamped_screen_y = s.quick_motion[0].y - s.quick_scroll_pos * QUICK_ROW_STEP;
+        assert!((clamped_screen_y - (QUICK_H - QUICK_CARD_H - 2.)).abs() < 0.01);
+
+        // Moving pointer to middle neutral zone tracks cursor 1:1 on screen despite scroll=2.
+        s.quick_pointer = (x0 + 20., 160.);
+        s.advance(0.016);
+        assert_eq!(s.quick_drag_scroll_dir, 0);
+        let mid_screen_y = s.quick_motion[0].y - s.quick_scroll_pos * QUICK_ROW_STEP;
+        assert!((mid_screen_y - (y0 + (160. - (y0 + 20.)))).abs() < 0.01);
+
+        // Dragging into top fast zone auto-scrolls back up from 2 -> 1 -> 0.
+        s.reduced_motion = false;
+        s.quick_pointer = (x0 + 20., 40.);
+        for _ in 0..26 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_scroll, 0);
+        assert_eq!(s.quick_drag_scroll_dir, 0);
+        assert_eq!(s.quick_drag_hover, Some(0));
     }
 }
