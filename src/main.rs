@@ -1575,10 +1575,10 @@ impl State {
             _ => -1.,
         }
     }
-    /// Floating "Follow" pill bounds inside the bottom-right corner of the lyrics viewport.
+    /// Floating "Follow" pill bounds centered at the bottom of the lyrics viewport.
     fn lyric_follow_rect(&self) -> (f64, f64, f64, f64) {
         let bottom = self.panel_h - LYRIC_BOTTOM_PAD;
-        let x = MEDIA_R - LYRIC_FOLLOW_W;
+        let x = (NP_W - LYRIC_FOLLOW_W) * 0.5;
         let y = (bottom - LYRIC_FOLLOW_H - LYRIC_FOLLOW_PAD).max(LYRIC_TOP);
         (x, y, LYRIC_FOLLOW_W, LYRIC_FOLLOW_H)
     }

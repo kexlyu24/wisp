@@ -12,7 +12,7 @@ Currently, Wisp's expanded lyrics view (`lyrics_view` in `src/main.rs`) is stric
 
 - **Goals:**
   - Allow vertical mouse-wheel scrolling inside the expanded synced lyrics viewport (`y` in `100.0 .. panel_h - 84.0`) when lyrics are open (`lyrics_t == 1.0`).
-  - Show a subtle Apple dark-mode **Follow** floating pill at the bottom-right of the lyrics viewport (Option A) whenever the user has manually scrolled away from live following.
+  - Show a subtle Apple dark-mode **Follow** floating pill centered at the bottom of the lyrics viewport whenever the user has manually scrolled away from live following.
   - Return smoothly to live following (and hide **Follow**) when the user:
     1. Clicks the **Follow** button,
     2. Clicks any lyric line to seek,
