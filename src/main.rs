@@ -3875,6 +3875,131 @@ fn spring(pos: &mut f64, vel: &mut f64, target: f64, omega: f64, zeta: f64, dt: 
     }
     true
 }
+pub(crate) fn spring_to(
+    pos: &mut f64,
+    vel: &mut f64,
+    target: f64,
+    omega: f64,
+    zeta: f64,
+    reduced_motion: bool,
+    dt: f64,
+) -> bool {
+    if reduced_motion {
+        let moving = *pos != target || *vel != 0.;
+        *pos = target;
+        *vel = 0.;
+        moving
+    } else {
+        spring(pos, vel, target, omega, zeta, dt)
+    }
+}
+/// Reusable gliding/fading hover highlight shared across notch lists, grids, and Settings.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HoverBox {
+    pub last: i32,
+    pub x: f64,
+    pub vx: f64,
+    pub y: f64,
+    pub vy: f64,
+    pub w: f64,
+    pub vw: f64,
+    pub h: f64,
+    pub vh: f64,
+    pub a: f64,
+    pub va: f64,
+}
+impl Default for HoverBox {
+    fn default() -> Self {
+        Self {
+            last: -1,
+            x: 0.,
+            vx: 0.,
+            y: 0.,
+            vy: 0.,
+            w: 0.,
+            vw: 0.,
+            h: 0.,
+            vh: 0.,
+            a: 0.,
+            va: 0.,
+        }
+    }
+}
+impl HoverBox {
+    pub fn reset(&mut self) -> bool {
+        let had = self.a != 0. || self.va != 0. || self.last != -1;
+        *self = Self::default();
+        had
+    }
+    pub fn advance(
+        &mut self,
+        target: Option<(i32, f64, f64, f64, f64)>,
+        anchor: Option<(f64, f64, f64, f64)>,
+        reduced_motion: bool,
+        dt: f64,
+    ) -> bool {
+        let mut moving = false;
+        let alpha_target = if let Some((id, tx, ty, tw, th)) = target {
+            let fresh = self.a < 0.02 || self.w <= 0. || self.h <= 0.;
+            if reduced_motion || fresh {
+                moving |= self.x != tx
+                    || self.y != ty
+                    || self.w != tw
+                    || self.h != th
+                    || self.vx != 0.
+                    || self.vy != 0.
+                    || self.vw != 0.
+                    || self.vh != 0.;
+                self.x = tx;
+                self.vx = 0.;
+                self.y = ty;
+                self.vy = 0.;
+                self.w = tw;
+                self.vw = 0.;
+                self.h = th;
+                self.vh = 0.;
+            } else {
+                moving |= spring(&mut self.x, &mut self.vx, tx, 28., 0.86, dt);
+                moving |= spring(&mut self.y, &mut self.vy, ty, 28., 0.86, dt);
+                moving |= spring(&mut self.w, &mut self.vw, tw, 28., 0.86, dt);
+                moving |= spring(&mut self.h, &mut self.vh, th, 28., 0.86, dt);
+            }
+            self.last = id;
+            1.
+        } else {
+            if self.a > 0.001 {
+                if let Some((ax, ay, aw, ah)) = anchor {
+                    moving |=
+                        spring_to(&mut self.x, &mut self.vx, ax, 28., 0.86, reduced_motion, dt);
+                    moving |=
+                        spring_to(&mut self.y, &mut self.vy, ay, 28., 0.86, reduced_motion, dt);
+                    moving |=
+                        spring_to(&mut self.w, &mut self.vw, aw, 28., 0.86, reduced_motion, dt);
+                    moving |=
+                        spring_to(&mut self.h, &mut self.vh, ah, 28., 0.86, reduced_motion, dt);
+                }
+            }
+            0.
+        };
+        moving |= spring_to(
+            &mut self.a,
+            &mut self.va,
+            alpha_target,
+            24.,
+            1.,
+            reduced_motion,
+            dt,
+        );
+        if target.is_none() && self.a <= 0.001 && self.va == 0. {
+            self.last = -1;
+            self.vx = 0.;
+            self.vy = 0.;
+            self.vw = 0.;
+            self.vh = 0.;
+        }
+        moving
+    }
+}
 unsafe fn reduced_motion() -> bool {
     let mut enabled = 1i32;
     SystemParametersInfoW(0x1042, 0, (&mut enabled as *mut i32).cast(), 0) != 0 && enabled == 0
@@ -4728,6 +4853,85 @@ unsafe fn pill_opt(
 ) {
     round_opt(s, x, y, w, h, w.min(h) / 2., color, opacity, extra_dx);
 }
+unsafe fn round_alpha_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 || w <= 0. || h <= 0. {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    GdiFlush();
+    s.renderer
+        .as_ref()
+        .unwrap()
+        .round_alpha(x + dx + extra_dx, y + dy, w, h, r, color, opacity);
+}
+unsafe fn pill_alpha_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    round_alpha_opt(s, x, y, w, h, w.min(h) / 2., color, opacity, extra_dx);
+}
+unsafe fn ring_alpha_opt(
+    s: &State,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    w: f64,
+    start: f64,
+    sweep: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    GdiFlush();
+    s.renderer.as_ref().unwrap().ring_alpha(
+        cx + dx + extra_dx,
+        cy + dy,
+        r,
+        w,
+        start,
+        sweep,
+        color,
+        opacity,
+    );
+}
+unsafe fn polygon_alpha_opt<const N: usize>(
+    s: &State,
+    points: [(f64, f64); N],
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    GdiFlush();
+    s.renderer.as_ref().unwrap().polygon_alpha(
+        points.map(|(x, y)| (x + dx + extra_dx, y + dy)),
+        color,
+        opacity,
+    );
+}
 unsafe fn icon_opt(
     s: &State,
     index: usize,
@@ -5036,6 +5240,45 @@ unsafe fn draw_file_icon_opt(
         }
     }
 }
+unsafe fn draw_close_button_t(
+    s: &State,
+    cx: f64,
+    cy: f64,
+    hover_t: f64,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 {
+        return;
+    }
+    let bg = blend_color(rgb(66, 66, 70), rgb(112, 112, 118), hover_t);
+    let x_color = rgb(238, 238, 242);
+    pill_alpha_opt(s, cx - 8., cy - 8., 16., 16., bg, opacity, extra_dx);
+    polygon_alpha_opt(
+        s,
+        [
+            (cx - 3.2, cy - 2.2),
+            (cx + 2.2, cy + 3.2),
+            (cx + 3.2, cy + 2.2),
+            (cx - 2.2, cy - 3.2),
+        ],
+        x_color,
+        opacity,
+        extra_dx,
+    );
+    polygon_alpha_opt(
+        s,
+        [
+            (cx + 2.2, cy - 3.2),
+            (cx - 3.2, cy + 2.2),
+            (cx - 2.2, cy + 3.2),
+            (cx + 3.2, cy - 2.2),
+        ],
+        x_color,
+        opacity,
+        extra_dx,
+    );
+}
 unsafe fn draw_close_button_opt(
     s: &State,
     cx: f64,
@@ -5044,41 +5287,7 @@ unsafe fn draw_close_button_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
-        return;
-    }
-    let (dx, dy) = s.offset();
-    let (cx, cy) = (cx + dx + extra_dx, cy + dy);
-    let bg = fade(
-        if hovered {
-            rgb(112, 112, 118)
-        } else {
-            rgb(66, 66, 70)
-        },
-        opacity,
-    );
-    let x_color = fade(rgb(238, 238, 242), opacity);
-    GdiFlush();
-    let r = s.renderer.as_ref().unwrap();
-    r.round(cx - 8., cy - 8., 16., 16., 8., bg);
-    r.polygon(
-        [
-            (cx - 3.2, cy - 2.2),
-            (cx + 2.2, cy + 3.2),
-            (cx + 3.2, cy + 2.2),
-            (cx - 2.2, cy - 3.2),
-        ],
-        x_color,
-    );
-    r.polygon(
-        [
-            (cx + 2.2, cy - 3.2),
-            (cx - 3.2, cy + 2.2),
-            (cx - 2.2, cy + 3.2),
-            (cx + 3.2, cy - 2.2),
-        ],
-        x_color,
-    );
+    draw_close_button_t(s, cx, cy, if hovered { 1. } else { 0. }, opacity, extra_dx);
 }
 // Finder-style file tile: a folded page (or blue folder) with the name and size underneath.
 unsafe fn shelf_tile(
@@ -10009,6 +10218,28 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     }
                     return 0;
                 }
+                let dragging = s.vol_drag
+                    || s.is_dragging
+                    || s.drag_source.is_some()
+                    || s.quick_drag.is_some()
+                    || s.dragging_input().is_some();
+                if !dragging {
+                    let had_hover = s.hover != -1
+                        || s.shelf_hover != -1
+                        || s.shelf_remove_hover != -1
+                        || s.tab_hover != -1
+                        || s.add_button_hover
+                        || s.breadcrumb_hover;
+                    s.hover = -1;
+                    s.shelf_hover = -1;
+                    s.shelf_remove_hover = -1;
+                    s.tab_hover = -1;
+                    s.add_button_hover = false;
+                    s.breadcrumb_hover = false;
+                    if had_hover {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
                 if !s.smoke
                     && !s.menu_active
                     && !s.modal_dialog_open
@@ -10017,19 +10248,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     && !s.cal_editing
                     && !s.quick_editing
                     && !s.quick_add_mode
-                    && !s.vol_drag
-                    && !s.is_dragging
-                    && s.drag_source.is_none()
-                    && s.quick_drag.is_none()
+                    && !dragging
                 {
                     s.expanded = false;
-                    s.hover = -1;
                     s.pressed = -1;
-                    s.shelf_hover = -1;
-                    s.shelf_remove_hover = -1;
-                    s.tab_hover = -1;
-                    s.add_button_hover = false;
-                    s.breadcrumb_hover = false;
                     s.drag_source = None;
                     s.drag_target = None;
                     s.is_dragging = false;
