@@ -861,6 +861,14 @@ struct DismissingNotice {
     velocity: f64,
 }
 
+#[derive(Clone, Copy)]
+struct QuickDrag {
+    idx: usize,
+    sx: f64,
+    sy: f64,
+    start_scroll_y: f64,
+    active: bool,
+}
 struct QuickCardMotion {
     x: f64,
     y: f64,
@@ -877,6 +885,12 @@ const QUICK_ROW_STEP: f64 = QUICK_CARD_H + QUICK_CARD_GAP_Y;
 const QUICK_CMD_LIMIT: usize = 512;
 const QUICK_BROWSE_X: f64 = 36.;
 const QUICK_BROWSE_W: f64 = 78.;
+const QUICK_DRAG_SCROLL_TOP_Y: f64 = 112.;
+const QUICK_DRAG_SCROLL_BOT_Y: f64 = 216.;
+const QUICK_DRAG_SCROLL_DELAY: f64 = 0.18;
+const QUICK_DRAG_SCROLL_SLOW: f64 = 0.28;
+const QUICK_DRAG_SCROLL_FAST: f64 = 0.17;
+const QUICK_DRAG_OVERSHOOT_BOT: f64 = 80.;
 fn quick_max_scroll(count: usize) -> usize {
     count.div_ceil(2).saturating_sub(QUICK_ROWS)
 }
@@ -917,6 +931,54 @@ fn quick_drop_target(x: f64, y: f64, start_idx: usize, count: usize) -> Option<u
         }
     }
     best.map(|(i, _)| i)
+}
+/// Returns `Some((dir, repeat_interval_secs))` when a dragged Quick Access pointer
+/// is in the top (`dir = -1`) or bottom (`dir = 1`) auto-scroll zone.
+fn quick_drag_scroll_zone(x: f64, y: f64) -> Option<(i8, f64)> {
+    if !(-24. ..=QUICK_W + 24.).contains(&x) {
+        return None;
+    }
+    if (-40. ..=QUICK_DRAG_SCROLL_TOP_Y).contains(&y) {
+        let interval = if y < QUICK_Y0 {
+            QUICK_DRAG_SCROLL_FAST
+        } else {
+            QUICK_DRAG_SCROLL_SLOW
+        };
+        Some((-1, interval))
+    } else if (QUICK_DRAG_SCROLL_BOT_Y..QUICK_H + QUICK_DRAG_OVERSHOOT_BOT).contains(&y) {
+        let interval = if y >= QUICK_H {
+            QUICK_DRAG_SCROLL_FAST
+        } else {
+            QUICK_DRAG_SCROLL_SLOW
+        };
+        Some((1, interval))
+    } else {
+        None
+    }
+}
+/// Drop target during an active Quick Access drag: matches `quick_drop_target` inside
+/// the grid, and on scrollable lists (`quick_max_scroll > 0`) clamps vertical edge
+/// overshoot so releasing right after auto-scrolling lands on the previewed slot.
+fn quick_drag_drop_target(x: f64, y: f64, start_idx: usize, count: usize) -> Option<usize> {
+    if let Some(hit) = quick_drop_target(x, y, start_idx, count) {
+        return Some(hit);
+    }
+    if quick_max_scroll(count) == 0 || !(16. ..QUICK_W - 16.).contains(&x) {
+        return None;
+    }
+    let visible = count.saturating_sub(start_idx).min(6);
+    if visible == 0 {
+        return None;
+    }
+    let rows = visible.div_ceil(2);
+    let max_y = 86. + rows as f64 * QUICK_CARD_H + (rows - 1) as f64 * QUICK_CARD_GAP_Y + 8.;
+    if (0. ..QUICK_Y0).contains(&y) {
+        quick_drop_target(x, QUICK_Y0, start_idx, count)
+    } else if (max_y..QUICK_H + QUICK_DRAG_OVERSHOOT_BOT).contains(&y) {
+        quick_drop_target(x, (max_y - 1.).max(QUICK_Y0), start_idx, count)
+    } else {
+        None
+    }
 }
 
 struct State {
@@ -975,12 +1037,14 @@ struct State {
     quick_scroll: usize,
     quick_scroll_pos: f64,
     quick_scroll_vel: f64,
-    quick_drag: Option<(usize, f64, f64, bool)>,
+    quick_drag: Option<QuickDrag>,
     quick_pointer: (f64, f64),
     quick_drag_hover: Option<usize>,
     quick_settling: Option<usize>,
     quick_drag_lift: f64,
     quick_drag_lift_v: f64,
+    quick_drag_scroll_dir: i8,
+    quick_drag_scroll_t: f64,
     quick_motion: Vec<QuickCardMotion>,
     quick_add_mode: bool,
     quick_add_t: f64,
@@ -1288,6 +1352,8 @@ impl State {
             quick_settling: None,
             quick_drag_lift: 0.,
             quick_drag_lift_v: 0.,
+            quick_drag_scroll_dir: 0,
+            quick_drag_scroll_t: 0.,
             quick_motion: Vec::new(),
             quick_add_mode: false,
             quick_add_t: 0.,
@@ -2937,6 +3003,7 @@ impl State {
                 dt,
             )
         };
+        let quick_drag_scrolled = self.advance_quick_drag_scroll(dt);
         self.clamp_quick_scroll(false);
         let quick_scroll_animating = if self.reduced_motion {
             let moving =
@@ -3010,9 +3077,68 @@ impl State {
             || dismissing_animating
             || notif_bell_animating
             || notif_badge_animating
+            || quick_drag_scrolled
             || quick_scroll_animating
             || quick_add_animating
             || quick_animating
+    }
+    fn reset_quick_drag_scroll(&mut self) {
+        self.quick_drag_scroll_dir = 0;
+        self.quick_drag_scroll_t = 0.;
+    }
+    fn advance_quick_drag_scroll(&mut self, dt: f64) -> bool {
+        if self.active_tab != TAB_QUICK
+            || !self.expanded
+            || self.quick_add_mode
+            || !self.quick_input.trim().is_empty()
+        {
+            self.reset_quick_drag_scroll();
+            return false;
+        }
+        if self.quick_drag.filter(|d| d.active).is_none() {
+            self.reset_quick_drag_scroll();
+            return false;
+        }
+        let max_scroll = quick_max_scroll(self.quick_items.len());
+        if max_scroll == 0 {
+            self.reset_quick_drag_scroll();
+            return false;
+        }
+        let (px, py) = self.quick_pointer;
+        let Some((dir, interval)) = quick_drag_scroll_zone(px, py) else {
+            self.reset_quick_drag_scroll();
+            return false;
+        };
+        let can_step =
+            (dir < 0 && self.quick_scroll > 0) || (dir > 0 && self.quick_scroll < max_scroll);
+        if !can_step {
+            self.reset_quick_drag_scroll();
+            return false;
+        }
+        if self.quick_drag_scroll_dir != dir {
+            self.quick_drag_scroll_dir = dir;
+            self.quick_drag_scroll_t = QUICK_DRAG_SCROLL_DELAY;
+            return false;
+        }
+        self.quick_drag_scroll_t = (self.quick_drag_scroll_t - dt).min(interval);
+        if self.quick_drag_scroll_t <= 0. {
+            self.quick_scroll = if dir > 0 {
+                (self.quick_scroll + 1).min(max_scroll)
+            } else {
+                self.quick_scroll.saturating_sub(1)
+            };
+            self.quick_drag_hover =
+                quick_drag_drop_target(px, py, self.quick_scroll * 2, self.quick_items.len());
+            let still_can =
+                (dir < 0 && self.quick_scroll > 0) || (dir > 0 && self.quick_scroll < max_scroll);
+            if still_can {
+                self.quick_drag_scroll_t = interval;
+            } else {
+                self.reset_quick_drag_scroll();
+            }
+            return true;
+        }
+        false
     }
     fn clamp_quick_scroll(&mut self, snap: bool) {
         let filtered_len = tasks::filter_quick_items(&self.quick_items, &self.quick_input).len();
@@ -3049,11 +3175,12 @@ impl State {
             self.quick_settling = None;
             self.quick_drag_lift = 0.;
             self.quick_drag_lift_v = 0.;
+            self.reset_quick_drag_scroll();
             self.sync_quick_motion(true);
             return false;
         }
         self.sync_quick_motion(false);
-        let active_drag = self.quick_drag.filter(|(_, _, _, active)| *active);
+        let active_drag = self.quick_drag.filter(|d| d.active);
         let lift_target = if active_drag.is_some() { 1. } else { 0. };
         let lift_moving = if self.reduced_motion {
             let m = self.quick_drag_lift != lift_target || self.quick_drag_lift_v != 0.;
@@ -3072,17 +3199,19 @@ impl State {
         };
         let mut cards_moving = false;
         for i in 0..self.quick_motion.len() {
-            let (tx, ty, omega, zeta) = if let Some((from, sx, sy, _)) = active_drag {
-                if i == from {
-                    let (bx, by) = quick_card_pos(from);
+            let (tx, ty, omega, zeta) = if let Some(drag) = active_drag {
+                if i == drag.idx {
+                    let (bx, by) = quick_card_pos(drag.idx);
+                    let screen_y = ((by - drag.start_scroll_y) + (self.quick_pointer.1 - drag.sy))
+                        .clamp(QUICK_Y0 - 8., QUICK_H - QUICK_CARD_H - 2.);
                     (
-                        bx + (self.quick_pointer.0 - sx),
-                        by + (self.quick_pointer.1 - sy),
+                        bx + (self.quick_pointer.0 - drag.sx),
+                        screen_y + self.quick_scroll_pos * QUICK_ROW_STEP,
                         30.,
                         0.90,
                     )
                 } else {
-                    let slot = quick_preview_slot(i, from, self.quick_drag_hover);
+                    let slot = quick_preview_slot(i, drag.idx, self.quick_drag_hover);
                     let (bx, by) = quick_card_pos(slot);
                     (bx, by, 24., 0.85)
                 }
@@ -7252,10 +7381,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             let start_idx = s.quick_scroll * 2;
             let scroll_offset_y = s.quick_scroll_pos * QUICK_ROW_STEP;
             let unfiltered = s.quick_input.trim().is_empty();
-            let dragged = s
-                .quick_drag
-                .filter(|(_, _, _, active)| *active)
-                .map(|(i, _, _, _)| i);
+            let dragged = s.quick_drag.filter(|d| d.active).map(|d| d.idx);
             let top_card = dragged.or(s.quick_settling);
             if unfiltered && dragged.is_some() {
                 if let Some(slot) = s.quick_drag_hover {
@@ -9319,7 +9445,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.lyrics_t != prev_lt
                     || s.is_dragging
                     || s.dragging_out
-                    || s.quick_drag.is_some_and(|(_, _, _, a)| a)
+                    || s.quick_drag.is_some_and(|d| d.active)
                     || s.quick_settling.is_some();
                 let ambient = animating
                     || s.expanded
@@ -9454,14 +9580,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x200 => {
-                if let Some((idx, sx, sy, dragged)) = s.quick_drag {
+                if let Some(mut drag) = s.quick_drag {
                     let x = (l as i16) as f64 / s.scale;
                     let y = ((l >> 16) as i16) as f64 / s.scale;
-                    let dragging = dragged || (x - sx).abs().max((y - sy).abs()) >= 6.;
-                    s.quick_drag = Some((idx, sx, sy, dragging));
+                    drag.active = drag.active || (x - drag.sx).abs().max((y - drag.sy).abs()) >= 6.;
+                    s.quick_drag = Some(drag);
                     s.quick_pointer = (x, y);
-                    s.quick_drag_hover = if dragging {
-                        quick_drop_target(x, y, s.quick_scroll * 2, s.quick_items.len())
+                    s.quick_drag_hover = if drag.active {
+                        quick_drag_drop_target(x, y, s.quick_scroll * 2, s.quick_items.len())
                     } else {
                         None
                     };
@@ -9710,10 +9836,17 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     if hit >= 8000 && ((hit - 8000) as usize) < s.quick_items.len() {
                         s.quick_editing = false;
                         s.sync_quick_motion(false);
-                        s.quick_drag = Some(((hit - 8000) as usize, x, y, false));
+                        s.quick_drag = Some(QuickDrag {
+                            idx: (hit - 8000) as usize,
+                            sx: x,
+                            sy: y,
+                            start_scroll_y: s.quick_scroll_pos * QUICK_ROW_STEP,
+                            active: false,
+                        });
                         s.quick_pointer = (x, y);
                         s.quick_drag_hover = None;
                         s.quick_settling = None;
+                        s.reset_quick_drag_scroll();
                         SetCapture(hwnd);
                         return 0;
                     }
@@ -9881,16 +10014,22 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x202 => {
-                if let Some((from, _, _, dragged)) = s.quick_drag.take() {
+                if let Some(drag) = s.quick_drag.take() {
                     ReleaseCapture();
                     s.quick_drag_hover = None;
+                    s.reset_quick_drag_scroll();
+                    let from = drag.idx;
                     let x = (l as i16) as f64 / s.scale;
                     let y = ((l >> 16) as i16) as f64 / s.scale;
                     let hit = s.quick_hit(x, y);
                     if s.expanded && s.active_tab == TAB_QUICK && s.quick_input.trim().is_empty() {
-                        if dragged {
-                            let to =
-                                quick_drop_target(x, y, s.quick_scroll * 2, s.quick_items.len());
+                        if drag.active {
+                            let to = quick_drag_drop_target(
+                                x,
+                                y,
+                                s.quick_scroll * 2,
+                                s.quick_items.len(),
+                            );
                             if let Some(to) = to.filter(|&i| i < s.quick_items.len()) {
                                 if from < s.quick_items.len() && from != to {
                                     let item = s.quick_items.remove(from);
@@ -10513,13 +10652,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
             }
             0x215 => {
                 // WM_CAPTURECHANGED
-                if let Some((from, _, _, true)) = s.quick_drag.take() {
-                    s.quick_settling = Some(from);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                } else {
-                    s.quick_drag = None;
+                if let Some(drag) = s.quick_drag.take() {
+                    if drag.active {
+                        s.quick_settling = Some(drag.idx);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 s.quick_drag_hover = None;
+                s.reset_quick_drag_scroll();
                 s.end_input_drag();
             }
             0x100 if s.active_input().is_some() && w != 27 => {
@@ -10669,6 +10809,16 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 s.end_input_drag();
                 if s.active_tab == TAB_QUICK {
+                    if let Some(drag) = s.quick_drag.take() {
+                        ReleaseCapture();
+                        s.quick_drag_hover = None;
+                        s.reset_quick_drag_scroll();
+                        if drag.active {
+                            s.quick_settling = Some(drag.idx);
+                        }
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return 0;
+                    }
                     if s.quick_add_mode {
                         s.quick_add_mode = false;
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -11593,7 +11743,13 @@ mod tests {
         s.sync_quick_motion(true);
         let (x0, y0) = quick_card_pos(0);
         let (x1, y1) = quick_card_pos(1);
-        s.quick_drag = Some((0, x0 + 20., y0 + 20., true));
+        s.quick_drag = Some(QuickDrag {
+            idx: 0,
+            sx: x0 + 20.,
+            sy: y0 + 20.,
+            start_scroll_y: 0.,
+            active: true,
+        });
         s.quick_pointer = (x1 + 20., y1 + 20.);
         s.quick_drag_hover = Some(1);
 
@@ -11711,6 +11867,8 @@ mod tests {
             quick_settling: None,
             quick_drag_lift: 0.,
             quick_drag_lift_v: 0.,
+            quick_drag_scroll_dir: 0,
+            quick_drag_scroll_t: 0.,
             quick_motion: Vec::new(),
             quick_add_mode: false,
             quick_add_t: 0.,
