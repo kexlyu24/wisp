@@ -6382,15 +6382,25 @@ unsafe fn input_text(
                 dx,
             );
         } else {
+            let (start, end, prefix_w) =
+                todo_input::Editor::visible_range(text, scroll, total, tw, |prefix| {
+                    text_width(dc, s, font, prefix)
+                });
+            let slice = &text[start..end];
+            let slice_w = if start == 0 && end == text.len() {
+                total
+            } else {
+                text_width(dc, s, font, slice)
+            };
             text_opt(
                 dc,
                 s,
                 font,
-                text,
+                slice,
                 WHITE,
-                tx - scroll,
+                tx - scroll + prefix_w,
                 fy,
-                total + 4.,
+                slice_w + 4.,
                 fh,
                 false,
                 o,

@@ -129,6 +129,56 @@ impl Editor {
         }
         text.len()
     }
+    /// Returns `(byte_start, byte_end, prefix_x)` for the visible slice of `text`
+    /// covering `[scroll - 16 .. scroll + width + 16]` so long inputs never exceed
+    /// the cached-text mask width limit (4096 px) on HiDPI displays.
+    pub fn visible_range(
+        text: &str,
+        scroll: f64,
+        total: f64,
+        width: f64,
+        mut measure: impl FnMut(&str) -> f64,
+    ) -> (usize, usize, f64) {
+        if text.is_empty() || total <= width + 64. {
+            return (0, text.len(), 0.);
+        }
+        let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        bounds.push(text.len());
+
+        let left_target = (scroll - 16.).max(0.);
+        let mut lo = 0usize;
+        let mut hi = bounds.len() - 1;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if measure(&text[..bounds[mid]]) <= left_target {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if lo == bounds.len() - 1 {
+            lo = lo.saturating_sub(1);
+        }
+        let start = bounds[lo];
+        let prefix_w = if start == 0 {
+            0.
+        } else {
+            measure(&text[..start])
+        };
+
+        let right_target = scroll + width + 16.;
+        let mut r_lo = (lo + 1).min(bounds.len() - 1);
+        let mut r_hi = bounds.len() - 1;
+        while r_lo < r_hi {
+            let mid = r_lo + (r_hi - r_lo) / 2;
+            if measure(&text[..bounds[mid]]) >= right_target {
+                r_hi = mid;
+            } else {
+                r_lo = mid + 1;
+            }
+        }
+        (start, bounds[r_lo], prefix_w)
+    }
 }
 
 use std::ffi::c_void;
@@ -218,6 +268,35 @@ mod tests {
         assert_eq!(Editor::hit("a😀é", 14., measure), 1);
         assert_eq!(Editor::hit("a😀é", 16., measure), 5);
         assert_eq!(Editor::hit("a😀é", 100., measure), 7);
+    }
+    #[test]
+    fn visible_range_slices_long_text_on_char_boundaries_for_hidpi() {
+        let measure = |s: &str| s.chars().count() as f64 * 10.;
+        // Short text is returned whole with zero prefix offset.
+        assert_eq!(
+            Editor::visible_range("short", 0., 50., 348., measure),
+            (0, 5, 0.)
+        );
+        assert_eq!(Editor::visible_range("", 0., 0., 348., measure), (0, 0, 0.));
+
+        // 512-char multi-byte string exceeds 4096 px at 200% DPI if drawn whole,
+        // but visible_range keeps every slice compact and on UTF-8 char boundaries.
+        let long: String = "a😀中\\".repeat(128); // 512 chars -> 5120 logical pt
+        let total = measure(&long);
+        let tw = 348.;
+        for scroll in [0., 2500., total - tw] {
+            let (start, end, prefix_w) = Editor::visible_range(&long, scroll, total, tw, measure);
+            assert!(long.is_char_boundary(start) && long.is_char_boundary(end));
+            assert!(start < end);
+            assert!(prefix_w <= scroll);
+            let end_w = measure(&long[..end]);
+            assert!(end_w >= (scroll + tw).min(total));
+            let slice_w = measure(&long[start..end]);
+            assert!(
+                (slice_w + 4.) * 2.0 < 4096.,
+                "slice too wide for HiDPI mask: {slice_w}"
+            );
+        }
     }
 }
 
