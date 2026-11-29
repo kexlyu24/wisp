@@ -197,6 +197,59 @@ impl Renderer {
         self.rounded(x, y, w, h, r);
         self.fill(color);
     }
+    /// Alpha-blended rounded fill that keeps touched destination pixels opaque (`0xff` alpha).
+    pub unsafe fn round_alpha(
+        &self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        r: f64,
+        color: u32,
+        alpha: f64,
+    ) {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || !alpha.is_finite()
+            || w <= 0.
+            || h <= 0.
+        {
+            return;
+        }
+        let alpha = alpha.clamp(0., 1.);
+        if alpha <= 0.001 {
+            return;
+        }
+        self.rounded(x, y, w, h, r);
+        GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
+        GdipFillPath(self.graphics, self.brush, self.path);
+        GdipFlush(self.graphics, 1);
+        if self.target.is_null() || self.target_w == 0 || self.target_h == 0 {
+            return;
+        }
+        let sc = self.scale as f64;
+        let x0 = ((x * sc).floor() as isize)
+            .saturating_sub(1)
+            .clamp(0, self.target_w as isize) as usize;
+        let y0 = ((y * sc).floor() as isize)
+            .saturating_sub(1)
+            .clamp(0, self.target_h as isize) as usize;
+        let x1 = (((x + w) * sc).ceil() as isize)
+            .saturating_add(1)
+            .clamp(0, self.target_w as isize) as usize;
+        let y1 = (((y + h) * sc).ceil() as isize)
+            .saturating_add(1)
+            .clamp(0, self.target_h as isize) as usize;
+        for py in y0..y1 {
+            let row =
+                std::slice::from_raw_parts_mut(self.target.add(py * self.target_w), self.target_w);
+            for px in &mut row[x0..x1] {
+                *px |= 0xff00_0000;
+            }
+        }
+    }
     /// Filled annulus segment: `sweep` degrees clockwise from `start` (0 = +x, -90 = top).
     pub unsafe fn ring(
         &self,
@@ -730,6 +783,11 @@ impl Renderer {
 fn argb(color: u32) -> u32 {
     0xff000000 | ((color & 255) << 16) | (color & 0xff00) | ((color >> 16) & 255)
 }
+/// COLORREF (0x00BBGGRR) with opacity `alpha` (0..=1) to GDI+ ARGB.
+fn argb_alpha(color: u32, alpha: f64) -> u32 {
+    let a = (alpha.clamp(0., 1.) * 255.).round() as u32;
+    (a << 24) | (argb(color) & 0x00ff_ffff)
+}
 fn accent(pixels: &[u32]) -> Option<u32> {
     let (mut r, mut g, mut b, mut total) = (0., 0., 0., 0.);
     for &p in pixels {
@@ -769,6 +827,46 @@ impl Drop for Renderer {
             GdipDeleteGraphics(self.graphics);
             GdipDisposeImage(self.image);
             GdiplusShutdown(self.token);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argb_alpha_packs_colorref_and_clamps_alpha() {
+        assert_eq!(argb_alpha(0x0033_2211, 1.0), 0xff11_2233);
+        assert_eq!(argb_alpha(0x00ff_ffff, 0.0), 0x00ff_ffff);
+        assert_eq!(argb_alpha(0x00ff_ffff, 0.5), 0x80ff_ffff);
+        assert_eq!(argb_alpha(0x0010_2030, -0.5), 0x0030_2010);
+        assert_eq!(argb_alpha(0x0010_2030, 1.5), 0xff30_2010);
+    }
+
+    #[test]
+    fn round_alpha_blends_over_background_and_preserves_opaque_alpha() {
+        let bg = 0xff30_5070u32;
+        let mut pixels = vec![bg; 64 * 48];
+        unsafe {
+            let r = Renderer::new(pixels.as_mut_ptr(), 64, 48, 1.0);
+            r.round_alpha(12., 10., 40., 24., 12., 0x00ff_ffff, 0.25);
+
+            let center = pixels[22 * 64 + 32];
+            assert_eq!(center >> 24, 0xff);
+            let (cr, cg, cb) = ((center >> 16) & 0xff, (center >> 8) & 0xff, center & 0xff);
+            assert!(cr > 0x30 && cr < 0xff);
+            assert!(cg > 0x50 && cg < 0xff);
+            assert!(cb > 0x70 && cb < 0xff);
+            assert_eq!(pixels[2 * 64 + 2], bg);
+            assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
+
+            // Zero alpha is a no-op; negative/clipped coordinates stay safe and opaque.
+            let before = pixels.clone();
+            r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, 0.0);
+            assert_eq!(pixels, before);
+            r.round_alpha(-10., -10., 30., 30., 6., 0x00ff_ffff, 0.2);
+            assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
         }
     }
 }
