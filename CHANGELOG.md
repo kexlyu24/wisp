@@ -2,6 +2,25 @@
 
 All notable changes to Wisp in this development checkpoint are documented in this file.
 
+## [0.2.3] - 2026-11-30
+
+### Added
+- **Fullscreen game-aware mode & anti-focus-theft protection** (by `@kexlyu24`, #49): adds permanent `WS_EX_NOACTIVATE` / `WM_MOUSEACTIVATE -> MA_NOACTIVATE` / `SWP_NOZORDER` guards so the notch never steals focus or alt-tabs games, plus automatic 3-state primary-monitor fullscreen detection (`None`, `Borderless`, `Exclusive`): exclusive fullscreen (including 4:3 stretched and DXGI/FSO topmost) completely hides Wisp (`SW_HIDE`) and drops to `PACE_IDLE` while still logging notifications in Notification Center, whereas windowed/borderless fullscreen turns the closed notch into a passive click-through HUD (`WS_EX_TRANSPARENT`) that restores automatically when returning to the desktop.
+- **Browser lyrics allowlist & YouTube/SoundCloud matching** (by `@kexlyu24`, #40, #44): checks visible Chrome/Edge top-level window titles locally in memory so lyrics lookups run only for desktop players, YouTube/YouTube Music, and allowlisted web music platforms (skipping social video sites like TikTok, Instagram, Facebook, and X with zero network calls or cache entries), keeps sticky allowance across neutral background-tab track changes and dedicated web music platform pages, and normalizes YouTube/producer/channel tags while preserving tempo variants (`slowed`, `sped up`, `nightcore`, `8d`).
+- **Scrollable synced lyrics with Follow pill & plain lyrics auto-scroll** (by `@kexlyu24`, #41, #42): scroll the mouse wheel inside the expanded lyrics panel to browse lyrics manually (with a floating **Follow** pill and 6-second auto-follow timeout), and display unsynced `plainLyrics` from LRCLIB with duration-estimated auto-scroll and disk caching (`#plain`).
+- **Quick Access native `Browse…` file picker & drag-to-reorder auto-scroll** (by `@kexlyu24`, #43, #46, #47): adds a native `GetOpenFileNameW` **`Browse…`** button to the animated `+ Add` Shortcut composer (extending the Command/Path limit to 512 chars with HiDPI `Editor::visible_range` rendering and auto-filling empty names from the file stem) and automatic smooth edge auto-scrolling + wheel scrolling while dragging shortcuts across hidden rows.
+- **Cohesive smooth UI animations & true alpha-blended rendering** (by `@kexlyu24`, #50, #51): adds a gliding translucent header hover pill with per-icon micro-lift & brighten, directional dual-clipped Calendar month transitions (`‹`/`›`/`Today`) and smooth agenda scroll/fold, gliding Pomodoro picker/phase-color/stepper animations, Now Playing transport/lyrics/speaker hover & press feedback with expanding scrubber/volume tracks, gliding hover highlights and spring scrolls across To-do, File Shelf, Quick Access, Notification Center, and the Settings popup (including Blur slider track/knob growth), and replaces legacy black-multiplying `fade()` with true alpha coverage blending (`blend_mask_alpha_into`, `round_alpha`, `ring_alpha`, `polygon_alpha`, `stroke_round_alpha`) so all fade-in/out animations stay ghost-free over OLED, Frost, Aura, Slate, and Custom Image themes.
+
+### Fixed
+- **Automatic unmute when adjusting player volume above zero** (by `@kexlyu24`, #48): dragging or scrolling the volume slider above `0` now calls `ISimpleAudioVolume::SetMute(false)` on Windows Volume Mixer sessions (Spotify, Chrome, Edge, SoundCloud) so sessions unmute immediately without bouncing back on poll.
+- **LRCLIB `/api/search` candidate validation & artist-rebrand fallback** (by `@kexlyu24`, #45): validates `/api/search` candidates by title, artist, and closest duration so sequel/unrelated tracks are never substituted, with a strict exact-title + ±3 s duration fallback for rebranded artists.
+- **CI `wisp-exe` artifact uploads** (by `@kexlyu24`, #41): `.github/workflows/rust.yml` uploads the release `wisp.exe` artifact on PR/push runs for easier Windows testing.
+
+### Known limitations
+- Clients running `0.2.2` can auto-update directly to `0.2.3` via Settings → Updates (HTTPS + SHA-256). Clients on `0.2.1` or older still need to download the ZIP once to switch to the HTTPS + SHA-256 updater.
+- WhatsApp Web image drops are not supported (blob URLs / virtual-file data).
+- Apple Music's volume adapter only detects the app; it does not change the volume yet.
+
 ## [0.2.2] - 2026-11-26
 
 ### Added

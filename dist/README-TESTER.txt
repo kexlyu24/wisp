@@ -1,4 +1,4 @@
-WISP 0.2.2 FOR WINDOWS
+WISP 0.2.3 FOR WINDOWS
 ======================
 
 Wisp is a Dynamic Island-style notch for Windows 10/11. It sits at the top
@@ -42,7 +42,11 @@ Want the exact original look? SF Pro is a free download from Apple:
     of focus, short and long breaks. Your lengths are saved.
   - Play music in Spotify, Apple Music, Spotifast or the SoundCloud app,
     or a video in Chrome or Edge. The notch shows the track, and the lyrics button
-    (bottom left) shows synced lyrics.
+    (bottom left) shows synced or plain lyrics (scroll inside lyrics to browse,
+    click Follow to jump back).
+  - Fullscreen games on the primary display are detected automatically: Wisp
+    hides in exclusive fullscreen and becomes a passive click-through HUD in
+    borderless/windowed fullscreen without stealing focus.
   - The volume slider changes only the player: Spotifast's own slider
     follows it; for Spotify, Chrome and Edge it sets that app's level in
     the Windows Volume Mixer. Your Windows volume stays as it is.
