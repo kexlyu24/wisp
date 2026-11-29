@@ -178,6 +178,7 @@ extern "system" {
     ) -> i32;
     fn DestroyMenu(menu: Handle) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn GetForegroundWindow() -> Hwnd;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn ChangeWindowMessageFilter(msg: u32, action: u32) -> i32;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
@@ -277,6 +278,7 @@ extern "system" {
         effect: *mut u32,
     ) -> i32;
     fn ILFree(pidl: *mut c_void);
+    fn SHQueryUserNotificationState(state: *mut u32) -> i32;
 }
 #[repr(C)]
 struct OpenFileNameW {
@@ -756,6 +758,25 @@ const TAB_QUICK: usize = 5;
 const TAB_NOTIF: usize = 6;
 const TAB_COUNT: usize = 7;
 pub(crate) const HEADER_SETTINGS: i32 = 11;
+const HEADER_HOVER_SLOTS: usize = TAB_COUNT + 2;
+const HEADER_HOVER_CLEAR: usize = TAB_COUNT;
+const HEADER_HOVER_GEAR: usize = TAB_COUNT + 1;
+const HEADER_HOVER_PILL_ALPHA: f64 = 0.12;
+const HEADER_HOVER_LIFT: f64 = 1.5;
+fn header_hover_slot(hit: i32) -> Option<usize> {
+    if (0..TAB_COUNT as i32).contains(&hit) {
+        Some(hit as usize)
+    } else if hit == 10 {
+        Some(HEADER_HOVER_CLEAR)
+    } else if hit == HEADER_SETTINGS {
+        Some(HEADER_HOVER_GEAR)
+    } else {
+        None
+    }
+}
+fn is_right_aligned_header_hit(hit: i32) -> bool {
+    hit == TAB_NOTIF as i32 || hit == 10 || hit == HEADER_SETTINGS
+}
 fn page_w(tab: usize) -> f64 {
     [NP_W, CAL_W, TODO_W, POMO_W, EXP_W, QUICK_W, NOTIF_W][tab.min(TAB_COUNT - 1)]
 }
@@ -790,6 +811,13 @@ const ART_SIZE: f64 = 72.;
 const TRANSPORT_X: [f64; 3] = [182., 230., 278.];
 const NP_LYRICS_H: f64 = 300.;
 const LYRIC_ART: f64 = 44.;
+const LYRIC_TOP: f64 = 100.;
+const LYRIC_BOTTOM_PAD: f64 = 84.;
+const LYRIC_FOLLOW_W: f64 = 64.;
+const LYRIC_FOLLOW_H: f64 = 24.;
+const LYRIC_FOLLOW_PAD: f64 = 8.;
+const LYRIC_SCROLL_STEP: f64 = 1.25;
+const LYRIC_MANUAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const DIB_H: f64 = NP_LYRICS_H + 60.;
 // Collapsed lyric line: the notch widens to fit it, up to MAX_LYRIC_W.
 const MAX_LYRIC_W: f64 = 620.;
@@ -854,6 +882,14 @@ struct DismissingNotice {
     velocity: f64,
 }
 
+#[derive(Clone, Copy)]
+struct QuickDrag {
+    idx: usize,
+    sx: f64,
+    sy: f64,
+    start_scroll_y: f64,
+    active: bool,
+}
 struct QuickCardMotion {
     x: f64,
     y: f64,
@@ -867,6 +903,17 @@ const QUICK_CARD_H: f64 = 44.;
 const QUICK_CARD_GAP_X: f64 = 12.;
 const QUICK_CARD_GAP_Y: f64 = 8.;
 const QUICK_ROW_STEP: f64 = QUICK_CARD_H + QUICK_CARD_GAP_Y;
+const QUICK_CMD_LIMIT: usize = 512;
+const QUICK_BROWSE_X: f64 = 36.;
+const QUICK_BROWSE_W: f64 = 78.;
+const QUICK_DRAG_SCROLL_TOP_Y: f64 = 106.;
+const QUICK_DRAG_SCROLL_BOT_Y: f64 = 214.;
+const QUICK_DRAG_SCROLL_CARD_TOP_Y: f64 = QUICK_Y0 - 2.;
+const QUICK_DRAG_SCROLL_CARD_BOT_Y: f64 = QUICK_Y0 + 2. * QUICK_ROW_STEP + QUICK_CARD_H + 2.;
+const QUICK_DRAG_SCROLL_DELAY: f64 = 0.11;
+const QUICK_DRAG_SCROLL_SLOW: f64 = 0.19;
+const QUICK_DRAG_SCROLL_FAST: f64 = 0.10;
+const QUICK_DRAG_OVERSHOOT_X: f64 = 64.;
 fn quick_max_scroll(count: usize) -> usize {
     count.div_ceil(2).saturating_sub(QUICK_ROWS)
 }
@@ -907,6 +954,82 @@ fn quick_drop_target(x: f64, y: f64, start_idx: usize, count: usize) -> Option<u
         }
     }
     best.map(|(i, _)| i)
+}
+/// Returns `Some((dir, repeat_interval_secs))` when a dragged Quick Access pointer
+/// or its lifted card edge is in the top (`dir = -1`) or bottom (`dir = 1`) auto-scroll zone.
+/// Vertical overshoot has no hard cutoff so pulling further below/above the notch keeps scrolling.
+fn quick_drag_scroll_zone(
+    x: f64,
+    y: f64,
+    raw_card_top: f64,
+    raw_card_bot: f64,
+) -> Option<(i8, f64)> {
+    if !(-QUICK_DRAG_OVERSHOOT_X..=QUICK_W + QUICK_DRAG_OVERSHOOT_X).contains(&x) {
+        return None;
+    }
+    let top_depth = (QUICK_DRAG_SCROLL_TOP_Y - y).max(QUICK_DRAG_SCROLL_CARD_TOP_Y - raw_card_top);
+    if top_depth >= 0. {
+        let t = (top_depth / 44.).clamp(0., 1.);
+        let interval =
+            QUICK_DRAG_SCROLL_SLOW + (QUICK_DRAG_SCROLL_FAST - QUICK_DRAG_SCROLL_SLOW) * t;
+        return Some((-1, interval));
+    }
+    let bot_depth = (y - QUICK_DRAG_SCROLL_BOT_Y).max(raw_card_bot - QUICK_DRAG_SCROLL_CARD_BOT_Y);
+    if bot_depth >= 0. {
+        let t = (bot_depth / 44.).clamp(0., 1.);
+        let interval =
+            QUICK_DRAG_SCROLL_SLOW + (QUICK_DRAG_SCROLL_FAST - QUICK_DRAG_SCROLL_SLOW) * t;
+        return Some((1, interval));
+    }
+    None
+}
+/// Drop target during an active Quick Access drag: matches `quick_drop_target` inside
+/// the grid, and on scrollable lists (`quick_max_scroll > 0`) clamps vertical & slight
+/// horizontal overshoot so releasing right after auto-scrolling lands on the previewed slot.
+fn quick_drag_drop_target(x: f64, y: f64, start_idx: usize, count: usize) -> Option<usize> {
+    if let Some(hit) = quick_drop_target(x, y, start_idx, count) {
+        return Some(hit);
+    }
+    if quick_max_scroll(count) == 0
+        || !(-QUICK_DRAG_OVERSHOOT_X..=QUICK_W + QUICK_DRAG_OVERSHOOT_X).contains(&x)
+    {
+        return None;
+    }
+    let visible = count.saturating_sub(start_idx).min(6);
+    if visible == 0 {
+        return None;
+    }
+    let rows = visible.div_ceil(2);
+    let max_y = QUICK_Y0 + rows as f64 * QUICK_CARD_H + (rows - 1) as f64 * QUICK_CARD_GAP_Y + 8.;
+    let cx = x.clamp(16., QUICK_W - 17.);
+    if y < QUICK_Y0 {
+        quick_drop_target(cx, QUICK_Y0, start_idx, count)
+    } else if y >= max_y {
+        quick_drop_target(cx, (max_y - 1.).max(QUICK_Y0), start_idx, count)
+    } else {
+        quick_drop_target(cx, y, start_idx, count)
+    }
+}
+/// Edge fade factor for a Quick Access card at screen `cy`. Only the card currently
+/// being actively dragged bypasses edge fading; settling cards returning to off-screen
+/// rows fade out cleanly instead of painting over the search bar or header tabs.
+fn quick_card_edge_fade(
+    cy: f64,
+    bottom_row_y: f64,
+    bottom_clip_y: f64,
+    actively_dragged: bool,
+) -> f64 {
+    if actively_dragged {
+        1.0
+    } else if cy < QUICK_Y0 {
+        let t = ((cy - 74.) / (QUICK_Y0 - 74.)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    } else if cy > bottom_row_y {
+        let t = ((bottom_clip_y - cy) / (bottom_clip_y - bottom_row_y)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    } else {
+        1.0
+    }
 }
 
 struct State {
@@ -965,14 +1088,18 @@ struct State {
     quick_scroll: usize,
     quick_scroll_pos: f64,
     quick_scroll_vel: f64,
-    quick_drag: Option<(usize, f64, f64, bool)>,
+    quick_drag: Option<QuickDrag>,
     quick_pointer: (f64, f64),
     quick_drag_hover: Option<usize>,
     quick_settling: Option<usize>,
     quick_drag_lift: f64,
     quick_drag_lift_v: f64,
+    quick_drag_scroll_dir: i8,
+    quick_drag_scroll_t: f64,
     quick_motion: Vec<QuickCardMotion>,
     quick_add_mode: bool,
+    quick_add_t: f64,
+    quick_add_tv: f64,
     quick_name_input: String,
     quick_cmd_input: String,
     quick_add_field: usize,
@@ -993,6 +1120,14 @@ struct State {
     agenda_key: (i32, u32, u32),
     cal_scroll: usize,
     pomo: tasks::Pomodoro,
+    pomo_anim: PomoAnim,
+    music_anim: MusicAnim,
+    cal_anim: CalAnim,
+    todo_anim: TodoAnim,
+    shelf_anim: ShelfAnim,
+    quick_anim: QuickAnim,
+    notif_anim: NotifAnim,
+    ui_animating: bool,
     timer_t: f64,
     timer_vel: f64,
     alert_until: Option<std::time::Instant>,
@@ -1006,6 +1141,12 @@ struct State {
     lyrics_tv: f64,
     lyric_scroll: f64,
     lyric_vel: f64,
+    lyric_view_scroll: f64,
+    lyric_view_vel: f64,
+    lyric_manual_until: Option<std::time::Instant>,
+    lyric_manual_target: f64,
+    lyric_follow_t: f64,
+    lyric_follow_tv: f64,
     lyric_heights: std::cell::RefCell<Vec<f64>>,
     lyric_hits: std::cell::RefCell<Vec<(f64, f64, usize)>>,
     play_pos: f64,
@@ -1029,6 +1170,18 @@ struct State {
     shelf_hover: i32,
     shelf_remove_hover: i32,
     tab_hover: i32,
+    header_hover_last: i32,
+    header_hover_clear_tab: usize,
+    header_hover_panel_w: f64,
+    header_hover_x: f64,
+    header_hover_vx: f64,
+    header_hover_w: f64,
+    header_hover_vw: f64,
+    header_hover_a: f64,
+    header_hover_va: f64,
+    header_item_t: [f64; HEADER_HOVER_SLOTS],
+    header_item_v: [f64; HEADER_HOVER_SLOTS],
+    header_hover_moving: bool,
     add_button_hover: bool,
     active_folder: Option<usize>,
     breadcrumb_hover: bool,
@@ -1085,6 +1238,8 @@ struct State {
     cover_checked: std::time::Instant,
     cover_switched: std::time::Instant,
     cover_w: f64,
+    fullscreen_mode: FullscreenMode,
+    fullscreen_checked: Option<std::time::Instant>,
     deep_idle_ticks: u32,
 }
 impl State {
@@ -1251,7 +1406,7 @@ impl State {
             },
             todo_input: String::new(),
             todo_editor: Default::default(),
-            input_editors: [100, 80, 80, 80].map(todo_input::Editor::with_limit),
+            input_editors: [100, 80, 80, QUICK_CMD_LIMIT].map(todo_input::Editor::with_limit),
             todo_editing: false,
             todo_scroll: 0,
             quick_items: if smoke {
@@ -1270,8 +1425,12 @@ impl State {
             quick_settling: None,
             quick_drag_lift: 0.,
             quick_drag_lift_v: 0.,
+            quick_drag_scroll_dir: 0,
+            quick_drag_scroll_t: 0.,
             quick_motion: Vec::new(),
             quick_add_mode: false,
+            quick_add_t: 0.,
+            quick_add_tv: 0.,
             quick_name_input: String::new(),
             quick_cmd_input: String::new(),
             quick_add_field: 0,
@@ -1297,6 +1456,14 @@ impl State {
             agenda_key: (0, 0, 0),
             cal_scroll: 0,
             pomo: tasks::Pomodoro::new(),
+            pomo_anim: PomoAnim::default(),
+            music_anim: MusicAnim::default(),
+            cal_anim: CalAnim::new(now.year as i32, now.month as u32),
+            todo_anim: TodoAnim::default(),
+            shelf_anim: ShelfAnim::default(),
+            quick_anim: QuickAnim::default(),
+            notif_anim: NotifAnim::default(),
+            ui_animating: false,
             timer_t: 0.,
             timer_vel: 0.,
             alert_until: None,
@@ -1310,6 +1477,12 @@ impl State {
             lyrics_tv: 0.,
             lyric_scroll: -1.,
             lyric_vel: 0.,
+            lyric_view_scroll: -1.,
+            lyric_view_vel: 0.,
+            lyric_manual_until: None,
+            lyric_manual_target: 0.,
+            lyric_follow_t: 0.,
+            lyric_follow_tv: 0.,
             lyric_heights: std::cell::RefCell::new(Vec::new()),
             lyric_hits: std::cell::RefCell::new(Vec::new()),
             play_pos: 0.,
@@ -1337,6 +1510,18 @@ impl State {
             shelf_hover: -1,
             shelf_remove_hover: -1,
             tab_hover: -1,
+            header_hover_last: -1,
+            header_hover_clear_tab: usize::MAX,
+            header_hover_panel_w: 0.,
+            header_hover_x: 0.,
+            header_hover_vx: 0.,
+            header_hover_w: 0.,
+            header_hover_vw: 0.,
+            header_hover_a: 0.,
+            header_hover_va: 0.,
+            header_item_t: [0.; HEADER_HOVER_SLOTS],
+            header_item_v: [0.; HEADER_HOVER_SLOTS],
+            header_hover_moving: false,
             add_button_hover: false,
             active_folder: None,
             breadcrumb_hover: false,
@@ -1379,6 +1564,8 @@ impl State {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            fullscreen_mode: FullscreenMode::None,
+            fullscreen_checked: None,
             deep_idle_ticks: 0,
             settings: loaded_settings,
             main_hwnd: hwnd,
@@ -1455,10 +1642,123 @@ impl State {
         (1. - self.notice_t.clamp(0., 1.) * 2.5).clamp(0., 1.)
             * (1. - self.mini_t.clamp(0., 1.) * 2.5).clamp(0., 1.)
     }
+    /// Collapses transient UI, drags, and typing state when entering fullscreen game mode.
+    fn collapse_for_fullscreen(&mut self) {
+        if self.quick_drag.take().is_some()
+            || self.vol_drag
+            || self.is_dragging
+            || self.drag_source.is_some()
+            || self.dragging_input().is_some()
+        {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+        self.expanded = false;
+        self.notice_hover = false;
+        self.hover = -1;
+        self.pressed = -1;
+        self.shelf_hover = -1;
+        self.shelf_remove_hover = -1;
+        self.tab_hover = -1;
+        self.add_button_hover = false;
+        self.breadcrumb_hover = false;
+        self.drag_source = None;
+        self.drag_target = None;
+        self.is_dragging = false;
+        self.ole_drag_target = None;
+        self.vol_drag = false;
+        self.quick_drag_hover = None;
+        self.quick_settling = None;
+        self.reset_quick_drag_scroll();
+        self.todo_editing = false;
+        self.cal_editing = false;
+        self.quick_editing = false;
+        self.quick_add_mode = false;
+        self.alert_until = None;
+        self.todo_editor.end_interaction();
+        self.end_input_drag();
+    }
+    /// Transitions Wisp between normal desktop mode, Borderless click-through HUD mode,
+    /// and Exclusive fullscreen hidden mode (`SW_HIDE`).
+    unsafe fn apply_fullscreen_mode(&mut self, hwnd: Hwnd, next: FullscreenMode) {
+        let prev = self.fullscreen_mode;
+        if prev == next {
+            return;
+        }
+        self.fullscreen_mode = next;
+        match next {
+            FullscreenMode::Exclusive => {
+                self.collapse_for_fullscreen();
+                self.progress = 0.;
+                self.velocity = 0.;
+                self.notice = None;
+                self.notice_until = None;
+                self.notice_hover = false;
+                self.notice_t = 0.;
+                self.notice_v = 0.;
+                self.notices.clear();
+                self.covered = false;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                self.mini_t = 0.;
+                self.mini_v = 0.;
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_icon(None);
+                }
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, 0);
+                }
+            }
+            FullscreenMode::Borderless => {
+                self.collapse_for_fullscreen();
+                self.covered = false;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                if !hwnd.is_null() {
+                    set_click_through(hwnd, true);
+                    self.layout(hwnd);
+                    if prev == FullscreenMode::Exclusive {
+                        ShowWindow(hwnd, 4);
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            FullscreenMode::None => {
+                if !hwnd.is_null() {
+                    set_click_through(hwnd, false);
+                    if prev == FullscreenMode::Exclusive {
+                        self.layout(hwnd);
+                        ShowWindow(hwnd, 4);
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+        }
+    }
+    /// Polls primary-monitor fullscreen state every 250 ms so Exclusive fullscreen games hide Wisp
+    /// completely and Windowed/Borderless fullscreen games keep Wisp visible as a click-through HUD.
+    unsafe fn update_fullscreen(&mut self, hwnd: Hwnd, now: std::time::Instant) {
+        if self.smoke || self.modal_dialog_open || self.menu_active {
+            return;
+        }
+        let due = self.fullscreen_checked.map_or(true, |t| {
+            now.duration_since(t) >= std::time::Duration::from_millis(250)
+        });
+        if !due {
+            return;
+        }
+        self.fullscreen_checked = Some(now);
+        let next = detect_fullscreen_mode(hwnd, self.settings_win.hwnd());
+        self.apply_fullscreen_mode(hwnd, next);
+    }
     /// Checks a few times a second whether the closed notch would cover another window (say, a maximized
     /// browser's tabs). A change must be seen twice in a row, so windows passing by don't make it flicker.
     unsafe fn update_cover(&mut self, hwnd: Hwnd, now: std::time::Instant) {
-        if self.smoke || !self.settings.minimal_when_covering {
+        if self.smoke
+            || !self.settings.minimal_when_covering
+            || self.fullscreen_mode != FullscreenMode::None
+        {
             self.covered = false;
             return;
         }
@@ -1546,15 +1846,64 @@ impl State {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
-    /// Index of the lyric line being sung (fractional targets are not used), -1 before the first line.
+    /// Index of the lyric line being sung (or evenly estimated from `play_pos / duration` for plain lyrics), -1 before the first synced line.
     fn lyric_target(&self) -> f64 {
         match &self.lyrics {
             lyrics::Status::Synced(lines) => {
                 let at = self.play_pos + 0.25;
                 lines.partition_point(|l| l.time <= at) as f64 - 1.
             }
+            lyrics::Status::Plain(lines) => {
+                if lines.len() <= 1 || self.media.duration <= 0 {
+                    0.
+                } else {
+                    (self.play_pos / self.media.duration as f64).clamp(0., 1.)
+                        * (lines.len() - 1) as f64
+                }
+            }
             _ => -1.,
         }
+    }
+    /// Floating "Follow" pill bounds centered at the bottom of the lyrics viewport.
+    fn lyric_follow_rect(&self) -> (f64, f64, f64, f64) {
+        let bottom = self.panel_h - LYRIC_BOTTOM_PAD;
+        let x = (NP_W - LYRIC_FOLLOW_W) * 0.5;
+        let y = (bottom - LYRIC_FOLLOW_H - LYRIC_FOLLOW_PAD).max(LYRIC_TOP);
+        (x, y, LYRIC_FOLLOW_W, LYRIC_FOLLOW_H)
+    }
+    /// Returns the expanded lyrics viewport smoothly to live-following the active sung line.
+    fn reset_lyric_manual(&mut self) {
+        self.lyric_manual_until = None;
+    }
+    /// Snaps both collapsed and expanded lyric scroll positions (e.g. on track change or clear).
+    fn snap_lyric_scroll(&mut self, pos: f64) {
+        self.lyric_scroll = pos;
+        self.lyric_vel = 0.;
+        self.lyric_view_scroll = pos;
+        self.lyric_view_vel = 0.;
+        self.lyric_manual_until = None;
+        self.lyric_manual_target = pos.max(0.);
+    }
+    /// Scrolls the expanded lyrics viewport manually and arms/refreshes the 6 s auto-follow timer.
+    fn scroll_lyrics_by(&mut self, wheel_delta: f64, now: std::time::Instant) -> bool {
+        let n = match &self.lyrics {
+            lyrics::Status::Synced(lines) if lines.len() > 1 => lines.len(),
+            lyrics::Status::Plain(lines) if lines.len() > 1 => lines.len(),
+            _ => return false,
+        };
+        if !wheel_delta.is_finite() || wheel_delta == 0. {
+            return false;
+        }
+        let max_idx = (n - 1) as f64;
+        let base = if self.lyric_manual_until.is_some() {
+            self.lyric_manual_target
+        } else {
+            self.lyric_view_scroll.max(0.)
+        };
+        let step = -(wheel_delta / 120.) * LYRIC_SCROLL_STEP;
+        self.lyric_manual_target = (base + step).clamp(0., max_idx);
+        self.lyric_manual_until = Some(now + LYRIC_MANUAL_TIMEOUT);
+        true
     }
     /// Asks LRCLIB again for the current track, skipping the disk cache.
     fn retry_lyrics(&mut self) {
@@ -1569,23 +1918,35 @@ impl State {
         let playing_something = !(self.media.title == media::IDLE_TITLE
             && self.media.artist == media::IDLE_ARTIST)
             && !self.media.title.is_empty();
-        let key = if playing_something {
-            format!("{}\0{}", self.media.title, self.media.artist)
-        } else {
-            String::new()
-        };
+        if playing_something && !self.media.lyrics_allowed {
+            if !self.lyrics_key.is_empty() || !matches!(self.lyrics, lyrics::Status::Unsupported) {
+                self.lyrics_key.clear();
+                self.snap_lyric_scroll(-1.);
+                self.lyric_heights.borrow_mut().clear();
+                self.lyric_hits.borrow_mut().clear();
+                self.lyrics = lyrics::Status::Unsupported;
+            }
+            return;
+        }
+        if !playing_something {
+            if !self.lyrics_key.is_empty() || !matches!(self.lyrics, lyrics::Status::NotFound) {
+                self.lyrics_key.clear();
+                self.snap_lyric_scroll(-1.);
+                self.lyric_heights.borrow_mut().clear();
+                self.lyric_hits.borrow_mut().clear();
+                self.lyrics = lyrics::Status::NotFound;
+            }
+            return;
+        }
+        let key = format!("{}\0{}", self.media.title, self.media.artist);
         if key == self.lyrics_key {
             return;
         }
         self.lyrics_key = key;
-        self.lyric_scroll = -1.;
-        self.lyric_vel = 0.;
+        self.snap_lyric_scroll(-1.);
         self.lyric_heights.borrow_mut().clear();
         self.lyric_hits.borrow_mut().clear();
         self.lyrics = lyrics::Status::NotFound;
-        if !playing_something {
-            return;
-        }
         if let Some(tx) = &self.lyrics_tx {
             let request = lyrics::Request {
                 key: self.lyrics_key.clone(),
@@ -1608,7 +1969,7 @@ impl State {
                 lyrics::Status::NotFound | lyrics::Status::Failed
             )
     }
-    /// Now Playing targets: 0..=2 transport, 4 retry lyrics, 5 lyrics, 6 mute, 7 volume slider, 8 scrubber, 9000+i lyric line.
+    /// Now Playing targets: 0..=2 transport, 4 retry lyrics, 5 lyrics, 6 mute, 7 volume slider, 8 scrubber, 9 follow lyrics, 9000+i lyric line.
     fn music_hit(&self, x: f64, y: f64) -> i32 {
         let cy = self.panel_h - 26.;
         for (i, &cx) in TRANSPORT_X.iter().enumerate() {
@@ -1636,9 +1997,15 @@ impl State {
         if self.lyrics_t == 1.
             && self.lyrics_retryable()
             && (MEDIA_X..MEDIA_R).contains(&x)
-            && (100. ..self.panel_h - 84.).contains(&y)
+            && (LYRIC_TOP..self.panel_h - LYRIC_BOTTOM_PAD).contains(&y)
         {
             return 4;
+        }
+        if self.lyrics_t == 1. && self.lyric_follow_t > 0.2 {
+            let (fx, fy, fw, fh) = self.lyric_follow_rect();
+            if (fx..fx + fw).contains(&x) && (fy..fy + fh).contains(&y) {
+                return 9;
+            }
         }
         if self.lyrics_t == 1. && (MEDIA_X - 4. ..MEDIA_R).contains(&x) {
             for &(y0, y1, i) in self.lyric_hits.borrow().iter() {
@@ -1668,6 +2035,9 @@ impl State {
             4 => self.retry_lyrics(),
             5 => {
                 self.lyrics_on = !self.lyrics_on;
+                if !self.lyrics_on {
+                    self.reset_lyric_manual();
+                }
                 // Turning lyrics on after a failed lookup asks LRCLIB again.
                 if self.lyrics_on && matches!(self.lyrics, lyrics::Status::Failed) {
                     self.retry_lyrics();
@@ -1684,13 +2054,16 @@ impl State {
                     * self.media.duration as f64;
                 media::seek(t as i64);
                 self.play_pos = t.floor();
+                self.reset_lyric_manual();
             }
+            9 => self.reset_lyric_manual(),
             9000..=99999 => {
                 if let lyrics::Status::Synced(lines) = &self.lyrics {
                     if let Some(line) = lines.get((hit - 9000) as usize) {
                         let t = line.time.ceil();
                         media::seek(t as i64);
                         self.play_pos = t;
+                        self.reset_lyric_manual();
                     }
                 }
             }
@@ -1771,6 +2144,165 @@ impl State {
             TAB_NOTIF => !self.notif_history.is_empty(),
             _ => false,
         }
+    }
+    fn header_target_rect(&self, hit: i32) -> Option<(f64, f64)> {
+        if (0..TAB_COUNT as i32).contains(&hit) {
+            Some(self.tab_x(hit as usize))
+        } else if hit == 10 && self.has_clear(self.active_tab) {
+            Some(clear_rect(self.panel_w_now(), self.active_tab))
+        } else if hit == HEADER_SETTINGS {
+            Some(gear_rect(self.panel_w_now()))
+        } else {
+            None
+        }
+    }
+    fn advance_header_hover(&mut self, dt: f64) -> bool {
+        let cur_w = self.panel_w_now();
+        if !self.expanded && self.progress < 0.01 {
+            let had = self.header_hover_a != 0.
+                || self.header_hover_va != 0.
+                || self.header_item_t.iter().any(|&t| t != 0.)
+                || self.header_item_v.iter().any(|&v| v != 0.);
+            self.header_hover_last = -1;
+            self.header_hover_clear_tab = usize::MAX;
+            self.header_hover_panel_w = cur_w;
+            self.header_hover_a = 0.;
+            self.header_hover_va = 0.;
+            self.header_hover_vx = 0.;
+            self.header_hover_vw = 0.;
+            self.header_item_t = [0.; HEADER_HOVER_SLOTS];
+            self.header_item_v = [0.; HEADER_HOVER_SLOTS];
+            self.header_hover_moving = false;
+            return had;
+        }
+        let active_hit = if self.header_target_rect(self.tab_hover).is_some() {
+            self.tab_hover
+        } else {
+            -1
+        };
+        let anchor = if active_hit >= 0 {
+            active_hit
+        } else {
+            self.header_hover_last
+        };
+        if self.header_hover_a > 0.001
+            && self.header_hover_panel_w > 0.
+            && is_right_aligned_header_hit(anchor)
+        {
+            self.header_hover_x += cur_w - self.header_hover_panel_w;
+        }
+        self.header_hover_panel_w = cur_w;
+        let mut moving = false;
+        let alpha_target = if active_hit >= 0 {
+            let (tx, tw) = self.header_target_rect(active_hit).unwrap();
+            let fresh = self.header_hover_a < 0.02 || self.header_hover_w <= 0.;
+            if self.reduced_motion || fresh {
+                moving |= self.header_hover_x != tx
+                    || self.header_hover_w != tw
+                    || self.header_hover_vx != 0.
+                    || self.header_hover_vw != 0.;
+                self.header_hover_x = tx;
+                self.header_hover_vx = 0.;
+                self.header_hover_w = tw;
+                self.header_hover_vw = 0.;
+            } else {
+                moving |= spring(
+                    &mut self.header_hover_x,
+                    &mut self.header_hover_vx,
+                    tx,
+                    28.,
+                    0.86,
+                    dt,
+                );
+                moving |= spring(
+                    &mut self.header_hover_w,
+                    &mut self.header_hover_vw,
+                    tw,
+                    28.,
+                    0.86,
+                    dt,
+                );
+            }
+            self.header_hover_last = active_hit;
+            if active_hit == 10 {
+                self.header_hover_clear_tab = self.active_tab;
+            }
+            1.
+        } else {
+            if self.header_hover_a > 0.001 {
+                if let Some((tx, tw)) = self.header_target_rect(self.header_hover_last) {
+                    if self.reduced_motion {
+                        self.header_hover_x = tx;
+                        self.header_hover_vx = 0.;
+                        self.header_hover_w = tw;
+                        self.header_hover_vw = 0.;
+                    } else {
+                        moving |= spring(
+                            &mut self.header_hover_x,
+                            &mut self.header_hover_vx,
+                            tx,
+                            28.,
+                            0.86,
+                            dt,
+                        );
+                        moving |= spring(
+                            &mut self.header_hover_w,
+                            &mut self.header_hover_vw,
+                            tw,
+                            28.,
+                            0.86,
+                            dt,
+                        );
+                    }
+                }
+            }
+            0.
+        };
+        if self.reduced_motion {
+            moving |= self.header_hover_a != alpha_target || self.header_hover_va != 0.;
+            self.header_hover_a = alpha_target;
+            self.header_hover_va = 0.;
+        } else {
+            moving |= spring(
+                &mut self.header_hover_a,
+                &mut self.header_hover_va,
+                alpha_target,
+                24.,
+                1.,
+                dt,
+            );
+        }
+        if active_hit < 0 && self.header_hover_a <= 0.001 && self.header_hover_va == 0. {
+            self.header_hover_last = -1;
+            self.header_hover_vx = 0.;
+            self.header_hover_vw = 0.;
+        }
+        let active_slot = header_hover_slot(active_hit);
+        for k in 0..HEADER_HOVER_SLOTS {
+            let target = if active_slot == Some(k) { 1. } else { 0. };
+            if self.reduced_motion {
+                moving |= self.header_item_t[k] != target || self.header_item_v[k] != 0.;
+                self.header_item_t[k] = target;
+                self.header_item_v[k] = 0.;
+            } else {
+                moving |= spring(
+                    &mut self.header_item_t[k],
+                    &mut self.header_item_v[k],
+                    target,
+                    26.,
+                    0.82,
+                    dt,
+                );
+            }
+        }
+        if active_hit != 10
+            && self.header_item_t[HEADER_HOVER_CLEAR] <= 0.001
+            && self.header_item_v[HEADER_HOVER_CLEAR] == 0.
+        {
+            self.header_hover_clear_tab = usize::MAX;
+        }
+        self.header_hover_moving = moving;
+        moving
     }
     /// Header targets: 0..TAB_COUNT page tabs, 10 Clear, 11 Settings popup toggle, 12 folder breadcrumb, -1 none.
     fn header_hit(&self, x: f64, y: f64) -> i32 {
@@ -1924,9 +2456,15 @@ impl State {
                 let i = (hit - 3000) as usize;
                 if i < self.todos.len() {
                     self.todos.remove(i);
+                    if i < self.todo_anim.checks.len() {
+                        self.todo_anim.checks.remove(i);
+                    }
                 }
                 self.clamp_todo_scroll();
                 self.hover = -1;
+                self.todo_anim.row_hover.reset();
+                self.todo_anim.del_hover_t = 0.;
+                self.todo_anim.del_hover_v = 0.;
                 self.todo_editing = false;
                 self.save_todos();
             }
@@ -1936,7 +2474,7 @@ impl State {
         }
     }
     /// Quick Access targets: 6000 search field, 6001 clear search, 6002 add button,
-    /// 6010 name field, 6011 command field, 6012 save, 6013 cancel,
+    /// 6010 name field, 6011 command field, 6012 save, 6013 cancel, 6014 browse,
     /// 6099 run typed command, 7000+i delete shortcut, 8000+i launch shortcut.
     fn quick_hit(&self, x: f64, y: f64) -> i32 {
         if !(40. ..QUICK_H).contains(&y) {
@@ -1963,6 +2501,9 @@ impl State {
                 return 6011;
             }
             if (196. ..226.).contains(&y) {
+                if (QUICK_BROWSE_X..QUICK_BROWSE_X + QUICK_BROWSE_W).contains(&x) {
+                    return 6014;
+                }
                 if (QUICK_W - 176. ..QUICK_W - 112.).contains(&x) {
                     return 6013;
                 }
@@ -2000,6 +2541,37 @@ impl State {
         }
         -1
     }
+    fn clear_quick_add_inputs(&mut self) {
+        self.quick_name_input.clear();
+        self.input_editors[2] = todo_input::Editor::with_limit(80);
+        self.quick_cmd_input.clear();
+        self.input_editors[3] = todo_input::Editor::with_limit(QUICK_CMD_LIMIT);
+        self.quick_add_field = 0;
+    }
+    fn apply_quick_browse_path(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if !trimmed
+            .chars()
+            .any(|c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}')
+        {
+            return;
+        }
+        self.quick_cmd_input.clear();
+        self.input_editors[3] = todo_input::Editor::with_limit(QUICK_CMD_LIMIT);
+        self.input_editors[3].replace(&mut self.quick_cmd_input, trimmed);
+        if self.quick_name_input.trim().is_empty() {
+            if let Some(stem) = std::path::Path::new(trimmed)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.quick_name_input.clear();
+                self.input_editors[2] = todo_input::Editor::with_limit(80);
+                self.input_editors[2].replace(&mut self.quick_name_input, stem);
+            }
+        }
+    }
     fn commit_quick_item(&mut self) {
         let cmd = self.quick_cmd_input.trim().to_string();
         let name = self.quick_name_input.trim().to_string();
@@ -2020,12 +2592,10 @@ impl State {
         if !self.smoke {
             tasks::save_quick_items(&self.quick_items);
         }
-        self.quick_name_input.clear();
-        self.input_editors[2] = todo_input::Editor::with_limit(80);
-        self.quick_cmd_input.clear();
-        self.input_editors[3] = todo_input::Editor::with_limit(80);
+        self.input_editors[2..]
+            .iter_mut()
+            .for_each(todo_input::Editor::end_interaction);
         self.quick_add_mode = false;
-        self.quick_add_field = 0;
     }
     unsafe fn quick_click(&mut self, hwnd: Hwnd, hit: i32) {
         self.end_input_drag();
@@ -2046,14 +2616,14 @@ impl State {
             6002 => {
                 self.quick_add_mode = !self.quick_add_mode;
                 self.quick_editing = false;
-                self.quick_name_input.clear();
-                self.input_editors[2] = todo_input::Editor::with_limit(80);
-                self.quick_cmd_input.clear();
-                self.input_editors[3] = todo_input::Editor::with_limit(80);
-                self.quick_add_field = 0;
                 if self.quick_add_mode {
+                    self.clear_quick_add_inputs();
                     SetForegroundWindow(hwnd);
                     SetFocus(hwnd);
+                } else {
+                    self.input_editors[2..]
+                        .iter_mut()
+                        .for_each(todo_input::Editor::end_interaction);
                 }
             }
             6010 => {
@@ -2071,10 +2641,14 @@ impl State {
             }
             6013 => {
                 self.quick_add_mode = false;
-                self.quick_name_input.clear();
-                self.input_editors[2] = todo_input::Editor::with_limit(80);
-                self.quick_cmd_input.clear();
-                self.input_editors[3] = todo_input::Editor::with_limit(80);
+                self.input_editors[2..]
+                    .iter_mut()
+                    .for_each(todo_input::Editor::end_interaction);
+            }
+            6014 => {
+                if !self.modal_dialog_open && !self.smoke && self.quick_add_mode {
+                    PostMessageW(hwnd, WM_QUICK_BROWSE, 0, 0);
+                }
             }
             6099 => {
                 let cmd = self.quick_input.trim().to_string();
@@ -2098,6 +2672,10 @@ impl State {
                         self.quick_items.remove(pos);
                         self.clamp_quick_scroll(false);
                         self.sync_quick_motion(true);
+                        self.hover = -1;
+                        self.quick_anim.card_hover.reset();
+                        self.quick_anim.del_hover_t = 0.;
+                        self.quick_anim.del_hover_v = 0.;
                         if !self.smoke {
                             tasks::save_quick_items(&self.quick_items);
                         }
@@ -2320,6 +2898,9 @@ impl State {
                     }
                     self.calendar.delete_schedule(id);
                     self.hover = -1;
+                    self.cal_anim.row_hover.reset();
+                    self.cal_anim.del_hover_t = 0.;
+                    self.cal_anim.del_hover_v = 0.;
                 }
             }
             _ => {}
@@ -2467,7 +3048,23 @@ impl State {
             }
         }
         // Lyrics glide to the sung line on a soft spring, like Apple Music.
+        // lyric_scroll always tracks the sung line (for collapsed lyrics & active emphasis);
+        // lyric_view_scroll tracks the expanded viewport (manual target while browsing, then back to line_target).
         let line_target = self.lyric_target();
+        let has_scrollable_lyrics = matches!(
+            &self.lyrics,
+            lyrics::Status::Synced(lines) if lines.len() > 1
+        ) || matches!(
+            &self.lyrics,
+            lyrics::Status::Plain(lines) if lines.len() > 1
+        );
+        if !self.expanded || !self.lyrics_on || !has_scrollable_lyrics {
+            self.lyric_manual_until = None;
+        } else if let Some(until) = self.lyric_manual_until {
+            if std::time::Instant::now() >= until {
+                self.lyric_manual_until = None;
+            }
+        }
         let scroll_animating = if self.reduced_motion {
             let moving = self.lyric_scroll != line_target;
             self.lyric_scroll = line_target;
@@ -2480,6 +3077,50 @@ impl State {
                 line_target,
                 11.,
                 0.92,
+                dt,
+            )
+        };
+        let view_target = if self.lyric_manual_until.is_some() {
+            self.lyric_manual_target
+        } else {
+            line_target
+        };
+        let view_scroll_animating = if self.reduced_motion {
+            let moving = self.lyric_view_scroll != view_target || self.lyric_view_vel != 0.;
+            self.lyric_view_scroll = view_target;
+            self.lyric_view_vel = 0.;
+            moving
+        } else {
+            spring(
+                &mut self.lyric_view_scroll,
+                &mut self.lyric_view_vel,
+                view_target,
+                if self.lyric_manual_until.is_some() {
+                    18.
+                } else {
+                    11.
+                },
+                0.92,
+                dt,
+            )
+        };
+        let follow_target = if self.lyric_manual_until.is_some() && self.lyrics_t > 0.5 {
+            1.
+        } else {
+            0.
+        };
+        let follow_animating = if self.reduced_motion {
+            let moving = self.lyric_follow_t != follow_target || self.lyric_follow_tv != 0.;
+            self.lyric_follow_t = follow_target;
+            self.lyric_follow_tv = 0.;
+            moving
+        } else {
+            spring(
+                &mut self.lyric_follow_t,
+                &mut self.lyric_follow_tv,
+                follow_target,
+                22.,
+                0.86,
                 dt,
             )
         };
@@ -2510,6 +3151,8 @@ impl State {
                 .for_each(todo_input::Editor::end_interaction);
             self.quick_editing = false;
             self.quick_add_mode = false;
+            self.quick_add_t = 0.;
+            self.quick_add_tv = 0.;
         }
         let timer_target = if self.pomo.active() { 1. } else { 0. };
         let timer_animating = if self.reduced_motion {
@@ -2740,6 +3383,7 @@ impl State {
                 dt,
             )
         };
+        let quick_drag_scrolled = self.advance_quick_drag_scroll(dt);
         self.clamp_quick_scroll(false);
         let quick_scroll_animating = if self.reduced_motion {
             let moving =
@@ -2766,7 +3410,46 @@ impl State {
             dt,
         );
         self.settings_win_moving = settings_animating || settings_win_animating;
+        let quick_add_target = if self.quick_add_mode { 1. } else { 0. };
+        let quick_add_animating = if self.reduced_motion {
+            let moving = self.quick_add_t != quick_add_target || self.quick_add_tv != 0.;
+            self.quick_add_t = quick_add_target;
+            self.quick_add_tv = 0.;
+            moving
+        } else {
+            spring(
+                &mut self.quick_add_t,
+                &mut self.quick_add_tv,
+                quick_add_target,
+                22.,
+                0.86,
+                dt,
+            )
+        };
+        if !self.quick_add_mode
+            && self.quick_add_t <= 0.001
+            && (!self.quick_name_input.is_empty()
+                || !self.quick_cmd_input.is_empty()
+                || self.quick_add_field != 0)
+        {
+            self.clear_quick_add_inputs();
+        }
         let quick_animating = self.advance_quick_motion(dt);
+        let header_hover_animating = self.advance_header_hover(dt);
+        let pomo_animating = self.advance_pomo_anim(dt);
+        let music_animating = self.advance_music_anim(dt);
+        let cal_animating = self.advance_cal_anim(dt);
+        let todo_animating = self.advance_todo_anim(dt);
+        let shelf_animating = self.advance_shelf_anim(dt);
+        let quick_ui_animating = self.advance_quick_anim(dt);
+        let notif_ui_animating = self.advance_notif_anim(dt);
+        self.ui_animating = pomo_animating
+            || music_animating
+            || cal_animating
+            || todo_animating
+            || shelf_animating
+            || quick_ui_animating
+            || notif_ui_animating;
         geom_animating
             || play_animating
             || tab_animating
@@ -2775,6 +3458,8 @@ impl State {
             || height_animating
             || lyrics_animating
             || scroll_animating
+            || view_scroll_animating
+            || follow_animating
             || clyric_animating
             || notice_animating
             || mini_animating
@@ -2787,8 +3472,903 @@ impl State {
             || dismissing_animating
             || notif_bell_animating
             || notif_badge_animating
+            || quick_drag_scrolled
             || quick_scroll_animating
+            || quick_add_animating
             || quick_animating
+            || header_hover_animating
+            || self.ui_animating
+    }
+    fn advance_pomo_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_pomo = self.expanded && self.active_tab == TAB_POMO;
+        let phase_idx = tasks::Phase::ALL
+            .iter()
+            .position(|&p| p == self.pomo.phase)
+            .unwrap_or(0);
+        let (can_less, can_more) = self.pomo.can_adjust();
+        let can_step = [can_less, can_more];
+        let mut m = false;
+        m |= spring_to(
+            &mut self.pomo_anim.seg_pos,
+            &mut self.pomo_anim.seg_vel,
+            phase_idx as f64,
+            26.,
+            0.82,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.pomo_anim.color_t,
+            &mut self.pomo_anim.color_v,
+            if phase_idx == 0 { 0. } else { 1. },
+            18.,
+            0.90,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.pomo_anim.step_t,
+            &mut self.pomo_anim.step_v,
+            if self.pomo.active() { 0. } else { 1. },
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.pomo_anim.run_t,
+            &mut self.pomo_anim.run_v,
+            if self.pomo.running { 1. } else { 0. },
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        for i in 0..3 {
+            let target = if on_pomo && phase_idx != i && self.hover == 4000 + i as i32 {
+                1.
+            } else {
+                0.
+            };
+            m |= spring_to(
+                &mut self.pomo_anim.seg_hover[i],
+                &mut self.pomo_anim.seg_hover_v[i],
+                target,
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        for i in 0..2 {
+            let active = on_pomo && !self.pomo.active() && can_step[i];
+            let ht = if active && self.hover == 4020 + i as i32 {
+                1.
+            } else {
+                0.
+            };
+            let pt = if active && self.pressed == 4020 + i as i32 {
+                1.
+            } else {
+                0.
+            };
+            m |= spring_to(
+                &mut self.pomo_anim.step_hover[i],
+                &mut self.pomo_anim.step_hover_v[i],
+                ht,
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+            m |= spring_to(
+                &mut self.pomo_anim.step_press[i],
+                &mut self.pomo_anim.step_press_v[i],
+                pt,
+                28.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        m |= spring_to(
+            &mut self.pomo_anim.reset_hover,
+            &mut self.pomo_anim.reset_hover_v,
+            if on_pomo && (self.hover == 4010 || self.pressed == 4010) {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.pomo_anim.start_hover,
+            &mut self.pomo_anim.start_hover_v,
+            if on_pomo && (self.hover == 4011 || self.pressed == 4011) {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.86,
+            rm,
+            dt,
+        );
+        m
+    }
+    fn advance_music_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_music = self.expanded && self.active_tab == TAB_MUSIC;
+        let hits = [0, 1, 2, 5, 6];
+        let mut m = false;
+        for (i, &code) in hits.iter().enumerate() {
+            let ht = if on_music && self.hover == code {
+                1.
+            } else {
+                0.
+            };
+            let pt = if on_music && self.pressed == code {
+                1.
+            } else {
+                0.
+            };
+            m |= spring_to(
+                &mut self.music_anim.btn_hover[i],
+                &mut self.music_anim.btn_hover_v[i],
+                ht,
+                28.,
+                0.82,
+                rm,
+                dt,
+            );
+            m |= spring_to(
+                &mut self.music_anim.btn_press[i],
+                &mut self.music_anim.btn_press_v[i],
+                pt,
+                30.,
+                0.84,
+                rm,
+                dt,
+            );
+        }
+        m |= spring_to(
+            &mut self.music_anim.lyrics_btn_t,
+            &mut self.music_anim.lyrics_btn_v,
+            if self.lyrics_on { 1. } else { 0. },
+            24.,
+            0.84,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.music_anim.vol_th_t,
+            &mut self.music_anim.vol_th_v,
+            if on_music && (self.hover == 7 || self.vol_drag) {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.84,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.music_anim.seek_th_t,
+            &mut self.music_anim.seek_th_v,
+            if on_music && self.hover == 8 { 1. } else { 0. },
+            26.,
+            0.84,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.music_anim.follow_hover,
+            &mut self.music_anim.follow_hover_v,
+            if on_music && self.hover == 9 { 1. } else { 0. },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m
+    }
+    fn advance_cal_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_cal = self.expanded && self.active_tab == TAB_CAL;
+        let cur = (self.calendar.view_year, self.calendar.view_month);
+        let mut m = false;
+        if cur != self.cal_anim.view_key {
+            let old_ym = self.cal_anim.view_key.0 * 12 + self.cal_anim.view_key.1 as i32;
+            let new_ym = cur.0 * 12 + cur.1 as i32;
+            self.cal_anim.month_dir = if new_ym >= old_ym { 1. } else { -1. };
+            self.cal_anim.from_month = self.cal_anim.view_key;
+            self.cal_anim.view_key = cur;
+            self.cal_anim.month_t = if rm { 1. } else { 0. };
+            self.cal_anim.month_v = 0.;
+            self.cal_anim.day_hover.reset();
+            m = true;
+        }
+        m |= spring_to(
+            &mut self.cal_anim.month_t,
+            &mut self.cal_anim.month_v,
+            1.,
+            20.,
+            0.86,
+            rm,
+            dt,
+        );
+        let nav_codes = [5001, 5002, 5003];
+        for (i, &code) in nav_codes.iter().enumerate() {
+            m |= spring_to(
+                &mut self.cal_anim.nav_hover[i],
+                &mut self.cal_anim.nav_hover_v[i],
+                if on_cal && self.hover == code { 1. } else { 0. },
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        let col = 26.;
+        let gx = CAL_W - 24. - col * 7.;
+        let days = tasks::days_in_month(cur.0, cur.1) as i32;
+        let first = tasks::first_weekday_of_month(cur.0, cur.1) as i32;
+        let day_rect = |day: i32| -> Option<(f64, f64, f64, f64)> {
+            if !(1..=days).contains(&day) {
+                return None;
+            }
+            let cell = first + day - 1;
+            let (c, r) = ((cell % 7) as f64, (cell / 7) as f64);
+            Some((gx + c * col + col / 2. - 10., 84. + r * 22., 20., 20.))
+        };
+        if !self.expanded && self.progress < 0.01 {
+            m |= self.cal_anim.day_hover.reset();
+            m |= self.cal_anim.row_hover.reset();
+        } else if self.cal_anim.month_t < 0.95 {
+            m |= self.cal_anim.day_hover.reset();
+        } else {
+            let day_target = if on_cal && (5101..=5131).contains(&self.hover) {
+                let d = self.hover - 5100;
+                day_rect(d).map(|(x, y, w, h)| (d, x, y, w, h))
+            } else {
+                None
+            };
+            let day_anchor = if self.cal_anim.day_hover.last >= 1 {
+                day_rect(self.cal_anim.day_hover.last)
+            } else {
+                None
+            };
+            m |= self
+                .cal_anim
+                .day_hover
+                .advance(day_target, day_anchor, rm, dt);
+        }
+
+        // Left-pane agenda scroll, row hover, input hover, and composer buttons.
+        let c = self.compose_t.clamp(0., 1.);
+        let (closed_y, open_y) = (AGENDA_FIELD_Y + AGENDA_FIELD_H + 8., AGENDA_BTN_Y + 34.);
+        let list_y = closed_y + (open_y - closed_y) * c;
+        let rows = self.agenda_rows().1;
+        let sched_len = self.calendar.selected_schedules().len();
+        let max_scroll = sched_len.saturating_sub(rows);
+        self.cal_scroll = self.cal_scroll.min(max_scroll);
+        m |= spring_to(
+            &mut self.cal_anim.scroll_pos,
+            &mut self.cal_anim.scroll_vel,
+            self.cal_scroll as f64,
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        let row_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
+            if idx < 0 || idx as usize >= sched_len {
+                return None;
+            }
+            let ry = list_y + (idx as f64 - self.cal_anim.scroll_pos) * AGENDA_ROW_H;
+            if ry + AGENDA_ROW_H <= list_y || ry >= CAL_H - 6. {
+                return None;
+            }
+            Some((AGENDA_X, ry, AGENDA_W, AGENDA_ROW_H - 2.))
+        };
+        let prev_row = self.cal_anim.row_hover.last;
+        if self.expanded || self.progress >= 0.01 {
+            let hovered_idx = if on_cal && (5200..5400).contains(&self.hover) {
+                Some((self.hover - 5200) % 100)
+            } else {
+                None
+            };
+            let row_target =
+                hovered_idx.and_then(|idx| row_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
+            let row_anchor = row_rect(self.cal_anim.row_hover.last);
+            m |= self
+                .cal_anim
+                .row_hover
+                .advance(row_target, row_anchor, rm, dt);
+        }
+        if self.cal_anim.row_hover.last != prev_row
+            && !(on_cal && (5300..5400).contains(&self.hover))
+        {
+            self.cal_anim.del_hover_t = 0.;
+            self.cal_anim.del_hover_v = 0.;
+        }
+        m |= spring_to(
+            &mut self.cal_anim.del_hover_t,
+            &mut self.cal_anim.del_hover_v,
+            if on_cal && (5300..5400).contains(&self.hover) {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.cal_anim.input_hover,
+            &mut self.cal_anim.input_hover_v,
+            if on_cal && !self.cal_editing && self.hover == 5000 {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        let comp_codes = [5004, 5005, 5006, 5007, 5008];
+        for (i, &code) in comp_codes.iter().enumerate() {
+            m |= spring_to(
+                &mut self.cal_anim.btn_hover[i],
+                &mut self.cal_anim.btn_hover_v[i],
+                if on_cal && self.cal_editing && self.hover == code {
+                    1.
+                } else {
+                    0.
+                },
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        m
+    }
+    fn advance_todo_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_todo = self.expanded && self.active_tab == TAB_TODO;
+        let n = self.todos.len();
+        self.todo_scroll = self.todo_scroll.min(n.saturating_sub(TODO_ROWS));
+        let mut m = false;
+        m |= spring_to(
+            &mut self.todo_anim.scroll_pos,
+            &mut self.todo_anim.scroll_vel,
+            self.todo_scroll as f64,
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.todo_anim.focus_t,
+            &mut self.todo_anim.focus_v,
+            if self.todo_editing { 1. } else { 0. },
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.todo_anim.input_hover,
+            &mut self.todo_anim.input_hover_v,
+            if on_todo && !self.todo_editing && self.hover == 1000 {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        if self.todo_anim.checks.len() != n {
+            self.todo_anim.checks = self
+                .todos
+                .iter()
+                .map(|t| (if t.done { 1. } else { 0. }, 0.))
+                .collect();
+        } else {
+            for (i, todo) in self.todos.iter().enumerate() {
+                let target = if todo.done { 1. } else { 0. };
+                let (ref mut pos, ref mut vel) = self.todo_anim.checks[i];
+                m |= spring_to(pos, vel, target, 24., 0.82, rm, dt);
+            }
+        }
+        let sp = self.todo_anim.scroll_pos;
+        let row_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
+            if idx < 0 || idx as usize >= n {
+                return None;
+            }
+            let y = ROW_Y0 + (idx as f64 - sp) * ROW_H;
+            if y + ROW_H <= ROW_Y0 || y >= ROW_Y0 + TODO_ROWS as f64 * ROW_H {
+                return None;
+            }
+            Some((18., y, TODO_W - 36., ROW_H))
+        };
+        let prev_row = self.todo_anim.row_hover.last;
+        if !self.expanded && self.progress < 0.01 {
+            m |= self.todo_anim.row_hover.reset();
+        } else {
+            let hovered = if on_todo && (2000..4000).contains(&self.hover) {
+                Some((self.hover - 2000) % 1000)
+            } else {
+                None
+            };
+            let target =
+                hovered.and_then(|idx| row_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
+            let anchor = row_rect(self.todo_anim.row_hover.last);
+            m |= self.todo_anim.row_hover.advance(target, anchor, rm, dt);
+        }
+        if self.todo_anim.row_hover.last != prev_row
+            && !(on_todo && (3000..4000).contains(&self.hover))
+        {
+            self.todo_anim.del_hover_t = 0.;
+            self.todo_anim.del_hover_v = 0.;
+        }
+        m |= spring_to(
+            &mut self.todo_anim.del_hover_t,
+            &mut self.todo_anim.del_hover_v,
+            if on_todo && (3000..4000).contains(&self.hover) {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m
+    }
+    fn advance_shelf_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_shelf = self.expanded && self.active_tab == TAB_SHELF;
+        let count = self.current_items().len();
+        let total_w = count as f64 * CARD_W + (count.saturating_sub(1)) as f64 * CARD_GAP;
+        let max_scroll = (total_w - (EXP_W - 48.)).max(0.);
+        self.shelf_scroll = self.shelf_scroll.clamp(0., max_scroll);
+        let mut m = false;
+        if count <= 4 {
+            if self.shelf_anim.scroll_pos != 0. || self.shelf_anim.scroll_vel != 0. {
+                self.shelf_anim.scroll_pos = 0.;
+                self.shelf_anim.scroll_vel = 0.;
+                m = true;
+            }
+        } else {
+            m |= spring_to(
+                &mut self.shelf_anim.scroll_pos,
+                &mut self.shelf_anim.scroll_vel,
+                self.shelf_scroll,
+                22.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        if self.active_folder != self.shelf_anim.folder_key {
+            self.shelf_anim.folder_key = self.active_folder;
+            self.shelf_anim.folder_t = if rm { 1. } else { 0. };
+            self.shelf_anim.folder_v = 0.;
+            self.shelf_anim.card_hover.reset();
+            m = true;
+        }
+        m |= spring_to(
+            &mut self.shelf_anim.folder_t,
+            &mut self.shelf_anim.folder_v,
+            1.,
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.shelf_anim.breadcrumb_hover,
+            &mut self.shelf_anim.breadcrumb_hover_v,
+            if on_shelf
+                && self.active_folder.is_some()
+                && (self.breadcrumb_hover || self.pressed == 120)
+            {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.shelf_anim.drop_hover,
+            &mut self.shelf_anim.drop_hover_v,
+            if on_shelf && count == 0 && self.add_button_hover {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.86,
+            rm,
+            dt,
+        );
+        let start_x = if count <= 4 {
+            (EXP_W - total_w) / 2.
+        } else {
+            24. - self.shelf_anim.scroll_pos
+        };
+        let card_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
+            if idx < 0 || idx as usize >= count {
+                return None;
+            }
+            let x = start_x + idx as f64 * (CARD_W + CARD_GAP);
+            if x + CARD_W <= 0. || x >= EXP_W {
+                return None;
+            }
+            Some((x, CARD_Y, CARD_W, CARD_H))
+        };
+        let prev_card = self.shelf_anim.card_hover.last;
+        if (!self.expanded && self.progress < 0.01) || self.is_dragging || count == 0 {
+            m |= self.shelf_anim.card_hover.reset();
+        } else {
+            let hovered = if on_shelf && self.shelf_remove_hover >= 0 {
+                Some(self.shelf_remove_hover)
+            } else if on_shelf && self.shelf_hover >= 0 {
+                Some(self.shelf_hover)
+            } else {
+                None
+            };
+            let target =
+                hovered.and_then(|idx| card_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
+            let anchor = card_rect(self.shelf_anim.card_hover.last);
+            m |= self.shelf_anim.card_hover.advance(target, anchor, rm, dt);
+        }
+        if self.shelf_anim.card_hover.last != prev_card
+            && !(on_shelf && !self.is_dragging && self.shelf_remove_hover >= 0)
+        {
+            self.shelf_anim.rem_hover_t = 0.;
+            self.shelf_anim.rem_hover_v = 0.;
+        }
+        m |= spring_to(
+            &mut self.shelf_anim.rem_hover_t,
+            &mut self.shelf_anim.rem_hover_v,
+            if on_shelf && !self.is_dragging && self.shelf_remove_hover >= 0 {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m
+    }
+    fn advance_quick_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_quick = self.expanded && self.active_tab == TAB_QUICK;
+        let mut m = false;
+        m |= spring_to(
+            &mut self.quick_anim.focus_t,
+            &mut self.quick_anim.focus_v,
+            if self.quick_editing { 1. } else { 0. },
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.quick_anim.search_hover,
+            &mut self.quick_anim.search_hover_v,
+            if on_quick && !self.quick_editing && self.hover == 6000 {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.quick_anim.clr_hover,
+            &mut self.quick_anim.clr_hover_v,
+            if on_quick && !self.quick_input.is_empty() && self.hover == 6001 {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.quick_anim.run_hover,
+            &mut self.quick_anim.run_hover_v,
+            if on_quick && self.hover == 6099 {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.quick_anim.add_hover,
+            &mut self.quick_anim.add_hover_v,
+            if on_quick && self.hover == 6002 {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.quick_anim.form_field_t,
+            &mut self.quick_anim.form_field_v,
+            if self.quick_add_field == 1 { 1. } else { 0. },
+            24.,
+            0.84,
+            rm,
+            dt,
+        );
+        for (i, &code) in [6010, 6011].iter().enumerate() {
+            m |= spring_to(
+                &mut self.quick_anim.form_field_hover[i],
+                &mut self.quick_anim.form_field_hover_v[i],
+                if on_quick
+                    && self.quick_add_mode
+                    && self.quick_add_field != i
+                    && self.hover == code
+                {
+                    1.
+                } else {
+                    0.
+                },
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        for (i, &code) in [6014, 6013, 6012].iter().enumerate() {
+            m |= spring_to(
+                &mut self.quick_anim.form_btn_hover[i],
+                &mut self.quick_anim.form_btn_hover_v[i],
+                if on_quick && self.quick_add_mode && self.hover == code {
+                    1.
+                } else {
+                    0.
+                },
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        let drag_busy = self.quick_drag.is_some_and(|d| d.active) || self.quick_settling.is_some();
+        let prev_card = self.quick_anim.card_hover.last;
+        if (!self.expanded && self.progress < 0.01) || self.quick_add_mode || drag_busy {
+            m |= self.quick_anim.card_hover.reset();
+        } else {
+            let filtered_len =
+                tasks::filter_quick_items(&self.quick_items, &self.quick_input).len();
+            let scroll_offset_y = self.quick_scroll_pos * QUICK_ROW_STEP;
+            let unfiltered = self.quick_input.trim().is_empty();
+            let card_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
+                if idx < 0 || idx as usize >= filtered_len {
+                    return None;
+                }
+                let i = idx as usize;
+                let (cx, gy) = if unfiltered && i < self.quick_motion.len() {
+                    (self.quick_motion[i].x, self.quick_motion[i].y)
+                } else {
+                    quick_card_pos(i)
+                };
+                let cy = gy - scroll_offset_y;
+                if cy + QUICK_CARD_H <= QUICK_Y0 - 8. || cy >= QUICK_H {
+                    return None;
+                }
+                Some((cx, cy, QUICK_CARD_W, QUICK_CARD_H))
+            };
+            let hovered = if on_quick && (8000..9000).contains(&self.hover) {
+                Some(self.hover - 8000)
+            } else if on_quick && (7000..8000).contains(&self.hover) {
+                Some(self.hover - 7000)
+            } else {
+                None
+            };
+            let target =
+                hovered.and_then(|idx| card_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
+            let anchor = card_rect(self.quick_anim.card_hover.last);
+            m |= self.quick_anim.card_hover.advance(target, anchor, rm, dt);
+        }
+        if self.quick_anim.card_hover.last != prev_card
+            && !(on_quick && !drag_busy && (7000..8000).contains(&self.hover))
+        {
+            self.quick_anim.del_hover_t = 0.;
+            self.quick_anim.del_hover_v = 0.;
+        }
+        m |= spring_to(
+            &mut self.quick_anim.del_hover_t,
+            &mut self.quick_anim.del_hover_v,
+            if on_quick && !drag_busy && (7000..8000).contains(&self.hover) {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m
+    }
+    fn advance_notif_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_notif = self.expanded && self.active_tab == TAB_NOTIF;
+        let n = self.notif_history.len();
+        let mut m = false;
+        let card_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
+            if idx < 0 || idx as usize >= n {
+                return None;
+            }
+            let shift_y = if idx as usize >= self.notif_shift_idx {
+                self.notif_shift_y
+            } else {
+                0.
+            };
+            let y = NOTIF_Y0
+                + (idx as f64 - self.notif_scroll_pos) * (NOTIF_CARD_H + NOTIF_CARD_GAP)
+                + shift_y;
+            if y + NOTIF_CARD_H <= NOTIF_Y0 - 10. || y >= NOTIF_H {
+                return None;
+            }
+            Some((20., y, NOTIF_W - 40., NOTIF_CARD_H))
+        };
+        if !self.expanded && self.progress < 0.01 {
+            m |= self.notif_anim.reset_interaction();
+        } else {
+            let hovered = if on_notif && (6000..7000).contains(&self.hover) {
+                Some(self.hover - 6000)
+            } else if on_notif && (7000..8000).contains(&self.hover) {
+                Some(self.hover - 7000)
+            } else {
+                None
+            };
+            let target =
+                hovered.and_then(|idx| card_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
+            let anchor = card_rect(self.notif_anim.card_hover.last);
+            m |= self.notif_anim.card_hover.advance(target, anchor, rm, dt);
+        }
+        let pressing_card =
+            on_notif && (6000..7000).contains(&self.pressed) && self.hover == self.pressed;
+        if pressing_card {
+            self.notif_anim.press_idx = self.pressed - 6000;
+        }
+        m |= spring_to(
+            &mut self.notif_anim.press_t,
+            &mut self.notif_anim.press_v,
+            if pressing_card { 1. } else { 0. },
+            28.,
+            0.86,
+            rm,
+            dt,
+        );
+        if !pressing_card && self.notif_anim.press_t <= 0.001 && self.notif_anim.press_v == 0. {
+            self.notif_anim.press_idx = -1;
+        }
+        let active_del = if on_notif && (7000..8000).contains(&self.hover) {
+            Some(self.hover - 7000)
+        } else if on_notif && (7000..8000).contains(&self.pressed) {
+            Some(self.pressed - 7000)
+        } else {
+            None
+        };
+        if let Some(idx) = active_del {
+            if self.notif_anim.del_idx != idx {
+                self.notif_anim.del_idx = idx;
+            }
+        }
+        m |= spring_to(
+            &mut self.notif_anim.del_hover_t,
+            &mut self.notif_anim.del_hover_v,
+            if active_del.is_some() { 1. } else { 0. },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        if active_del.is_none()
+            && self.notif_anim.del_hover_t <= 0.001
+            && self.notif_anim.del_hover_v == 0.
+        {
+            self.notif_anim.del_idx = -1;
+        }
+        m
+    }
+    fn reset_quick_drag_scroll(&mut self) {
+        self.quick_drag_scroll_dir = 0;
+        self.quick_drag_scroll_t = 0.;
+    }
+    fn advance_quick_drag_scroll(&mut self, dt: f64) -> bool {
+        if self.active_tab != TAB_QUICK
+            || !self.expanded
+            || self.quick_add_mode
+            || !self.quick_input.trim().is_empty()
+        {
+            self.reset_quick_drag_scroll();
+            return false;
+        }
+        let Some(drag) = self.quick_drag.filter(|d| d.active) else {
+            self.reset_quick_drag_scroll();
+            return false;
+        };
+        let max_scroll = quick_max_scroll(self.quick_items.len());
+        if max_scroll == 0 {
+            self.reset_quick_drag_scroll();
+            return false;
+        }
+        let (px, py) = self.quick_pointer;
+        let (_, by) = quick_card_pos(drag.idx);
+        let raw_card_top = (by - drag.start_scroll_y) + (py - drag.sy);
+        let raw_card_bot = raw_card_top + QUICK_CARD_H;
+        let Some((dir, interval)) = quick_drag_scroll_zone(px, py, raw_card_top, raw_card_bot)
+        else {
+            self.reset_quick_drag_scroll();
+            return false;
+        };
+        let can_step =
+            (dir < 0 && self.quick_scroll > 0) || (dir > 0 && self.quick_scroll < max_scroll);
+        if !can_step {
+            self.reset_quick_drag_scroll();
+            return false;
+        }
+        if self.quick_drag_scroll_dir != dir {
+            self.quick_drag_scroll_dir = dir;
+            self.quick_drag_scroll_t = QUICK_DRAG_SCROLL_DELAY;
+            return false;
+        }
+        self.quick_drag_scroll_t = (self.quick_drag_scroll_t - dt).min(interval);
+        if self.quick_drag_scroll_t <= 0. {
+            self.quick_scroll = if dir > 0 {
+                (self.quick_scroll + 1).min(max_scroll)
+            } else {
+                self.quick_scroll.saturating_sub(1)
+            };
+            self.quick_drag_hover =
+                quick_drag_drop_target(px, py, self.quick_scroll * 2, self.quick_items.len());
+            let still_can =
+                (dir < 0 && self.quick_scroll > 0) || (dir > 0 && self.quick_scroll < max_scroll);
+            if still_can {
+                self.quick_drag_scroll_t = interval;
+            } else {
+                self.reset_quick_drag_scroll();
+            }
+            return true;
+        }
+        false
     }
     fn clamp_quick_scroll(&mut self, snap: bool) {
         let filtered_len = tasks::filter_quick_items(&self.quick_items, &self.quick_input).len();
@@ -2825,11 +4405,12 @@ impl State {
             self.quick_settling = None;
             self.quick_drag_lift = 0.;
             self.quick_drag_lift_v = 0.;
+            self.reset_quick_drag_scroll();
             self.sync_quick_motion(true);
             return false;
         }
         self.sync_quick_motion(false);
-        let active_drag = self.quick_drag.filter(|(_, _, _, active)| *active);
+        let active_drag = self.quick_drag.filter(|d| d.active);
         let lift_target = if active_drag.is_some() { 1. } else { 0. };
         let lift_moving = if self.reduced_motion {
             let m = self.quick_drag_lift != lift_target || self.quick_drag_lift_v != 0.;
@@ -2848,17 +4429,19 @@ impl State {
         };
         let mut cards_moving = false;
         for i in 0..self.quick_motion.len() {
-            let (tx, ty, omega, zeta) = if let Some((from, sx, sy, _)) = active_drag {
-                if i == from {
-                    let (bx, by) = quick_card_pos(from);
+            let (tx, ty, omega, zeta) = if let Some(drag) = active_drag {
+                if i == drag.idx {
+                    let (bx, by) = quick_card_pos(drag.idx);
+                    let screen_y = ((by - drag.start_scroll_y) + (self.quick_pointer.1 - drag.sy))
+                        .clamp(QUICK_Y0 - 8., QUICK_H - QUICK_CARD_H - 2.);
                     (
-                        bx + (self.quick_pointer.0 - sx),
-                        by + (self.quick_pointer.1 - sy),
+                        bx + (self.quick_pointer.0 - drag.sx),
+                        screen_y + self.quick_scroll_pos * QUICK_ROW_STEP,
                         30.,
                         0.90,
                     )
                 } else {
-                    let slot = quick_preview_slot(i, from, self.quick_drag_hover);
+                    let slot = quick_preview_slot(i, drag.idx, self.quick_drag_hover);
                     let (bx, by) = quick_card_pos(slot);
                     (bx, by, 24., 0.85)
                 }
@@ -2905,14 +4488,19 @@ impl State {
                     self.notif_shift_v = 0.0;
                     self.notif_shift_idx = 1;
                 }
-                self.notices.push_back(notice);
-                if self.notices.len() > 4 {
-                    self.notices.pop_front();
+                if self.fullscreen_mode != FullscreenMode::Exclusive {
+                    self.notices.push_back(notice);
+                    if self.notices.len() > 4 {
+                        self.notices.pop_front();
+                    }
                 }
             }
-            if received {
+            if received && self.fullscreen_mode != FullscreenMode::Exclusive {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
+        }
+        if self.fullscreen_mode == FullscreenMode::Exclusive {
+            return;
         }
         if let Some(until) = self.notice_until {
             if self.expanded || (now >= until && !self.notice_hover) {
@@ -3059,6 +4647,7 @@ impl State {
                 let notice = self.notif_history.remove(i);
                 self.clamp_notif_scroll();
                 self.hover = -1;
+                self.notif_anim.reset_interaction();
                 let k = i.saturating_sub(self.notif_scroll);
                 let y = NOTIF_Y0 + k as f64 * (NOTIF_CARD_H + NOTIF_CARD_GAP);
                 self.dismissing_notifs.push(DismissingNotice {
@@ -3078,6 +4667,7 @@ impl State {
                 let notice = self.notif_history.remove(i);
                 self.clamp_notif_scroll();
                 self.hover = -1;
+                self.notif_anim.reset_interaction();
                 let k = i.saturating_sub(self.notif_scroll);
                 let y = NOTIF_Y0 + k as f64 * (NOTIF_CARD_H + NOTIF_CARD_GAP);
                 let aumid = notice.aumid.clone();
@@ -3127,8 +4717,11 @@ impl State {
     /// without CAPTUREBLT skips layered windows.
     unsafe fn update_backdrop(&mut self) {
         let style = self.settings.bg_style;
-        let wanted =
-            !self.smoke && self.progress > 0.001 && style <= 2 && self.settings.bg_opacity < 100;
+        let wanted = !self.smoke
+            && self.fullscreen_mode == FullscreenMode::None
+            && self.progress > 0.001
+            && style <= 2
+            && self.settings.bg_opacity < 100;
         use std::sync::atomic::Ordering;
         if !wanted {
             if let Ok(mut b) = self.backdrop.lock() {
@@ -3314,6 +4907,9 @@ impl State {
         }
         self.shelf_hover = -1;
         self.shelf_remove_hover = -1;
+        self.shelf_anim.card_hover.reset();
+        self.shelf_anim.rem_hover_t = 0.;
+        self.shelf_anim.rem_hover_v = 0.;
     }
     fn remove_folder_child(&mut self, folder_idx: usize, child_idx: usize) {
         if folder_idx >= self.shelf_items.len() || !self.shelf_items[folder_idx].is_group() {
@@ -3338,6 +4934,9 @@ impl State {
         }
         self.shelf_hover = -1;
         self.shelf_remove_hover = -1;
+        self.shelf_anim.card_hover.reset();
+        self.shelf_anim.rem_hover_t = 0.;
+        self.shelf_anim.rem_hover_v = 0.;
     }
     fn add_shelf_items(&mut self, paths: &[String], hwnd: Hwnd) {
         diagnostics::info(
@@ -3424,28 +5023,33 @@ impl State {
         self.ole_drag_target = None;
         if added || !paths.is_empty() {
             self.active_tab = TAB_SHELF;
-            if !self.expanded {
+            if !self.expanded && self.fullscreen_mode == FullscreenMode::None {
                 self.expanded = true;
                 unsafe {
                     self.layout(hwnd);
                 }
             }
-            unsafe {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+            if self.fullscreen_mode != FullscreenMode::Exclusive {
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
             }
         }
     }
     unsafe fn layout(&self, hwnd: Hwnd) {
+        if self.fullscreen_mode == FullscreenMode::Exclusive {
+            return;
+        }
         let w = self.px(self.panel_w_now());
         let h = self.px(self.panel_h_now());
         SetWindowPos(
             hwnd,
-            -1isize as Hwnd,
+            null_mut(),
             (GetSystemMetrics(0) - w) / 2,
             0,
             w,
             h,
-            0x10,
+            0x10 | 0x04,
         );
     }
 }
@@ -3488,14 +5092,358 @@ fn spring(pos: &mut f64, vel: &mut f64, target: f64, omega: f64, zeta: f64, dt: 
     }
     true
 }
+pub(crate) fn spring_to(
+    pos: &mut f64,
+    vel: &mut f64,
+    target: f64,
+    omega: f64,
+    zeta: f64,
+    reduced_motion: bool,
+    dt: f64,
+) -> bool {
+    if reduced_motion {
+        let moving = *pos != target || *vel != 0.;
+        *pos = target;
+        *vel = 0.;
+        moving
+    } else {
+        spring(pos, vel, target, omega, zeta, dt)
+    }
+}
+/// Reusable gliding/fading hover highlight shared across notch lists, grids, and Settings.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HoverBox {
+    pub last: i32,
+    pub x: f64,
+    pub vx: f64,
+    pub y: f64,
+    pub vy: f64,
+    pub w: f64,
+    pub vw: f64,
+    pub h: f64,
+    pub vh: f64,
+    pub a: f64,
+    pub va: f64,
+}
+impl Default for HoverBox {
+    fn default() -> Self {
+        Self {
+            last: -1,
+            x: 0.,
+            vx: 0.,
+            y: 0.,
+            vy: 0.,
+            w: 0.,
+            vw: 0.,
+            h: 0.,
+            vh: 0.,
+            a: 0.,
+            va: 0.,
+        }
+    }
+}
+impl HoverBox {
+    pub fn reset(&mut self) -> bool {
+        let had = self.a != 0. || self.va != 0. || self.last != -1;
+        *self = Self::default();
+        had
+    }
+    pub fn advance(
+        &mut self,
+        target: Option<(i32, f64, f64, f64, f64)>,
+        anchor: Option<(f64, f64, f64, f64)>,
+        reduced_motion: bool,
+        dt: f64,
+    ) -> bool {
+        let mut moving = false;
+        let alpha_target = if let Some((id, tx, ty, tw, th)) = target {
+            let fresh = self.a < 0.02 || self.w <= 0. || self.h <= 0.;
+            if reduced_motion || fresh {
+                moving |= self.x != tx
+                    || self.y != ty
+                    || self.w != tw
+                    || self.h != th
+                    || self.vx != 0.
+                    || self.vy != 0.
+                    || self.vw != 0.
+                    || self.vh != 0.;
+                self.x = tx;
+                self.vx = 0.;
+                self.y = ty;
+                self.vy = 0.;
+                self.w = tw;
+                self.vw = 0.;
+                self.h = th;
+                self.vh = 0.;
+            } else {
+                moving |= spring(&mut self.x, &mut self.vx, tx, 28., 0.86, dt);
+                moving |= spring(&mut self.y, &mut self.vy, ty, 28., 0.86, dt);
+                moving |= spring(&mut self.w, &mut self.vw, tw, 28., 0.86, dt);
+                moving |= spring(&mut self.h, &mut self.vh, th, 28., 0.86, dt);
+            }
+            self.last = id;
+            1.
+        } else {
+            if self.a > 0.001 {
+                if let Some((ax, ay, aw, ah)) = anchor {
+                    moving |=
+                        spring_to(&mut self.x, &mut self.vx, ax, 28., 0.86, reduced_motion, dt);
+                    moving |=
+                        spring_to(&mut self.y, &mut self.vy, ay, 28., 0.86, reduced_motion, dt);
+                    moving |=
+                        spring_to(&mut self.w, &mut self.vw, aw, 28., 0.86, reduced_motion, dt);
+                    moving |=
+                        spring_to(&mut self.h, &mut self.vh, ah, 28., 0.86, reduced_motion, dt);
+                }
+            }
+            0.
+        };
+        moving |= spring_to(
+            &mut self.a,
+            &mut self.va,
+            alpha_target,
+            24.,
+            1.,
+            reduced_motion,
+            dt,
+        );
+        if target.is_none() && self.a <= 0.001 && self.va == 0. {
+            self.last = -1;
+            self.vx = 0.;
+            self.vy = 0.;
+            self.vw = 0.;
+            self.vh = 0.;
+        }
+        moving
+    }
+}
+/// Spring state for Pomodoro controls (segmented picker, phase color, stepper, Reset/Start).
+struct PomoAnim {
+    seg_pos: f64,
+    seg_vel: f64,
+    seg_hover: [f64; 3],
+    seg_hover_v: [f64; 3],
+    color_t: f64,
+    color_v: f64,
+    step_t: f64,
+    step_v: f64,
+    step_hover: [f64; 2],
+    step_hover_v: [f64; 2],
+    step_press: [f64; 2],
+    step_press_v: [f64; 2],
+    reset_hover: f64,
+    reset_hover_v: f64,
+    start_hover: f64,
+    start_hover_v: f64,
+    run_t: f64,
+    run_v: f64,
+}
+impl Default for PomoAnim {
+    fn default() -> Self {
+        Self {
+            seg_pos: 0.,
+            seg_vel: 0.,
+            seg_hover: [0.; 3],
+            seg_hover_v: [0.; 3],
+            color_t: 0.,
+            color_v: 0.,
+            step_t: 1.,
+            step_v: 0.,
+            step_hover: [0.; 2],
+            step_hover_v: [0.; 2],
+            step_press: [0.; 2],
+            step_press_v: [0.; 2],
+            reset_hover: 0.,
+            reset_hover_v: 0.,
+            start_hover: 0.,
+            start_hover_v: 0.,
+            run_t: 0.,
+            run_v: 0.,
+        }
+    }
+}
+/// Spring state for Now Playing bottom controls (transport, Lyrics toggle, speaker, sliders, Follow).
+#[derive(Default)]
+struct MusicAnim {
+    btn_hover: [f64; 5],
+    btn_hover_v: [f64; 5],
+    btn_press: [f64; 5],
+    btn_press_v: [f64; 5],
+    lyrics_btn_t: f64,
+    lyrics_btn_v: f64,
+    vol_th_t: f64,
+    vol_th_v: f64,
+    seek_th_t: f64,
+    seek_th_v: f64,
+    follow_hover: f64,
+    follow_hover_v: f64,
+}
+/// Non-overlapping directional crossfade for Calendar month transitions (`dir`: +1 next, -1 prev).
+fn cal_month_mix(t: f64, dir: f64) -> (f64, f64, f64, f64) {
+    let t = t.clamp(0., 1.);
+    let out_o = (1. - t / 0.42).clamp(0., 1.);
+    let out_dx = -dir * 22. * t;
+    let in_o = ((t - 0.24) / 0.76).clamp(0., 1.);
+    let in_dx = dir * 22. * (1. - t);
+    (out_o, out_dx, in_o, in_dx)
+}
+/// Spring state for Calendar month slide transitions, right-pane hovers, and left-pane agenda motion.
+struct CalAnim {
+    view_key: (i32, u32),
+    from_month: (i32, u32),
+    month_t: f64,
+    month_v: f64,
+    month_dir: f64,
+    nav_hover: [f64; 3],
+    nav_hover_v: [f64; 3],
+    day_hover: HoverBox,
+    scroll_pos: f64,
+    scroll_vel: f64,
+    row_hover: HoverBox,
+    del_hover_t: f64,
+    del_hover_v: f64,
+    input_hover: f64,
+    input_hover_v: f64,
+    btn_hover: [f64; 5],
+    btn_hover_v: [f64; 5],
+}
+impl CalAnim {
+    fn new(year: i32, month: u32) -> Self {
+        Self {
+            view_key: (year, month),
+            from_month: (year, month),
+            month_t: 1.,
+            month_v: 0.,
+            month_dir: 1.,
+            nav_hover: [0.; 3],
+            nav_hover_v: [0.; 3],
+            day_hover: HoverBox::default(),
+            scroll_pos: 0.,
+            scroll_vel: 0.,
+            row_hover: HoverBox::default(),
+            del_hover_t: 0.,
+            del_hover_v: 0.,
+            input_hover: 0.,
+            input_hover_v: 0.,
+            btn_hover: [0.; 5],
+            btn_hover_v: [0.; 5],
+        }
+    }
+}
+/// Spring state for To-do scrolling, focus ring, gliding row hover, and checkbox toggles.
+#[derive(Default)]
+struct TodoAnim {
+    scroll_pos: f64,
+    scroll_vel: f64,
+    focus_t: f64,
+    focus_v: f64,
+    input_hover: f64,
+    input_hover_v: f64,
+    row_hover: HoverBox,
+    del_hover_t: f64,
+    del_hover_v: f64,
+    checks: Vec<(f64, f64)>,
+}
+/// Spring state for File Shelf horizontal scrolling, folder transitions, card hover, and drop zone.
+struct ShelfAnim {
+    scroll_pos: f64,
+    scroll_vel: f64,
+    folder_key: Option<usize>,
+    folder_t: f64,
+    folder_v: f64,
+    breadcrumb_hover: f64,
+    breadcrumb_hover_v: f64,
+    card_hover: HoverBox,
+    rem_hover_t: f64,
+    rem_hover_v: f64,
+    drop_hover: f64,
+    drop_hover_v: f64,
+}
+impl Default for ShelfAnim {
+    fn default() -> Self {
+        Self {
+            scroll_pos: 0.,
+            scroll_vel: 0.,
+            folder_key: None,
+            folder_t: 1.,
+            folder_v: 0.,
+            breadcrumb_hover: 0.,
+            breadcrumb_hover_v: 0.,
+            card_hover: HoverBox::default(),
+            rem_hover_t: 0.,
+            rem_hover_v: 0.,
+            drop_hover: 0.,
+            drop_hover_v: 0.,
+        }
+    }
+}
+/// Spring state for Quick Access search/form focus rings, button hovers, and card hover highlight.
+#[derive(Default)]
+struct QuickAnim {
+    focus_t: f64,
+    focus_v: f64,
+    search_hover: f64,
+    search_hover_v: f64,
+    clr_hover: f64,
+    clr_hover_v: f64,
+    run_hover: f64,
+    run_hover_v: f64,
+    add_hover: f64,
+    add_hover_v: f64,
+    form_field_t: f64,
+    form_field_v: f64,
+    form_field_hover: [f64; 2],
+    form_field_hover_v: [f64; 2],
+    form_btn_hover: [f64; 3],
+    form_btn_hover_v: [f64; 3],
+    card_hover: HoverBox,
+    del_hover_t: f64,
+    del_hover_v: f64,
+}
+/// Spring state for Notification Center card hover/press and close button tint.
+struct NotifAnim {
+    card_hover: HoverBox,
+    press_idx: i32,
+    press_t: f64,
+    press_v: f64,
+    del_idx: i32,
+    del_hover_t: f64,
+    del_hover_v: f64,
+}
+impl Default for NotifAnim {
+    fn default() -> Self {
+        Self {
+            card_hover: HoverBox::default(),
+            press_idx: -1,
+            press_t: 0.,
+            press_v: 0.,
+            del_idx: -1,
+            del_hover_t: 0.,
+            del_hover_v: 0.,
+        }
+    }
+}
+impl NotifAnim {
+    fn reset_interaction(&mut self) -> bool {
+        let had = self.card_hover.reset()
+            || self.press_t != 0.
+            || self.press_v != 0.
+            || self.press_idx != -1
+            || self.del_hover_t != 0.
+            || self.del_hover_v != 0.
+            || self.del_idx != -1;
+        self.press_idx = -1;
+        self.press_t = 0.;
+        self.press_v = 0.;
+        self.del_idx = -1;
+        self.del_hover_t = 0.;
+        self.del_hover_v = 0.;
+        had
+    }
+}
 unsafe fn reduced_motion() -> bool {
     let mut enabled = 1i32;
     SystemParametersInfoW(0x1042, 0, (&mut enabled as *mut i32).cast(), 0) != 0 && enabled == 0
-}
-fn fade(color: u32, opacity: f64) -> u32 {
-    let channel =
-        |shift: u32| ((((color >> shift) & 255u32) as f64 * opacity).round() as u32) << shift;
-    channel(0) | channel(8) | channel(16)
 }
 fn blend_color(c1: u32, c2: u32, t: f64) -> u32 {
     let t = t.clamp(0., 1.);
@@ -3858,6 +5806,37 @@ unsafe fn open_image_dialog(hwnd: Hwnd) -> Option<String> {
     }
     None
 }
+unsafe fn open_quick_browse_dialog(hwnd: Hwnd) -> Option<String> {
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_NODEREFERENCELINKS: u32 = 0x0010_0000;
+    let mut buffer = vec![0u16; 1024];
+    let filter = wide(
+        "Apps & Shortcuts (*.exe;*.lnk;*.bat;*.cmd;*.msc)\0*.exe;*.lnk;*.bat;*.cmd;*.msc\0All Files (*.*)\0*.*\0",
+    );
+    let title = wide("Browse for App or File");
+    let mut ofn: OpenFileNameW = std::mem::zeroed();
+    ofn.struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = hwnd;
+    ofn.filter = filter.as_ptr();
+    ofn.file = buffer.as_mut_ptr();
+    ofn.max_file = buffer.len() as u32;
+    ofn.title = title.as_ptr();
+    ofn.flags = OFN_EXPLORER
+        | OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_NODEREFERENCELINKS
+        | OFN_NOCHANGEDIR;
+    if GetOpenFileNameW(&mut ofn) != 0 {
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(0);
+        if len > 0 {
+            return Some(String::from_utf16_lossy(&buffer[..len]));
+        }
+    }
+    None
+}
 /// Background colour of a style: Frost dark glass, Aura tinted by the artwork, Slate charcoal,
 /// OLED black (also the fallback for Image).
 fn style_rgb(style: u32, tint: u32) -> (u32, u32, u32) {
@@ -4054,8 +6033,25 @@ pub(crate) unsafe fn cached_text_into(
     rect: Rect,
     flags: u32,
 ) {
+    cached_text_alpha_into(
+        dc, pixels, stride, height, text_cache, ticks, text, rect, flags, 1.0,
+    );
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn cached_text_alpha_into(
+    dc: Handle,
+    pixels: *mut u32,
+    stride: usize,
+    height: i32,
+    text_cache: &std::cell::RefCell<TextCache>,
+    ticks: u32,
+    text: &[u16],
+    rect: Rect,
+    flags: u32,
+    opacity: f64,
+) {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if text.is_empty() || w <= 0 || h <= 0 || w > 4096 || h > 2048 {
+    if text.is_empty() || w <= 0 || h <= 0 || w > 4096 || h > 2048 || opacity <= 0.001 {
         return;
     }
     let font = GetCurrentObject(dc, 6);
@@ -4082,12 +6078,12 @@ pub(crate) unsafe fn cached_text_into(
     if GetClipBox(dc, &mut clip) == 0 {
         return;
     }
-    blend_mask_into(pixels, stride, height, mask, w, rect, clip, color);
+    blend_mask_alpha_into(pixels, stride, height, mask, w, rect, clip, color, opacity);
 }
 /// Draws `text` like `DrawTextW(dc, text, rect, flags)` with the DC's current font and text color,
-/// honoring the DC's clip box, but from a cached grayscale mask.
-unsafe fn cached_text(dc: Handle, s: &State, text: &[u16], rect: Rect, flags: u32) {
-    cached_text_into(
+/// honoring the DC's clip box, alpha-blended at `opacity` from a cached grayscale mask.
+unsafe fn cached_text(dc: Handle, s: &State, text: &[u16], rect: Rect, flags: u32, opacity: f64) {
+    cached_text_alpha_into(
         dc,
         s.pixels,
         s.stride,
@@ -4097,11 +6093,12 @@ unsafe fn cached_text(dc: Handle, s: &State, text: &[u16], rect: Rect, flags: u3
         text,
         rect,
         flags,
+        opacity,
     );
 }
-/// Blends a coverage mask (row length `w`, placed at `rect`) into `pixels` in `color`, within `clip`.
+/// Blends a coverage mask (row length `w`, placed at `rect`) into `pixels` in `color` at `opacity`, within `clip`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn blend_mask_into(
+pub(crate) unsafe fn blend_mask_alpha_into(
     pixels: *mut u32,
     stride: usize,
     height: i32,
@@ -4110,7 +6107,15 @@ pub(crate) unsafe fn blend_mask_into(
     rect: Rect,
     clip: Rect,
     color: u32,
+    opacity: f64,
 ) {
+    if !opacity.is_finite() {
+        return;
+    }
+    let alpha = (opacity.clamp(0., 1.) * 255.).round() as u32;
+    if alpha == 0 {
+        return;
+    }
     let (x0, x1) = (
         rect.left.max(clip.left).max(0),
         rect.right.min(clip.right).min(stride as i32),
@@ -4127,9 +6132,15 @@ pub(crate) unsafe fn blend_mask_into(
         let row = std::slice::from_raw_parts_mut(pixels.add(y as usize * stride), x1 as usize);
         let src = &mask[((y - rect.top) * w) as usize..];
         for x in x0..x1 {
-            let c = src[(x - rect.left) as usize] as u32;
+            let mut c = src[(x - rect.left) as usize] as u32;
             if c == 0 {
                 continue;
+            }
+            if alpha < 255 {
+                c = (c * alpha + 127) / 255;
+                if c == 0 {
+                    continue;
+                }
             }
             let d = row[x as usize];
             let mix = |dst: u32, col: u32| (dst * (255 - c) + col * c + 127) / 255;
@@ -4140,9 +6151,17 @@ pub(crate) unsafe fn blend_mask_into(
         }
     }
 }
-/// Blends a coverage mask (row length `w`, placed at `rect`) into the notch frame in `color`, within `clip`.
-unsafe fn blend_mask(s: &State, mask: &[u8], w: i32, rect: Rect, clip: Rect, color: u32) {
-    blend_mask_into(
+/// Blends a coverage mask (row length `w`, placed at `rect`) into the notch frame in `color` at `opacity`, within `clip`.
+unsafe fn blend_mask(
+    s: &State,
+    mask: &[u8],
+    w: i32,
+    rect: Rect,
+    clip: Rect,
+    color: u32,
+    opacity: f64,
+) {
+    blend_mask_alpha_into(
         s.pixels,
         s.stride,
         (DIB_H * s.scale).ceil() as i32,
@@ -4151,6 +6170,7 @@ unsafe fn blend_mask(s: &State, mask: &[u8], w: i32, rect: Rect, clip: Rect, col
         rect,
         clip,
         color,
+        opacity,
     );
 }
 /// White-on-black rendering of one text box; its red channel is the coverage GDI would blend with.
@@ -4241,12 +6261,11 @@ unsafe fn text_align_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    let color = fade(color, opacity);
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
     let rect = Rect {
@@ -4259,7 +6278,7 @@ unsafe fn text_align_opt(
     buffer.clear();
     buffer.extend(label.encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8824 | align);
+    cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 unsafe fn round_opt(
     s: &State,
@@ -4272,14 +6291,18 @@ unsafe fn round_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. || w <= 0. || h <= 0. {
+    if opacity <= 0.001 || w <= 0. || h <= 0. {
         return;
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    let color = fade(color, opacity);
     GdiFlush();
-    s.renderer.as_ref().unwrap().round(x, y, w, h, r, color);
+    let r_ref = s.renderer.as_ref().unwrap();
+    if opacity >= 0.999 {
+        r_ref.round(x, y, w, h, r, color);
+    } else {
+        r_ref.round_alpha(x, y, w, h, r, color, opacity);
+    }
 }
 unsafe fn polygon_opt<const N: usize>(
     s: &State,
@@ -4288,15 +6311,18 @@ unsafe fn polygon_opt<const N: usize>(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
+    let pts = points.map(|(x, y)| (x + dx + extra_dx, y + dy));
     GdiFlush();
-    s.renderer.as_ref().unwrap().polygon(
-        points.map(|(x, y)| (x + dx + extra_dx, y + dy)),
-        fade(color, opacity),
-    );
+    let r_ref = s.renderer.as_ref().unwrap();
+    if opacity >= 0.999 {
+        r_ref.polygon(pts, color);
+    } else {
+        r_ref.polygon_alpha(pts, color, opacity);
+    }
 }
 unsafe fn pill_opt(
     s: &State,
@@ -4310,6 +6336,113 @@ unsafe fn pill_opt(
 ) {
     round_opt(s, x, y, w, h, w.min(h) / 2., color, opacity, extra_dx);
 }
+unsafe fn round_alpha_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 || w <= 0. || h <= 0. {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    GdiFlush();
+    s.renderer
+        .as_ref()
+        .unwrap()
+        .round_alpha(x + dx + extra_dx, y + dy, w, h, r, color, opacity);
+}
+unsafe fn stroke_round_alpha_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    width: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 || w <= 0. || h <= 0. {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    GdiFlush();
+    s.renderer.as_ref().unwrap().stroke_round_alpha(
+        x + dx + extra_dx,
+        y + dy,
+        w,
+        h,
+        r,
+        width,
+        color,
+        opacity,
+    );
+}
+unsafe fn pill_alpha_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    round_alpha_opt(s, x, y, w, h, w.min(h) / 2., color, opacity, extra_dx);
+}
+unsafe fn ring_alpha_opt(
+    s: &State,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    w: f64,
+    start: f64,
+    sweep: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    GdiFlush();
+    s.renderer.as_ref().unwrap().ring_alpha(
+        cx + dx + extra_dx,
+        cy + dy,
+        r,
+        w,
+        start,
+        sweep,
+        color,
+        opacity,
+    );
+}
+unsafe fn polygon_alpha_opt<const N: usize>(
+    s: &State,
+    points: [(f64, f64); N],
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    GdiFlush();
+    s.renderer.as_ref().unwrap().polygon_alpha(
+        points.map(|(x, y)| (x + dx + extra_dx, y + dy)),
+        color,
+        opacity,
+    );
+}
 unsafe fn icon_opt(
     s: &State,
     index: usize,
@@ -4319,13 +6452,12 @@ unsafe fn icon_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    let color = fade(color, opacity);
-    cached_icon(s, index, x, y, color);
+    cached_icon(s, index, x, y, color, opacity);
 }
 /// Icons as cached coverage masks, like `cached_text`: GDI+'s antialiased strokes cost ~60 µs an icon
 /// every frame. Each icon is rendered once per quarter-pixel phase, so moving icons still glide
@@ -4349,7 +6481,7 @@ struct Mask {
     h: i32,
     cov: Vec<u8>,
 }
-unsafe fn cached_icon(s: &State, index: usize, x: f64, y: f64, color: u32) {
+unsafe fn cached_icon(s: &State, index: usize, x: f64, y: f64, color: u32, opacity: f64) {
     let (px, py) = (x * s.scale, y * s.scale);
     let (mut ix, mut iy) = (px.floor(), py.floor());
     let (mut qx, mut qy) = (((px - ix) * 4.).round(), ((py - iy) * 4.).round());
@@ -4449,6 +6581,7 @@ unsafe fn cached_icon(s: &State, index: usize, x: f64, y: f64, color: u32) {
         },
         clip,
         color,
+        opacity,
     );
 }
 unsafe fn transport_opt(
@@ -4460,40 +6593,47 @@ unsafe fn transport_opt(
     color: u32,
     opacity: f64,
     extra_dx: f64,
+    scale: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     let (cx, cy) = (cx + dx + extra_dx, cy + dy);
-    let color = fade(color, opacity);
+    let sc = scale.clamp(0.75, 1.25);
+    let p = |x: f64, y: f64| (cx + x * sc, cy + y * sc);
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
+    let poly3 = |pts: [(f64, f64); 3]| {
+        if opacity >= 0.999 {
+            r.polygon(pts, color);
+        } else {
+            r.polygon_alpha(pts, color, opacity);
+        }
+    };
+    let bar = |x: f64, y: f64, w: f64, h: f64, rad: f64| {
+        if opacity >= 0.999 {
+            r.round(x, y, w, h, rad, color);
+        } else {
+            r.round_alpha(x, y, w, h, rad, color, opacity);
+        }
+    };
     match index {
         0 => {
-            r.polygon([(cx, cy - 6.5), (cx, cy + 6.5), (cx - 10., cy)], color);
-            r.polygon(
-                [(cx + 10., cy - 6.5), (cx + 10., cy + 6.5), (cx, cy)],
-                color,
-            );
+            poly3([p(0., -6.5), p(0., 6.5), p(-10., 0.)]);
+            poly3([p(10., -6.5), p(10., 6.5), p(0., 0.)]);
         }
         1 => {
             if playing {
-                r.round(cx - 6., cy - 8., 4., 16., 1.2, color);
-                r.round(cx + 2., cy - 8., 4., 16., 1.2, color);
+                bar(cx - 6. * sc, cy - 8. * sc, 4. * sc, 16. * sc, 1.2 * sc);
+                bar(cx + 2. * sc, cy - 8. * sc, 4. * sc, 16. * sc, 1.2 * sc);
             } else {
-                r.polygon(
-                    [(cx - 5., cy - 8.5), (cx - 5., cy + 8.5), (cx + 9., cy)],
-                    color,
-                );
+                poly3([p(-5., -8.5), p(-5., 8.5), p(9., 0.)]);
             }
         }
         2 => {
-            r.polygon(
-                [(cx - 10., cy - 6.5), (cx - 10., cy + 6.5), (cx, cy)],
-                color,
-            );
-            r.polygon([(cx, cy - 6.5), (cx, cy + 6.5), (cx + 10., cy)], color);
+            poly3([p(-10., -6.5), p(-10., 6.5), p(0., 0.)]);
+            poly3([p(0., -6.5), p(0., 6.5), p(10., 0.)]);
         }
         _ => {}
     }
@@ -4508,21 +6648,47 @@ unsafe fn draw_file_icon_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    let color = fade(color, opacity);
-    let bg_color = fade(bg_color, opacity);
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
+    let rr = |rx: f64, ry: f64, rw: f64, rh: f64, rad: f64, col: u32| {
+        if opacity >= 0.999 {
+            r.round(rx, ry, rw, rh, rad, col);
+        } else {
+            r.round_alpha(rx, ry, rw, rh, rad, col, opacity);
+        }
+    };
+    let poly3 = |pts: [(f64, f64); 3], col: u32| {
+        if opacity >= 0.999 {
+            r.polygon(pts, col);
+        } else {
+            r.polygon_alpha(pts, col, opacity);
+        }
+    };
+    let poly4 = |pts: [(f64, f64); 4], col: u32| {
+        if opacity >= 0.999 {
+            r.polygon(pts, col);
+        } else {
+            r.polygon_alpha(pts, col, opacity);
+        }
+    };
+    let poly6 = |pts: [(f64, f64); 6], col: u32| {
+        if opacity >= 0.999 {
+            r.polygon(pts, col);
+        } else {
+            r.polygon_alpha(pts, col, opacity);
+        }
+    };
     match kind {
         FileKind::Folder => {
-            r.round(x, y + 2., 6., 3., 1., color);
-            r.round(x, y + 4., 16., 11., 2., color);
-            r.round(x + 1.5, y + 6., 13., 8., 1., bg_color);
-            r.polygon(
+            rr(x, y + 2., 6., 3., 1., color);
+            rr(x, y + 4., 16., 11., 2., color);
+            rr(x + 1.5, y + 6., 13., 8., 1., bg_color);
+            poly4(
                 [
                     (x + 1., y + 7.5),
                     (x + 15., y + 7.5),
@@ -4533,22 +6699,22 @@ unsafe fn draw_file_icon_opt(
             );
         }
         FileKind::Image => {
-            r.round(x, y + 1., 16., 13., 2., color);
-            r.round(x + 1.5, y + 2.5, 13., 10., 1., bg_color);
-            r.polygon(
+            rr(x, y + 1., 16., 13., 2., color);
+            rr(x + 1.5, y + 2.5, 13., 10., 1., bg_color);
+            poly3(
                 [(x + 3., y + 11.), (x + 7., y + 6.), (x + 11., y + 11.)],
                 color,
             );
-            r.polygon(
+            poly3(
                 [(x + 9., y + 11.), (x + 12., y + 7.5), (x + 14., y + 11.)],
                 color,
             );
-            r.round(x + 10., y + 3.5, 3., 3., 1.5, color);
+            rr(x + 10., y + 3.5, 3., 3., 1.5, color);
         }
         FileKind::Audio => {
-            r.round(x + 5., y + 2., 2., 9., 0.8, color);
-            r.round(x + 12., y, 2., 9., 0.8, color);
-            r.polygon(
+            rr(x + 5., y + 2., 2., 9., 0.8, color);
+            rr(x + 12., y, 2., 9., 0.8, color);
+            poly4(
                 [
                     (x + 5., y + 2.),
                     (x + 14., y),
@@ -4557,11 +6723,11 @@ unsafe fn draw_file_icon_opt(
                 ],
                 color,
             );
-            r.round(x + 2., y + 8., 5., 4., 2., color);
-            r.round(x + 9., y + 6., 5., 4., 2., color);
+            rr(x + 2., y + 8., 5., 4., 2., color);
+            rr(x + 9., y + 6., 5., 4., 2., color);
         }
         FileKind::Code => {
-            r.polygon(
+            poly6(
                 [
                     (x + 4.5, y + 3.),
                     (x + 1.5, y + 7.5),
@@ -4572,7 +6738,7 @@ unsafe fn draw_file_icon_opt(
                 ],
                 color,
             );
-            r.polygon(
+            poly6(
                 [
                     (x + 11.5, y + 3.),
                     (x + 14.5, y + 7.5),
@@ -4583,7 +6749,7 @@ unsafe fn draw_file_icon_opt(
                 ],
                 color,
             );
-            r.polygon(
+            poly4(
                 [
                     (x + 8.5, y + 2.),
                     (x + 10., y + 2.),
@@ -4594,29 +6760,68 @@ unsafe fn draw_file_icon_opt(
             );
         }
         FileKind::Archive => {
-            r.round(x + 1., y + 1., 14., 14., 2., color);
-            r.round(x + 6.5, y + 2., 3., 12., 0.5, bg_color);
-            r.round(x + 6.5, y + 3., 1.5, 1.5, 0.5, color);
-            r.round(x + 8., y + 5., 1.5, 1.5, 0.5, color);
-            r.round(x + 6.5, y + 7., 1.5, 1.5, 0.5, color);
-            r.round(x + 8., y + 9., 1.5, 1.5, 0.5, color);
-            r.round(x + 6., y + 11., 4., 3., 1., color);
+            rr(x + 1., y + 1., 14., 14., 2., color);
+            rr(x + 6.5, y + 2., 3., 12., 0.5, bg_color);
+            rr(x + 6.5, y + 3., 1.5, 1.5, 0.5, color);
+            rr(x + 8., y + 5., 1.5, 1.5, 0.5, color);
+            rr(x + 6.5, y + 7., 1.5, 1.5, 0.5, color);
+            rr(x + 8., y + 9., 1.5, 1.5, 0.5, color);
+            rr(x + 6., y + 11., 4., 3., 1., color);
         }
         FileKind::Document | FileKind::Generic => {
-            r.round(x + 2., y + 1., 12., 14., 1.5, color);
-            r.polygon(
+            rr(x + 2., y + 1., 12., 14., 1.5, color);
+            poly3(
                 [(x + 9., y + 1.), (x + 14., y + 1.), (x + 14., y + 6.)],
                 bg_color,
             );
-            r.polygon(
+            poly3(
                 [(x + 9., y + 1.), (x + 9., y + 6.), (x + 14., y + 6.)],
                 color,
             );
-            r.round(x + 4., y + 6., 4., 1.5, 0.5, bg_color);
-            r.round(x + 4., y + 9., 7., 1.5, 0.5, bg_color);
-            r.round(x + 4., y + 11.5, 5., 1.5, 0.5, bg_color);
+            rr(x + 4., y + 6., 4., 1.5, 0.5, bg_color);
+            rr(x + 4., y + 9., 7., 1.5, 0.5, bg_color);
+            rr(x + 4., y + 11.5, 5., 1.5, 0.5, bg_color);
         }
     }
+}
+unsafe fn draw_close_button_t(
+    s: &State,
+    cx: f64,
+    cy: f64,
+    hover_t: f64,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 {
+        return;
+    }
+    let bg = blend_color(rgb(66, 66, 70), rgb(112, 112, 118), hover_t);
+    let x_color = rgb(238, 238, 242);
+    pill_alpha_opt(s, cx - 8., cy - 8., 16., 16., bg, opacity, extra_dx);
+    polygon_alpha_opt(
+        s,
+        [
+            (cx - 3.2, cy - 2.2),
+            (cx + 2.2, cy + 3.2),
+            (cx + 3.2, cy + 2.2),
+            (cx - 2.2, cy - 3.2),
+        ],
+        x_color,
+        opacity,
+        extra_dx,
+    );
+    polygon_alpha_opt(
+        s,
+        [
+            (cx + 2.2, cy - 3.2),
+            (cx - 3.2, cy + 2.2),
+            (cx - 2.2, cy + 3.2),
+            (cx + 3.2, cy - 2.2),
+        ],
+        x_color,
+        opacity,
+        extra_dx,
+    );
 }
 unsafe fn draw_close_button_opt(
     s: &State,
@@ -4626,41 +6831,7 @@ unsafe fn draw_close_button_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
-        return;
-    }
-    let (dx, dy) = s.offset();
-    let (cx, cy) = (cx + dx + extra_dx, cy + dy);
-    let bg = fade(
-        if hovered {
-            rgb(112, 112, 118)
-        } else {
-            rgb(66, 66, 70)
-        },
-        opacity,
-    );
-    let x_color = fade(rgb(238, 238, 242), opacity);
-    GdiFlush();
-    let r = s.renderer.as_ref().unwrap();
-    r.round(cx - 8., cy - 8., 16., 16., 8., bg);
-    r.polygon(
-        [
-            (cx - 3.2, cy - 2.2),
-            (cx + 2.2, cy + 3.2),
-            (cx + 3.2, cy + 2.2),
-            (cx - 2.2, cy - 3.2),
-        ],
-        x_color,
-    );
-    r.polygon(
-        [
-            (cx + 2.2, cy - 3.2),
-            (cx - 3.2, cy + 2.2),
-            (cx - 2.2, cy + 3.2),
-            (cx + 3.2, cy - 2.2),
-        ],
-        x_color,
-    );
+    draw_close_button_t(s, cx, cy, if hovered { 1. } else { 0. }, opacity, extra_dx);
 }
 // Finder-style file tile: a folded page (or blue folder) with the name and size underneath.
 unsafe fn shelf_tile(
@@ -4815,7 +6986,7 @@ unsafe fn shelf_tile(
 }
 // Four rounded bars in the artwork's tint, like the Now Playing activity indicator.
 unsafe fn waveform(s: &State, x: f64, cy: f64, max_h: f64, color: u32, opacity: f64, energy: f64) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let t = s.clock.elapsed().as_secs_f64();
@@ -4828,14 +6999,11 @@ unsafe fn waveform(s: &State, x: f64, cy: f64, max_h: f64, color: u32, opacity: 
             0.35 + 0.65 * (0.5 + 0.5 * (t * (3.1 + i as f64 * 0.9) + i as f64 * 1.7).sin())
         };
         let h = (max_h * k * energy).max(3.);
-        r.round(
-            x + i as f64 * 4.5,
-            cy - h / 2.,
-            2.6,
-            h,
-            1.3,
-            fade(color, opacity),
-        );
+        if opacity >= 0.999 {
+            r.round(x + i as f64 * 4.5, cy - h / 2., 2.6, h, 1.3, color);
+        } else {
+            r.round_alpha(x + i as f64 * 4.5, cy - h / 2., 2.6, h, 1.3, color, opacity);
+        }
     }
 }
 // Apple Now Playing: artwork and track text, optional synced lyrics, scrubber, then
@@ -4896,7 +7064,14 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
     }
     if lt > 0.001 {
         let k = lt.clamp(0., 1.);
-        lyrics_view(dc, s, dx, o * k * k * (3. - 2. * k), 100., h - 84.);
+        lyrics_view(
+            dc,
+            s,
+            dx,
+            o * k * k * (3. - 2. * k),
+            LYRIC_TOP,
+            h - LYRIC_BOTTOM_PAD,
+        );
     }
 
     let seek_y = h - 66.;
@@ -4905,7 +7080,8 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
     let pos = s.play_pos.clamp(0., dur.max(0.));
     let frac = if dur > 0. { pos / dur } else { 0. };
     let bar_w = MEDIA_R - MEDIA_X;
-    let bar_h = if s.hover == 8 { 6. } else { 4. };
+    let seek_t = s.music_anim.seek_th_t.clamp(0., 1.);
+    let bar_h = 4. + 2. * seek_t;
     pill_opt(
         s,
         MEDIA_X,
@@ -4923,11 +7099,7 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
             seek_y - bar_h / 2.,
             (bar_w * frac).max(bar_h),
             bar_h,
-            if s.hover == 8 {
-                WHITE
-            } else {
-                rgb(230, 230, 234)
-            },
+            blend_color(rgb(230, 230, 234), WHITE, seek_t),
             o,
             dx,
         );
@@ -4968,89 +7140,76 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
     );
 
     for (index, &cx) in TRANSPORT_X.iter().enumerate() {
-        let is_hover = s.hover == index as i32;
-        let is_pressed = s.pressed == index as i32;
-        if is_hover || is_pressed {
-            pill_opt(
-                s,
-                cx - 20.,
-                cy - 20.,
-                40.,
-                40.,
-                if is_pressed {
-                    rgb(48, 48, 52)
-                } else {
-                    rgb(30, 30, 32)
-                },
-                o,
-                dx,
-            );
+        let h = s.music_anim.btn_hover[index].clamp(0., 1.);
+        let p = s.music_anim.btn_press[index].clamp(0., 1.);
+        let bg_a = (0.12 * h + 0.10 * p).min(0.24) * o;
+        if bg_a > 0.001 {
+            pill_alpha_opt(s, cx - 20., cy - 20., 40., 40., WHITE, bg_a, dx);
         }
-        transport_opt(s, cx, cy, index, s.media.playing, WHITE, o, dx);
+        let scale = 1. + 0.06 * h - 0.12 * p;
+        transport_opt(s, cx, cy, index, s.media.playing, WHITE, o, dx, scale);
     }
 
-    // Lyrics toggle: a white disc with a dark glyph when on, as in Apple Music.
-    let hot = s.hover == 5 || s.pressed == 5;
-    let available = matches!(s.lyrics, lyrics::Status::Synced(_));
-    let glyph = if s.lyrics_on {
-        pill_opt(
+    // Lyrics toggle: a white disc that morphs in when on, with smooth hover alpha and icon lift.
+    let lyr_h = s.music_anim.btn_hover[3].clamp(0., 1.);
+    let lyr_p = s.music_anim.btn_press[3].clamp(0., 1.);
+    let lyr_on = s.music_anim.lyrics_btn_t.clamp(0., 1.);
+    let available = matches!(s.lyrics, lyrics::Status::Synced(_))
+        || matches!(&s.lyrics, lyrics::Status::Plain(lines) if !lines.is_empty());
+    let off_hover_a = (0.12 * lyr_h + 0.08 * lyr_p) * (1. - lyr_on) * o;
+    if off_hover_a > 0.001 {
+        pill_alpha_opt(
             s,
             LYRICS_BTN_X - 15.,
             cy - 15.,
             30.,
             30.,
-            if hot { rgb(214, 214, 218) } else { WHITE },
-            o,
+            WHITE,
+            off_hover_a,
             dx,
         );
-        rgb(0, 0, 0)
-    } else {
-        if hot {
-            pill_opt(
-                s,
-                LYRICS_BTN_X - 15.,
-                cy - 15.,
-                30.,
-                30.,
-                rgb(30, 30, 32),
-                o,
-                dx,
-            );
-        }
-        if hot {
-            WHITE
-        } else if available {
-            SECONDARY
-        } else {
-            TERTIARY
-        }
-    };
-    icon_opt(s, 9, LYRICS_BTN_X - 9., cy - 9., glyph, o, dx);
+    }
+    if lyr_on > 0.001 {
+        let disc = 24. + 6. * lyr_on;
+        let disc_col = blend_color(WHITE, rgb(214, 214, 218), lyr_h.max(lyr_p));
+        pill_alpha_opt(
+            s,
+            LYRICS_BTN_X - disc / 2.,
+            cy - disc / 2.,
+            disc,
+            disc,
+            disc_col,
+            lyr_on * o,
+            dx,
+        );
+    }
+    let off_glyph = blend_color(
+        if available { SECONDARY } else { TERTIARY },
+        WHITE,
+        lyr_h.max(lyr_p),
+    );
+    let glyph = blend_color(off_glyph, rgb(0, 0, 0), lyr_on);
+    let lyr_lift = lyr_h * (1. - lyr_on);
+    icon_opt(s, 9, LYRICS_BTN_X - 9., cy - 9. - lyr_lift, glyph, o, dx);
 
     if s.vol_level >= 0. {
-        if s.hover == 6 || s.pressed == 6 {
-            pill_opt(
-                s,
-                SPEAKER_X - 14.,
-                cy - 14.,
-                28.,
-                28.,
-                rgb(30, 30, 32),
-                o,
-                dx,
-            );
+        let spk_h = s.music_anim.btn_hover[4].clamp(0., 1.);
+        let spk_p = s.music_anim.btn_press[4].clamp(0., 1.);
+        let spk_a = (0.12 * spk_h + 0.08 * spk_p).min(0.22) * o;
+        if spk_a > 0.001 {
+            pill_alpha_opt(s, SPEAKER_X - 14., cy - 14., 28., 28., WHITE, spk_a, dx);
         }
         icon_opt(
             s,
             8,
             SPEAKER_X - 9.,
-            cy - 9.,
-            if s.hover == 6 { WHITE } else { SECONDARY },
+            cy - 9. - spk_h,
+            blend_color(SECONDARY, WHITE, spk_h.max(spk_p)),
             o,
             dx,
         );
-        let active = s.hover == 7 || s.vol_drag;
-        let th = if active { 6. } else { 4. };
+        let vol_t = s.music_anim.vol_th_t.clamp(0., 1.);
+        let th = 4. + 2. * vol_t;
         let level = if s.vol_muted { 0. } else { s.vol_level as f64 };
         pill_opt(
             s,
@@ -5069,7 +7228,7 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
                 cy - th / 2.,
                 ((VOL_X1 - VOL_X0) * level).max(th),
                 th,
-                if active { WHITE } else { rgb(230, 230, 234) },
+                blend_color(rgb(230, 230, 234), WHITE, vol_t),
                 o,
                 dx,
             );
@@ -5102,15 +7261,19 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
             dx,
         )
     };
-    let lines = match &s.lyrics {
+    let (lines, is_synced): (Vec<&str>, bool) = match &s.lyrics {
+        lyrics::Status::Unsupported => return message("Lyrics aren't shown for this site"),
         _ if s.lyrics_key.is_empty() => return message("Play a song on Spotify to see lyrics"),
         lyrics::Status::Loading => return message("Loading lyrics…"),
         lyrics::Status::Busy => return message("LRCLIB is busy · Retrying…"),
-        lyrics::Status::Plain => return message("Lyrics for this song aren't time-synced"),
+        lyrics::Status::Plain(lines) if lines.is_empty() => {
+            return message("Lyrics for this song aren't time-synced")
+        }
+        lyrics::Status::Plain(lines) => (lines.iter().map(String::as_str).collect(), false),
         lyrics::Status::Instrumental => return message("Instrumental"),
         lyrics::Status::NotFound => return message("No lyrics found on LRCLIB · Click to retry"),
         lyrics::Status::Failed => return message("Couldn't reach LRCLIB · Click to retry"),
-        lyrics::Status::Synced(lines) => lines,
+        lyrics::Status::Synced(lines) => (lines.iter().map(|l| l.text.as_str()).collect(), true),
     };
     let n = lines.len();
     let width = MEDIA_R - MEDIA_X;
@@ -5119,12 +7282,12 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         if heights.len() != n {
             heights.clear();
             SelectObject(dc, s.fonts[6]);
-            for line in lines {
-                if line.text.is_empty() {
+            for line in &lines {
+                if line.is_empty() {
                     heights.push(22.);
                     continue;
                 }
-                let wide: Vec<u16> = line.text.encode_utf16().collect();
+                let wide: Vec<u16> = line.encode_utf16().collect();
                 let mut rect = Rect {
                     left: 0,
                     top: 0,
@@ -5149,8 +7312,9 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         tops.push(acc);
         acc += h + 12.;
     }
-    let sc = s.lyric_scroll;
-    let base = sc.max(0.);
+    let view_sc = s.lyric_view_scroll;
+    let active_sc = s.lyric_scroll;
+    let base = view_sc.max(0.);
     let i0 = (base.floor() as usize).min(n - 1);
     let frac = base - i0 as f64;
     let next = if i0 + 1 < n { tops[i0 + 1] } else { tops[i0] };
@@ -5171,19 +7335,20 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
     let mut hits = s.lyric_hits.borrow_mut();
     hits.clear();
     let t = s.clock.elapsed().as_secs_f64();
+    let base_alpha = 0.3 + 0.25 * s.lyric_follow_t;
     for (i, line) in lines.iter().enumerate() {
         let y = anchor + tops[i] - off;
         let h = heights[i];
         if y + h < top - 40. || y > bottom + 40. {
             continue;
         }
-        let emphasis = (1. - (i as f64 - sc).abs()).clamp(0., 1.);
+        let emphasis = (1. - (i as f64 - active_sc).abs()).clamp(0., 1.);
         let edge = ss((y + h - top) / 40.) * ss((bottom - y) / 36.);
-        let lo = o * (0.3 + 0.7 * emphasis) * edge;
+        let lo = o * (base_alpha + (1. - base_alpha) * emphasis) * edge;
         if lo <= 0.004 {
             continue;
         }
-        if line.text.is_empty() {
+        if line.is_empty() {
             // Instrumental break: three breathing dots.
             for k in 0..3 {
                 let pulse = 0.5 + 0.5 * (t * 3. - k as f64 * 0.6).sin();
@@ -5200,8 +7365,8 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
             }
         } else {
             SelectObject(dc, s.fonts[6]);
-            SetTextColor(dc, fade(WHITE, lo));
-            let wide: Vec<u16> = line.text.encode_utf16().collect();
+            SetTextColor(dc, WHITE);
+            let wide: Vec<u16> = line.encode_utf16().collect();
             let rect = Rect {
                 left: s.px(MEDIA_X + dx),
                 top: s.px(y + oy),
@@ -5209,13 +7374,97 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
                 bottom: s.px(y + h + oy + 4.),
             };
             GdiFlush();
-            cached_text(dc, s, &wide, rect, 0x10 | 0x800);
+            cached_text(dc, s, &wide, rect, 0x10 | 0x800, lo);
         }
-        if y + h > top && y < bottom {
+        if is_synced && y + h > top && y < bottom {
             hits.push((y.max(top), (y + h + 6.).min(bottom), i));
         }
     }
     SelectClipRgn(dc, null_mut());
+    if s.lyric_follow_t > 0.01 {
+        let (fx, fy, fw, fh) = s.lyric_follow_rect();
+        let bg = blend_color(
+            rgb(40, 40, 44),
+            rgb(58, 58, 62),
+            s.music_anim.follow_hover.clamp(0., 1.),
+        );
+        pill_alpha_opt(s, fx, fy, fw, fh, bg, o * s.lyric_follow_t * 0.92, dx);
+        text_opt(
+            dc,
+            s,
+            2,
+            "Follow",
+            WHITE,
+            fx,
+            fy,
+            fw,
+            fh,
+            true,
+            o * s.lyric_follow_t,
+            dx,
+        );
+    }
+}
+unsafe fn draw_calendar_month_grid(
+    dc: Handle,
+    s: &State,
+    now: &Time,
+    year: i32,
+    month: u32,
+    gx: f64,
+    col: f64,
+    dx: f64,
+    o: f64,
+) {
+    if o <= 0.005 {
+        return;
+    }
+    let days = tasks::days_in_month(year, month) as i32;
+    let first = tasks::first_weekday_of_month(year, month) as i32;
+    for day in 1..=days {
+        let cell = first + day - 1;
+        let (c, r) = ((cell % 7) as f64, (cell / 7) as f64);
+        let (x, y) = (gx + c * col, 84. + r * 22.);
+        let is_today =
+            day == now.day as i32 && month == now.month as u32 && year == now.year as i32;
+        let is_selected = day == s.calendar.selected_day as i32
+            && month == s.calendar.selected_month
+            && year == s.calendar.selected_year;
+        let has_event = s.calendar.month_has_schedule(year, month, day as u32);
+
+        if is_today {
+            pill_alpha_opt(s, x + col / 2. - 10., y, 20., 20., RED, o, dx);
+        } else if is_selected {
+            pill_alpha_opt(s, x + col / 2. - 10., y, 20., 20., rgb(54, 54, 62), o, dx);
+        }
+
+        let text_color = if is_today || is_selected {
+            WHITE
+        } else if c >= 5. {
+            TERTIARY
+        } else {
+            SECONDARY
+        };
+        text_opt(
+            dc,
+            s,
+            if is_today || is_selected { 3 } else { 2 },
+            &day.to_string(),
+            text_color,
+            x,
+            y,
+            col,
+            20.,
+            true,
+            o,
+            dx,
+        );
+
+        if has_event {
+            let dot_color = if is_today { WHITE } else { SECONDARY };
+            pill_alpha_opt(s, x + col / 2. - 1.5, y + 16., 3., 3., dot_color, o, dx);
+        }
+    }
 }
 // Interactive Calendar: Selected day & schedule CRUD on left, interactive month grid & navigation on right.
 unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
@@ -5288,23 +7537,24 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
 
     // The field: "Add an event" until clicked, then the title being typed.
     let (fx, fy, fw, fh) = (AGENDA_X, AGENDA_FIELD_Y, AGENDA_W, AGENDA_FIELD_H);
-    let bg = if s.hover == 5000 && !s.cal_editing {
-        rgb(36, 36, 38)
-    } else {
-        rgb(28, 28, 30)
-    };
-    round_opt(s, fx, fy, fw, fh, 10., bg, o, dx);
+    let bg = blend_color(
+        rgb(28, 28, 30),
+        rgb(38, 38, 42),
+        s.cal_anim.input_hover.clamp(0., 1.),
+    );
+    let inner_bg = blend_color(bg, rgb(30, 30, 32), c);
+    round_opt(s, fx, fy, fw, fh, 10., inner_bg, o, dx);
     if c > 0.001 {
         // The focus ring fades in as the composer opens.
-        round_opt(s, fx, fy, fw, fh, 10., BLUE, o * c, dx);
-        round_opt(
+        stroke_round_alpha_opt(
             s,
-            fx + 1.5,
-            fy + 1.5,
-            fw - 3.,
-            fh - 3.,
-            8.5,
-            rgb(30, 30, 32),
+            fx + 0.75,
+            fy + 0.75,
+            fw - 1.5,
+            fh - 1.5,
+            9.25,
+            1.5,
+            BLUE,
             o * c,
             dx,
         );
@@ -5340,13 +7590,16 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
     if oc > 0.005 {
         let ty = AGENDA_TIME_Y - (1. - c) * 30.;
         text_opt(dc, s, 3, "Time", TERTIARY, fx, ty, 36., 24., false, oc, dx);
-        for (code, x, label) in [(5004, fx + 38., "\u{2212}"), (5005, fx + 118., "+")] {
-            let bg = if s.hover == code {
-                rgb(52, 52, 56)
-            } else {
-                rgb(36, 36, 40)
-            };
-            pill_opt(s, x, ty, 26., 24., bg, oc, dx);
+        for (bi, (x, label)) in [(fx + 38., "\u{2212}"), (fx + 118., "+")]
+            .into_iter()
+            .enumerate()
+        {
+            let bg = blend_color(
+                rgb(36, 36, 40),
+                rgb(54, 54, 58),
+                s.cal_anim.btn_hover[bi].clamp(0., 1.),
+            );
+            pill_alpha_opt(s, x, ty, 26., 24., bg, oc, dx);
             text_opt(dc, s, 1, label, WHITE, x, ty - 1., 26., 24., true, oc, dx);
         }
         let time_label = s
@@ -5368,15 +7621,18 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
             dx,
         );
         let all_day = s.cal_time.is_none();
+        let all_day_h = s.cal_anim.btn_hover[2].clamp(0., 1.);
         let chip_bg = if all_day {
             rgb(64, 64, 70)
-        } else if s.hover == 5006 {
-            rgb(44, 44, 48)
         } else {
-            rgb(28, 28, 32)
+            blend_color(rgb(28, 28, 32), rgb(46, 46, 50), all_day_h)
         };
-        pill_opt(s, fx + 150., ty, 46., 24., chip_bg, oc, dx);
-        let chip_fg = if all_day { WHITE } else { SECONDARY };
+        pill_alpha_opt(s, fx + 150., ty, 46., 24., chip_bg, oc, dx);
+        let chip_fg = if all_day {
+            WHITE
+        } else {
+            blend_color(SECONDARY, WHITE, all_day_h * 0.85)
+        };
         text_opt(
             dc,
             s,
@@ -5393,22 +7649,24 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
 
         let by = AGENDA_BTN_Y - (1. - c) * 30.;
-        let cancel_bg = if s.hover == 5007 {
-            rgb(52, 52, 56)
-        } else {
-            rgb(36, 36, 40)
-        };
-        pill_opt(s, fx, by, 94., 26., cancel_bg, oc, dx);
+        let cancel_bg = blend_color(
+            rgb(36, 36, 40),
+            rgb(54, 54, 58),
+            s.cal_anim.btn_hover[3].clamp(0., 1.),
+        );
+        pill_alpha_opt(s, fx, by, 94., 26., cancel_bg, oc, dx);
         text_opt(dc, s, 1, "Cancel", WHITE, fx, by, 94., 26., true, oc, dx);
         let can_save = !tasks::split_leading_time(&s.cal_input).2.trim().is_empty();
         let save_bg = if !can_save {
             rgb(40, 40, 44)
-        } else if s.hover == 5008 {
-            rgb(232, 232, 237)
         } else {
-            WHITE
+            blend_color(
+                WHITE,
+                rgb(228, 228, 234),
+                s.cal_anim.btn_hover[4].clamp(0., 1.),
+            )
         };
-        pill_opt(s, fx + 102., by, 94., 26., save_bg, oc, dx);
+        pill_alpha_opt(s, fx + 102., by, 94., 26., save_bg, oc, dx);
         let save_label = if s.cal_editing_id.is_some() {
             "Save"
         } else {
@@ -5471,31 +7729,73 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
             );
         }
     } else {
-        for (i, item) in schedules.iter().skip(s.cal_scroll).take(5).enumerate() {
-            let idx = s.cal_scroll + i;
-            let appear = ((p - i as f64 * 0.12) / 0.55).clamp(0., 1.);
-            let ry = list_y + i as f64 * AGENDA_ROW_H + (1. - appear) * 6.;
-            let fits = if i < 2 { 1. } else { 1. - c };
-            let or = o * appear * fits;
-            if or < 0.01 || ry + AGENDA_ROW_H > CAL_H - 6. {
+        let (ox, oy) = s.offset();
+        let clip_top = list_y - 2.;
+        let clip_bot = CAL_H - 6.;
+        let r_ref = s.renderer.as_ref().unwrap();
+        IntersectClipRect(
+            dc,
+            s.px(fx - 2. + dx + ox),
+            s.px(clip_top + oy),
+            s.px(fx + fw + 2. + dx + ox),
+            s.px(clip_bot + oy),
+        );
+        r_ref.set_clip(
+            fx - 2. + dx + ox,
+            clip_top + oy,
+            fw + 4.,
+            (clip_bot - clip_top).max(0.),
+        );
+        if s.cal_anim.row_hover.a > 0.001 && s.cal_anim.row_hover.w > 0. {
+            round_alpha_opt(
+                s,
+                s.cal_anim.row_hover.x,
+                s.cal_anim.row_hover.y,
+                s.cal_anim.row_hover.w,
+                s.cal_anim.row_hover.h,
+                8.,
+                WHITE,
+                0.09 * s.cal_anim.row_hover.a.clamp(0., 1.) * o,
+                dx,
+            );
+        }
+        let sp = s.cal_anim.scroll_pos;
+        let vis_rows = 5. - 3. * c;
+        let max_vis_rows = vis_rows.ceil() as usize;
+        let first_idx = (sp.floor() as isize - 1).max(0) as usize;
+        let last_idx = ((sp.ceil() as usize) + max_vis_rows + 1).min(schedules.len());
+        let vis_bot = list_y + vis_rows * AGENDA_ROW_H;
+        for idx in first_idx..last_idx {
+            let item = &schedules[idx];
+            let slot = idx as f64 - sp;
+            let appear = ((p - slot.max(0.) * 0.12) / 0.55).clamp(0., 1.);
+            let ry = list_y + slot * AGENDA_ROW_H + (1. - appear) * 6.;
+            let top_fade =
+                ((ry - (list_y - AGENDA_ROW_H * 0.5)) / (AGENDA_ROW_H * 0.5)).clamp(0., 1.);
+            let bot_fade = ((vis_bot - ry) / AGENDA_ROW_H).clamp(0., 1.);
+            let or = o * appear * top_fade * bot_fade;
+            if or < 0.01 || ry + AGENDA_ROW_H <= clip_top || ry >= clip_bot {
                 continue;
             }
-            let row_hover = s.hover == 5200 + idx as i32;
-            let del_hover = s.hover == 5300 + idx as i32;
             let editing_this = s.cal_editing_id == Some(item.id);
-            if row_hover || del_hover || editing_this {
-                round_opt(
+            if editing_this {
+                round_alpha_opt(
                     s,
                     fx,
                     ry,
                     fw,
                     AGENDA_ROW_H - 2.,
                     8.,
-                    rgb(34, 34, 38),
+                    rgb(38, 38, 44),
                     or,
                     dx,
                 );
             }
+            let row_close_a = if s.cal_anim.row_hover.last == idx as i32 {
+                s.cal_anim.row_hover.a.clamp(0., 1.)
+            } else {
+                0.
+            };
             let time = if item.start_time.is_empty() {
                 "All day"
             } else {
@@ -5515,7 +7815,7 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 or,
                 dx,
             );
-            let title_w = if row_hover || del_hover {
+            let title_w = if row_close_a > 0.05 {
                 fw - 84.
             } else {
                 fw - 64.
@@ -5534,10 +7834,19 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 or,
                 dx,
             );
-            if row_hover || del_hover {
-                draw_close_button_opt(s, fx + fw - 12., ry + 13., del_hover, or, dx);
+            if row_close_a > 0.01 {
+                draw_close_button_t(
+                    s,
+                    fx + fw - 12.,
+                    ry + 13.,
+                    s.cal_anim.del_hover_t.clamp(0., 1.),
+                    or * row_close_a,
+                    dx,
+                );
             }
         }
+        r_ref.reset_clip();
+        SelectClipRgn(dc, null_mut());
         let hidden = schedules.len().saturating_sub(s.cal_scroll + rows);
         // Shown once the composer has settled, so it never sits on top of a sliding row.
         if hidden > 0 && (c < 0.02 || c > 0.98) {
@@ -5551,22 +7860,67 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
     round_opt(s, 222., 42., 1., 206., 0.5, rgb(40, 40, 44), o, dx);
 
     // 2. Right pane: Month Grid & Navigation (x: 230. .. 420.)
-    // Header navigation (y: 40. .. 62.)
-    let vm = (s.calendar.view_month as usize).clamp(1, 12);
-    let m_label = format!("{} {}", months[vm - 1], s.calendar.view_year);
-    text_opt(dc, s, 0, &m_label, WHITE, 258., 40., 132., 22., true, o, dx);
+    let (ox, oy) = s.offset();
+    let r_ref = s.renderer.as_ref().unwrap();
+    let (out_o, out_dx, in_o, in_dx) = cal_month_mix(s.cal_anim.month_t, s.cal_anim.month_dir);
 
-    let prev_hover = s.hover == 5001;
-    if prev_hover {
-        round_opt(s, 232., 40., 22., 22., 5., rgb(44, 44, 48), o, dx);
+    // Header navigation (y: 40. .. 62.) — clipped month label transitions directionally.
+    IntersectClipRect(
+        dc,
+        s.px(256. + dx + ox),
+        s.px(38. + oy),
+        s.px(392. + dx + ox),
+        s.px(64. + oy),
+    );
+    if out_o > 0.005 && s.cal_anim.from_month != (s.calendar.view_year, s.calendar.view_month) {
+        let (fy, fm) = s.cal_anim.from_month;
+        let old_label = format!("{} {}", months[(fm as usize).clamp(1, 12) - 1], fy);
+        text_opt(
+            dc,
+            s,
+            0,
+            &old_label,
+            WHITE,
+            258.,
+            40.,
+            132.,
+            22.,
+            true,
+            o * out_o,
+            dx + out_dx,
+        );
+    }
+    if in_o > 0.005 {
+        let vm = (s.calendar.view_month as usize).clamp(1, 12);
+        let m_label = format!("{} {}", months[vm - 1], s.calendar.view_year);
+        text_opt(
+            dc,
+            s,
+            0,
+            &m_label,
+            WHITE,
+            258.,
+            40.,
+            132.,
+            22.,
+            true,
+            o * in_o,
+            dx + in_dx,
+        );
+    }
+    SelectClipRgn(dc, null_mut());
+
+    let prev_h = s.cal_anim.nav_hover[0].clamp(0., 1.);
+    if prev_h > 0.005 {
+        round_alpha_opt(s, 232., 40., 22., 22., 5., WHITE, 0.13 * prev_h * o, dx);
     }
     text_opt(
         dc,
         s,
         0,
         "‹",
-        if prev_hover { WHITE } else { SECONDARY },
-        232.,
+        blend_color(SECONDARY, WHITE, prev_h),
+        232. - prev_h,
         38.,
         22.,
         22.,
@@ -5575,17 +7929,17 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
         dx,
     );
 
-    let next_hover = s.hover == 5002;
-    if next_hover {
-        round_opt(s, 394., 40., 22., 22., 5., rgb(44, 44, 48), o, dx);
+    let next_h = s.cal_anim.nav_hover[1].clamp(0., 1.);
+    if next_h > 0.005 {
+        round_alpha_opt(s, 394., 40., 22., 22., 5., WHITE, 0.13 * next_h * o, dx);
     }
     text_opt(
         dc,
         s,
         0,
         "›",
-        if next_hover { WHITE } else { SECONDARY },
-        394.,
+        blend_color(SECONDARY, WHITE, next_h),
+        394. + next_h,
         38.,
         22.,
         22.,
@@ -5614,74 +7968,66 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
     }
 
-    // Days grid (y: 84. .. 218.)
-    let days = tasks::days_in_month(s.calendar.view_year, s.calendar.view_month) as i32;
-    let first = tasks::first_weekday_of_month(s.calendar.view_year, s.calendar.view_month) as i32;
-    for day in 1..=days {
-        let cell = first + day - 1;
-        let (c, r) = ((cell % 7) as f64, (cell / 7) as f64);
-        let (x, y) = (gx + c * col, 84. + r * 22.);
-        let is_today = day == now.day as i32
-            && s.calendar.view_month == now.month as u32
-            && s.calendar.view_year == now.year as i32;
-        let is_selected = day == s.calendar.selected_day as i32
-            && s.calendar.view_month == s.calendar.selected_month
-            && s.calendar.view_year == s.calendar.selected_year;
-        let has_event =
-            s.calendar
-                .month_has_schedule(s.calendar.view_year, s.calendar.view_month, day as u32);
-        let is_cell_hover = s.hover == 5100 + day;
-
-        if is_today {
-            pill_opt(s, x + col / 2. - 10., y, 20., 20., RED, o, dx);
-        } else if is_selected {
-            pill_opt(s, x + col / 2. - 10., y, 20., 20., rgb(54, 54, 62), o, dx);
-        } else if is_cell_hover {
-            pill_opt(s, x + col / 2. - 10., y, 20., 20., rgb(34, 34, 38), o, dx);
-        }
-
-        let text_color = if is_today || is_selected {
-            WHITE
-        } else if c >= 5. {
-            TERTIARY
-        } else {
-            SECONDARY
-        };
-        text_opt(
+    // Days grid (y: 84. .. 218.) — dual-clipped GDI + GDI+ directional month transition.
+    IntersectClipRect(
+        dc,
+        s.px(226. + dx + ox),
+        s.px(80. + oy),
+        s.px(CAL_W - 14. + dx + ox),
+        s.px(222. + oy),
+    );
+    r_ref.set_clip(226. + dx + ox, 80. + oy, CAL_W - 14. - 226., 222. - 80.);
+    if s.cal_anim.day_hover.a > 0.001 && in_o > 0.005 {
+        pill_alpha_opt(
+            s,
+            s.cal_anim.day_hover.x,
+            s.cal_anim.day_hover.y,
+            20.,
+            20.,
+            WHITE,
+            0.13 * s.cal_anim.day_hover.a.clamp(0., 1.) * o * in_o,
+            dx + in_dx,
+        );
+    }
+    if out_o > 0.005 && s.cal_anim.from_month != (s.calendar.view_year, s.calendar.view_month) {
+        draw_calendar_month_grid(
             dc,
             s,
-            if is_today || is_selected { 3 } else { 2 },
-            &day.to_string(),
-            text_color,
-            x,
-            y,
+            &now,
+            s.cal_anim.from_month.0,
+            s.cal_anim.from_month.1,
+            gx,
             col,
-            20.,
-            true,
-            o,
-            dx,
+            dx + out_dx,
+            o * out_o,
         );
-
-        if has_event {
-            let dot_color = if is_today { WHITE } else { SECONDARY };
-            pill_opt(s, x + col / 2. - 1.5, y + 16., 3., 3., dot_color, o, dx);
-        }
     }
+    if in_o > 0.005 {
+        draw_calendar_month_grid(
+            dc,
+            s,
+            &now,
+            s.calendar.view_year,
+            s.calendar.view_month,
+            gx,
+            col,
+            dx + in_dx,
+            o * in_o,
+        );
+    }
+    r_ref.reset_clip();
+    SelectClipRgn(dc, null_mut());
 
     // "Today" button below calendar grid (y: 224. .. 246.)
-    let is_today_btn_hover = s.hover == 5003;
-    let today_btn_bg = if is_today_btn_hover {
-        rgb(44, 44, 48)
-    } else {
-        rgb(28, 28, 32)
-    };
+    let today_h = s.cal_anim.nav_hover[2].clamp(0., 1.);
+    let today_btn_bg = blend_color(rgb(28, 28, 32), rgb(48, 48, 54), today_h);
     pill_opt(s, 350., 224., 66., 22., today_btn_bg, o, dx);
     text_opt(
         dc,
         s,
         3,
         "Today",
-        if is_today_btn_hover { WHITE } else { SECONDARY },
+        blend_color(SECONDARY, WHITE, today_h),
         350.,
         224.,
         66.,
@@ -5710,16 +8056,13 @@ unsafe fn shelf_page(dc: Handle, s: &State, dx: f64, o: f64) {
     }
     if let Some(folder_idx) = s.active_folder {
         if folder_idx < s.shelf_items.len() && s.shelf_items[folder_idx].is_group() {
-            let bx = s.breadcrumb_x();
-            let bc_bg = if s.pressed == 120 {
-                Some(rgb(40, 40, 43))
-            } else if s.breadcrumb_hover {
-                Some(rgb(28, 28, 30))
-            } else {
-                None
-            };
-            if let Some(bg) = bc_bg {
-                pill_opt(s, bx, 10., 130., 24., bg, o, dx);
+            let ft = s.shelf_anim.folder_t.clamp(0., 1.);
+            let bx = s.breadcrumb_x() - (1. - ft) * 8.;
+            let bo = o * ft;
+            let bc_h = s.shelf_anim.breadcrumb_hover.clamp(0., 1.);
+            if bc_h > 0.005 {
+                let alpha = if s.pressed == 120 { 0.16 } else { 0.11 } * bc_h * bo;
+                pill_alpha_opt(s, bx, 10., 130., 24., WHITE, alpha, dx);
             }
             let label = format!("‹  Shelf  /  {}", s.shelf_items[folder_idx].name);
             text_opt(
@@ -5727,13 +8070,13 @@ unsafe fn shelf_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 s,
                 2,
                 &label,
-                if s.breadcrumb_hover { WHITE } else { SECONDARY },
+                blend_color(SECONDARY, WHITE, bc_h),
                 bx,
                 12.,
                 130.,
                 20.,
                 true,
-                o,
+                bo,
                 dx,
             );
         }
@@ -5741,45 +8084,21 @@ unsafe fn shelf_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let items = s.current_items();
     if items.is_empty() {
         let (zx, zy, zw, zh) = (24., CARD_Y, EXP_W - 48., EXP_H - 16. - CARD_Y);
-        let hover = s.add_button_hover;
-        round_opt(
-            s,
-            zx,
-            zy,
-            zw,
-            zh,
-            16.,
-            if hover {
-                rgb(78, 78, 84)
-            } else {
-                rgb(46, 46, 50)
-            },
-            o,
-            dx,
-        );
-        round_opt(
-            s,
-            zx + 1.,
-            zy + 1.,
-            zw - 2.,
-            zh - 2.,
-            15.,
-            if hover && s.pressed == 200 {
-                rgb(24, 24, 26)
-            } else if hover {
-                rgb(16, 16, 18)
-            } else {
-                rgb(8, 8, 9)
-            },
-            o,
-            dx,
-        );
+        let dh = s.shelf_anim.drop_hover.clamp(0., 1.);
+        let border = blend_color(rgb(46, 46, 50), rgb(82, 82, 88), dh);
+        let fill = if s.pressed == 200 && dh > 0.1 {
+            rgb(24, 24, 26)
+        } else {
+            blend_color(rgb(8, 8, 9), rgb(18, 18, 22), dh)
+        };
+        round_opt(s, zx, zy, zw, zh, 16., border, o, dx);
+        round_opt(s, zx + 1., zy + 1., zw - 2., zh - 2., 15., fill, o, dx);
         icon_opt(
             s,
             4,
             EXP_W / 2. - 12.,
-            zy + 30.,
-            if hover { WHITE } else { SECONDARY },
+            zy + 30. - dh * 1.5,
+            blend_color(SECONDARY, WHITE, dh),
             o,
             dx,
         );
@@ -5818,58 +8137,96 @@ unsafe fn shelf_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let start_x = if count <= 4 {
         (EXP_W - total_w) / 2.
     } else {
-        24. - s.shelf_scroll
+        24. - s.shelf_anim.scroll_pos
     };
+    let ft = s.shelf_anim.folder_t.clamp(0., 1.);
+    let folder_o = o * (0.35 + 0.65 * ft);
+    let folder_dy = (1. - ft) * 6.;
+    let (ox, oy) = s.offset();
+    let r_ref = s.renderer.as_ref().unwrap();
+    if count > 4 {
+        IntersectClipRect(
+            dc,
+            s.px(16. + dx + ox),
+            s.px(CARD_Y - 6. + oy),
+            s.px(EXP_W - 16. + dx + ox),
+            s.px(CARD_Y + CARD_H + 10. + oy),
+        );
+        r_ref.set_clip(16. + dx + ox, CARD_Y - 6. + oy, EXP_W - 32., CARD_H + 16.);
+    }
+    if !s.is_dragging && s.shelf_anim.card_hover.a > 0.001 && s.shelf_anim.card_hover.w > 0. {
+        round_alpha_opt(
+            s,
+            s.shelf_anim.card_hover.x,
+            s.shelf_anim.card_hover.y + folder_dy,
+            s.shelf_anim.card_hover.w,
+            s.shelf_anim.card_hover.h,
+            14.,
+            WHITE,
+            0.10 * s.shelf_anim.card_hover.a.clamp(0., 1.) * folder_o,
+            dx,
+        );
+    }
     for (idx, item) in items.iter().enumerate() {
         let card_x = start_x + idx as f64 * (CARD_W + CARD_GAP);
-        let card_y = CARD_Y;
+        let card_y = CARD_Y + folder_dy;
         if card_x + CARD_W < 0. || card_x > EXP_W {
             continue;
         }
+        let edge_fade = if count > 4 {
+            let left_f = ((card_x - 2.) / 22.).clamp(0., 1.);
+            let right_f = ((EXP_W - 2. - (card_x + CARD_W)) / 22.).clamp(0., 1.);
+            left_f * right_f
+        } else {
+            1.
+        };
         let is_drag_source =
             s.is_dragging && s.drag_source == Some(idx) && s.active_folder.is_none();
-        let co = if is_drag_source { o * 0.3 } else { o };
+        let co = if is_drag_source {
+            folder_o * 0.3 * edge_fade
+        } else {
+            folder_o * edge_fade
+        };
+        if co <= 0.005 {
+            continue;
+        }
         let is_drop_target = s.active_folder.is_none()
             && (s.drag_target == Some(idx) || s.ole_drag_target == Some(idx));
-        let is_hover = s.shelf_hover == idx as i32 && !s.is_dragging;
-        let is_rem_hover = s.shelf_remove_hover == idx as i32 && !s.is_dragging;
         if is_drop_target {
-            round_opt(s, card_x, card_y, CARD_W, CARD_H, 14., BLUE, co, dx);
-            round_opt(
+            round_alpha_opt(s, card_x, card_y, CARD_W, CARD_H, 14., BLUE, 0.22 * co, dx);
+            stroke_round_alpha_opt(
                 s,
-                card_x + 2.,
-                card_y + 2.,
-                CARD_W - 4.,
-                CARD_H - 4.,
-                12.,
-                blend_color(0, BLUE, 0.22),
-                co,
-                dx,
-            );
-        } else if is_hover || is_rem_hover {
-            round_opt(
-                s,
-                card_x,
-                card_y,
-                CARD_W,
-                CARD_H,
-                14.,
-                rgb(30, 30, 32),
+                card_x + 1.,
+                card_y + 1.,
+                CARD_W - 2.,
+                CARD_H - 2.,
+                13.,
+                2.,
+                BLUE,
                 co,
                 dx,
             );
         }
         shelf_tile(dc, s, item, card_x, card_y, co, dx);
-        if !s.is_dragging && (is_hover || is_rem_hover) {
-            draw_close_button_opt(
+        let close_a = if !s.is_dragging && s.shelf_anim.card_hover.last == idx as i32 {
+            s.shelf_anim.card_hover.a.clamp(0., 1.)
+        } else {
+            0.
+        };
+        if close_a > 0.01 {
+            draw_close_button_t(
                 s,
                 card_x + CLOSE_DX,
                 card_y + CLOSE_DY,
-                is_rem_hover,
-                co,
+                s.shelf_anim.rem_hover_t.clamp(0., 1.),
+                co * close_a,
                 dx,
             );
         }
+    }
+    if count > 4 {
+        r_ref.reset_clip();
+        SelectClipRgn(dc, null_mut());
     }
     if s.is_dragging && s.active_folder.is_none() {
         if let Some(src_idx) = s.drag_source {
@@ -5904,20 +8261,26 @@ unsafe fn ring_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     GdiFlush();
-    s.renderer.as_ref().unwrap().ring(
-        cx + dx + extra_dx,
-        cy + dy,
-        r,
-        w,
-        start,
-        sweep,
-        fade(color, opacity),
-    );
+    let r_ref = s.renderer.as_ref().unwrap();
+    if opacity >= 0.999 {
+        r_ref.ring(cx + dx + extra_dx, cy + dy, r, w, start, sweep, color);
+    } else {
+        r_ref.ring_alpha(
+            cx + dx + extra_dx,
+            cy + dy,
+            r,
+            w,
+            start,
+            sweep,
+            color,
+            opacity,
+        );
+    }
 }
 unsafe fn text_width(dc: Handle, s: &State, font: usize, label: &str) -> f64 {
     SelectObject(dc, s.fonts[font]);
@@ -5938,11 +8301,11 @@ unsafe fn collapsed_text(
     align: u32,
     opacity: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     SelectObject(dc, s.fonts[font]);
-    SetTextColor(dc, fade(color, opacity));
+    SetTextColor(dc, color);
     let rect = Rect {
         left: s.px(x),
         top: 0,
@@ -5953,30 +8316,31 @@ unsafe fn collapsed_text(
     buffer.clear();
     buffer.extend(label.encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8824 | align);
+    cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 /// One lyric line centered in the collapsed notch, offset vertically by `dy`; an empty line shows three dots.
 unsafe fn collapsed_line(dc: Handle, s: &State, text: &str, x: f64, w: f64, dy: f64, opacity: f64) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     if text.is_empty() {
         GdiFlush();
         let r = s.renderer.as_ref().unwrap();
         for k in 0..3 {
-            r.round(
+            r.round_alpha(
                 x + w / 2. - 12. + k as f64 * 9.,
                 COL_H / 2. - 3. + dy,
                 6.,
                 6.,
                 3.,
-                fade(WHITE, opacity * 0.8),
+                WHITE,
+                opacity * 0.8,
             );
         }
         return;
     }
     SelectObject(dc, s.fonts[7]);
-    SetTextColor(dc, fade(WHITE, opacity));
+    SetTextColor(dc, WHITE);
     let rect = Rect {
         left: s.px(x),
         top: s.px(dy),
@@ -5987,7 +8351,7 @@ unsafe fn collapsed_line(dc: Handle, s: &State, text: &str, x: f64, w: f64, dy: 
     buffer.clear();
     buffer.extend(text.encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8825);
+    cached_text(dc, s, &buffer, rect, 0x8825, opacity);
 }
 fn mmss(secs: f64) -> String {
     let t = secs.ceil().max(0.) as i64;
@@ -6090,15 +8454,25 @@ unsafe fn input_text(
                 dx,
             );
         } else {
+            let (start, end, prefix_w) =
+                todo_input::Editor::visible_range(text, scroll, total, tw, |prefix| {
+                    text_width(dc, s, font, prefix)
+                });
+            let slice = &text[start..end];
+            let slice_w = if start == 0 && end == text.len() {
+                total
+            } else {
+                text_width(dc, s, font, slice)
+            };
             text_opt(
                 dc,
                 s,
                 font,
-                text,
+                slice,
                 WHITE,
-                tx - scroll,
+                tx - scroll + prefix_w,
                 fy,
-                total + 4.,
+                slice_w + 4.,
                 fh,
                 false,
                 o,
@@ -6123,37 +8497,29 @@ unsafe fn input_text(
 }
 unsafe fn todo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let (fx, fy, fw, fh) = (24., 44., TODO_W - 48., 30.);
-    if s.todo_editing {
-        round_opt(s, fx, fy, fw, fh, 10., BLUE, o, dx);
-        round_opt(
+    let ft = s.todo_anim.focus_t.clamp(0., 1.);
+    let bg = blend_color(
+        rgb(28, 28, 30),
+        rgb(38, 38, 42),
+        s.todo_anim.input_hover.clamp(0., 1.),
+    );
+    let inner_bg = blend_color(bg, rgb(30, 30, 32), ft);
+    round_opt(s, fx, fy, fw, fh, 10., inner_bg, o, dx);
+    if ft > 0.001 {
+        stroke_round_alpha_opt(
             s,
-            fx + 1.5,
-            fy + 1.5,
-            fw - 3.,
-            fh - 3.,
-            8.5,
-            rgb(30, 30, 32),
-            o,
-            dx,
-        );
-    } else {
-        round_opt(
-            s,
-            fx,
-            fy,
-            fw,
-            fh,
-            10.,
-            if s.hover == 1000 {
-                rgb(36, 36, 38)
-            } else {
-                rgb(28, 28, 30)
-            },
-            o,
+            fx + 0.75,
+            fy + 0.75,
+            fw - 1.5,
+            fh - 1.5,
+            9.25,
+            1.5,
+            BLUE,
+            o * ft,
             dx,
         );
     }
-    let plus = if s.todo_editing { BLUE } else { TERTIARY };
+    let plus = blend_color(TERTIARY, BLUE, ft);
     round_opt(s, fx + 10., fy + 14., 10., 2., 1., plus, o, dx);
     round_opt(s, fx + 14., fy + 10., 2., 10., 1., plus, o, dx);
     let (tx, tw) = (fx + 28., fw - 40.);
@@ -6204,41 +8570,62 @@ unsafe fn todo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
         return;
     }
-    let hovered = if (2000..4000).contains(&s.hover) {
-        Some(((s.hover - 2000) % 1000) as usize)
-    } else {
-        None
-    };
-    for k in 0..TODO_ROWS {
-        let i = s.todo_scroll + k;
-        if i >= n {
-            break;
-        }
+    let (ox, oy) = s.offset();
+    let list_top = ROW_Y0;
+    let list_bot = ROW_Y0 + TODO_ROWS as f64 * ROW_H;
+    let r_ref = s.renderer.as_ref().unwrap();
+    IntersectClipRect(
+        dc,
+        s.px(16. + dx + ox),
+        s.px(list_top - 2. + oy),
+        s.px(TODO_W - 16. + dx + ox),
+        s.px(list_bot + 2. + oy),
+    );
+    r_ref.set_clip(
+        16. + dx + ox,
+        list_top - 2. + oy,
+        TODO_W - 32.,
+        list_bot - list_top + 4.,
+    );
+    if s.todo_anim.row_hover.a > 0.001 && s.todo_anim.row_hover.w > 0. {
+        round_alpha_opt(
+            s,
+            s.todo_anim.row_hover.x,
+            s.todo_anim.row_hover.y,
+            s.todo_anim.row_hover.w,
+            s.todo_anim.row_hover.h,
+            8.,
+            WHITE,
+            0.09 * s.todo_anim.row_hover.a.clamp(0., 1.) * o,
+            dx,
+        );
+    }
+    let sp = s.todo_anim.scroll_pos;
+    let first_idx = (sp.floor() as isize - 1).max(0) as usize;
+    let last_idx = ((sp.ceil() as usize) + TODO_ROWS + 1).min(n);
+    for i in first_idx..last_idx {
         let todo = &s.todos[i];
-        let y = ROW_Y0 + k as f64 * ROW_H;
+        let y = ROW_Y0 + (i as f64 - sp) * ROW_H;
         let cy = y + ROW_H / 2.;
-        let hot = hovered == Some(i);
-        if hot {
-            round_opt(s, 18., y, TODO_W - 36., ROW_H, 8., rgb(24, 24, 26), o, dx);
+        let top_fade = ((y - (list_top - ROW_H * 0.5)) / (ROW_H * 0.5)).clamp(0., 1.);
+        let bot_fade = ((list_bot - y) / ROW_H).clamp(0., 1.);
+        let ro = o * top_fade * bot_fade;
+        if ro <= 0.005 || y + ROW_H <= list_top - 2. || y >= list_bot + 2. {
+            continue;
         }
-        if todo.done {
-            pill_opt(s, 27., cy - 9., 18., 18., BLUE, o, dx);
-            polygon_opt(
-                s,
-                [
-                    (31.4, cy + 0.2),
-                    (34.4, cy + 3.4),
-                    (40.8, cy - 3.),
-                    (39.5, cy - 4.3),
-                    (34.4, cy + 0.8),
-                    (32.7, cy - 1.1),
-                ],
-                WHITE,
-                o,
-                dx,
-            );
+        let close_a = if s.todo_anim.row_hover.last == i as i32 {
+            s.todo_anim.row_hover.a.clamp(0., 1.)
         } else {
-            ring_opt(
+            0.
+        };
+        let chk_t = s
+            .todo_anim
+            .checks
+            .get(i)
+            .map(|&(t, _)| t.clamp(0., 1.))
+            .unwrap_or(if todo.done { 1. } else { 0. });
+        if chk_t < 0.995 {
+            ring_alpha_opt(
                 s,
                 36.,
                 cy,
@@ -6246,33 +8633,64 @@ unsafe fn todo_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 1.6,
                 0.,
                 360.,
-                if hot { SECONDARY } else { rgb(92, 92, 96) },
-                o,
+                blend_color(rgb(92, 92, 96), SECONDARY, close_a),
+                ro * (1. - chk_t),
                 dx,
             );
+        }
+        if chk_t > 0.005 {
+            let d = 12. + 6. * chk_t;
+            pill_alpha_opt(s, 36. - d / 2., cy - d / 2., d, d, BLUE, ro * chk_t, dx);
+            let check_o = ((chk_t - 0.35) / 0.65).clamp(0., 1.);
+            if check_o > 0.005 {
+                polygon_alpha_opt(
+                    s,
+                    [
+                        (31.4, cy + 0.2),
+                        (34.4, cy + 3.4),
+                        (40.8, cy - 3.),
+                        (39.5, cy - 4.3),
+                        (34.4, cy + 0.8),
+                        (32.7, cy - 1.1),
+                    ],
+                    WHITE,
+                    ro * check_o,
+                    dx,
+                );
+            }
         }
         text_opt(
             dc,
             s,
             1,
             &todo.text,
-            if todo.done { TERTIARY } else { WHITE },
+            blend_color(WHITE, TERTIARY, chk_t),
             54.,
             y,
             TODO_W - 106.,
             ROW_H,
             false,
-            o,
+            ro,
             dx,
         );
-        if hot {
-            draw_close_button_opt(s, 400., cy, s.hover == 3000 + i as i32, o, dx);
+        if close_a > 0.01 {
+            draw_close_button_t(
+                s,
+                400.,
+                cy,
+                s.todo_anim.del_hover_t.clamp(0., 1.),
+                ro * close_a,
+                dx,
+            );
         }
     }
+    r_ref.reset_clip();
+    SelectClipRgn(dc, null_mut());
     if n > TODO_ROWS {
         let track = ROW_H * TODO_ROWS as f64;
         let h = (track * TODO_ROWS as f64 / n as f64).max(14.);
-        let y = ROW_Y0 + (track - h) * (s.todo_scroll as f64 / (n - TODO_ROWS) as f64);
+        let ratio = (s.todo_anim.scroll_pos / (n - TODO_ROWS) as f64).clamp(0., 1.);
+        let y = ROW_Y0 + (track - h) * ratio;
         pill_opt(s, TODO_W - 14., y, 3., h, rgb(72, 72, 76), o, dx);
     }
 }
@@ -6735,6 +9153,20 @@ unsafe fn draw_quick_icon(s: &State, command: &str, x: f64, y: f64, opacity: f64
         }
     });
 }
+/// Non-overlapping fade and subtle vertical slide for the Quick Access grid <-> "+ Add" composer transition.
+/// Returns `(grid_opacity, grid_dy, form_opacity, form_dy)` for `t` in `0.0..=1.0`.
+fn quick_add_mix(t: f64) -> (f64, f64, f64, f64) {
+    let t = t.clamp(0., 1.);
+    let ss = |a: f64, b: f64, x: f64| {
+        let k = ((x - a) / (b - a)).clamp(0., 1.);
+        k * k * (3. - 2. * k)
+    };
+    let grid_o = 1. - ss(0., 0.38, t);
+    let grid_dy = 10. * t;
+    let form_o = ss(0.32, 1., t);
+    let form_dy = 12. * (1. - t);
+    (grid_o, grid_dy, form_o, form_dy)
+}
 unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     if o <= 0.001 {
         return;
@@ -6742,35 +9174,26 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let (sx, sy, sw, sh) = (24., 44., QUICK_W - 48. - 72., 30.);
     let (bx, by, bw, bh) = (QUICK_W - 24. - 64., 44., 64., 30.);
 
-    // Search bar background
-    if s.quick_editing {
-        round_opt(s, sx, sy, sw, sh, 10., BLUE, o, dx);
-        round_opt(
+    // Search bar background (smooth hover + blue focus ring fade)
+    let qft = s.quick_anim.focus_t.clamp(0., 1.);
+    let search_bg = blend_color(
+        rgb(28, 28, 30),
+        rgb(38, 38, 42),
+        s.quick_anim.search_hover.clamp(0., 1.),
+    );
+    let search_inner_bg = blend_color(search_bg, rgb(30, 30, 32), qft);
+    round_opt(s, sx, sy, sw, sh, 10., search_inner_bg, o, dx);
+    if qft > 0.001 {
+        stroke_round_alpha_opt(
             s,
-            sx + 1.5,
-            sy + 1.5,
-            sw - 3.,
-            sh - 3.,
-            8.5,
-            rgb(30, 30, 32),
-            o,
-            dx,
-        );
-    } else {
-        let hover = s.hover == 6000;
-        round_opt(
-            s,
-            sx,
-            sy,
-            sw,
-            sh,
-            10.,
-            if hover {
-                rgb(36, 36, 38)
-            } else {
-                rgb(28, 28, 30)
-            },
-            o,
+            sx + 0.75,
+            sy + 0.75,
+            sw - 1.5,
+            sh - 1.5,
+            9.25,
+            1.5,
+            BLUE,
+            o * qft,
             dx,
         );
     }
@@ -6781,7 +9204,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         12,
         sx + 8.,
         sy + 6.,
-        if s.quick_editing { BLUE } else { TERTIARY },
+        blend_color(TERTIARY, BLUE, qft),
         o,
         dx,
     );
@@ -6805,18 +9228,14 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     );
     if !s.quick_input.is_empty() {
         // Clear 'x' button inside search bar
-        let clr_hover = s.hover == 6001;
+        let clr_h = s.quick_anim.clr_hover.clamp(0., 1.);
         pill_opt(
             s,
             sx + sw - 22.,
             sy + 7.,
             16.,
             16.,
-            if clr_hover {
-                rgb(54, 54, 58)
-            } else {
-                rgb(40, 40, 43)
-            },
+            blend_color(rgb(40, 40, 43), rgb(56, 56, 62), clr_h),
             o,
             dx,
         );
@@ -6825,7 +9244,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             s,
             3,
             "x",
-            if clr_hover { WHITE } else { SECONDARY },
+            blend_color(SECONDARY, WHITE, clr_h),
             sx + sw - 22.,
             sy + 6.,
             16.,
@@ -6836,47 +9255,305 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
     }
 
-    // "+ Add" or "Cancel" button
-    let add_hover = s.hover == 6002;
-    let add_bg = if s.quick_add_mode {
-        if add_hover {
-            rgb(54, 54, 58)
-        } else {
-            rgb(40, 40, 43)
-        }
-    } else if add_hover {
-        rgb(20, 100, 220)
-    } else {
-        rgb(10, 132, 255)
-    };
+    // "+ Add" or "Cancel" button (smooth color blend, hover, and midpoint label crossfade)
+    let add_t = s.quick_add_t.clamp(0., 1.);
+    let (grid_o, grid_dy, form_o, form_dy) = quick_add_mix(add_t);
+    let add_h = s.quick_anim.add_hover.clamp(0., 1.);
+    let add_blue = blend_color(rgb(10, 132, 255), rgb(24, 108, 224), add_h);
+    let add_grey = blend_color(rgb(40, 40, 43), rgb(56, 56, 62), add_h);
+    let add_bg = blend_color(add_blue, add_grey, add_t);
     pill_opt(s, bx, by, bw, bh, add_bg, o, dx);
-    let add_label = if s.quick_add_mode { "Cancel" } else { "+ Add" };
-    text_opt(
-        dc,
-        s,
-        7,
-        add_label,
-        WHITE,
-        bx,
-        by + 1.,
-        bw,
-        bh - 2.,
-        true,
-        o,
-        dx,
-    );
+    let add_label = if add_t >= 0.5 { "Cancel" } else { "+ Add" };
+    let label_o = o * ((add_t - 0.5).abs() * 2.).clamp(0., 1.);
+    if label_o > 0.005 {
+        text_opt(
+            dc,
+            s,
+            7,
+            add_label,
+            WHITE,
+            bx,
+            by + 1.,
+            bw,
+            bh - 2.,
+            true,
+            label_o,
+            dx,
+        );
+    }
 
-    // If in Add Mode: show composer
-    if s.quick_add_mode {
+    // Grid of Quick Access Apps (fades out early while drifting gently down)
+    let go = o * grid_o;
+    if go > 0.005 {
+        let filtered = tasks::filter_quick_items(&s.quick_items, &s.quick_input);
+        if filtered.is_empty() {
+            round_opt(
+                s,
+                24.,
+                86. + grid_dy,
+                QUICK_W - 48.,
+                110.,
+                12.,
+                rgb(28, 28, 30),
+                go,
+                dx,
+            );
+            text_opt(
+                dc,
+                s,
+                0,
+                "No matching app found",
+                SECONDARY,
+                24.,
+                108. + grid_dy,
+                QUICK_W - 48.,
+                24.,
+                true,
+                go,
+                dx,
+            );
+            let run_hint = format!(
+                "Press Enter or click here to run \"{}\"",
+                s.quick_input.trim()
+            );
+            let run_h = s.quick_anim.run_hover.clamp(0., 1.);
+            if run_h > 0.005 {
+                pill_alpha_opt(
+                    s,
+                    44.,
+                    144. + grid_dy,
+                    QUICK_W - 88.,
+                    32.,
+                    WHITE,
+                    0.10 * run_h * go,
+                    dx,
+                );
+            }
+            text_opt(
+                dc,
+                s,
+                2,
+                &run_hint,
+                blend_color(TERTIARY, BLUE, run_h),
+                44.,
+                146. + grid_dy,
+                QUICK_W - 88.,
+                28.,
+                true,
+                go,
+                dx,
+            );
+        } else {
+            let start_idx = s.quick_scroll * 2;
+            let scroll_offset_y = s.quick_scroll_pos * QUICK_ROW_STEP;
+            let unfiltered = s.quick_input.trim().is_empty();
+            let dragged = s.quick_drag.filter(|d| d.active).map(|d| d.idx);
+            let top_card = dragged.or(s.quick_settling);
+            if unfiltered && dragged.is_some() {
+                if let Some(slot) = s.quick_drag_hover {
+                    if slot >= start_idx && slot < start_idx + 6 {
+                        let (tx, gy) = quick_card_pos(slot);
+                        let ty = gy - scroll_offset_y + grid_dy;
+                        round_opt(
+                            s,
+                            tx,
+                            ty,
+                            QUICK_CARD_W,
+                            QUICK_CARD_H,
+                            10.,
+                            rgb(22, 22, 24),
+                            go * s.quick_drag_lift,
+                            dx,
+                        );
+                    }
+                }
+            }
+            let total_rows = filtered.len().div_ceil(2);
+            let first_row = (s.quick_scroll_pos.floor() as isize - 1).max(0) as usize;
+            let last_row = (s.quick_scroll_pos.ceil() as usize + QUICK_ROWS).min(total_rows);
+            let vis_start = (first_row * 2).min(filtered.len());
+            let vis_end = (last_row * 2).min(filtered.len());
+            let mut order: Vec<usize> = (vis_start..vis_end).collect();
+            if let Some(tc) = top_card {
+                if tc < filtered.len() && !order.contains(&tc) {
+                    order.push(tc);
+                }
+            }
+            order.sort_by_key(|idx| Some(*idx) == top_card);
+            let bottom_row_y = QUICK_Y0 + (QUICK_ROWS - 1) as f64 * QUICK_ROW_STEP;
+            let bottom_clip_y = QUICK_H - QUICK_CARD_H;
+            let drag_busy = dragged.is_some() || s.quick_settling.is_some();
+            if !drag_busy {
+                for &item_idx in &order {
+                    let (cx, gy) = if unfiltered && item_idx < s.quick_motion.len() {
+                        (s.quick_motion[item_idx].x, s.quick_motion[item_idx].y)
+                    } else {
+                        quick_card_pos(item_idx)
+                    };
+                    let cy = gy - scroll_offset_y;
+                    let draw_y = cy + grid_dy;
+                    let edge_fade = quick_card_edge_fade(cy, bottom_row_y, bottom_clip_y, false);
+                    let card_o = go * edge_fade;
+                    if card_o <= 0.001 {
+                        continue;
+                    }
+                    round_opt(
+                        s,
+                        cx,
+                        draw_y,
+                        QUICK_CARD_W,
+                        QUICK_CARD_H,
+                        10.,
+                        rgb(28, 28, 30),
+                        card_o,
+                        dx,
+                    );
+                }
+                let ch = &s.quick_anim.card_hover;
+                if ch.a > 0.001 && ch.w > 0. {
+                    let ch_edge = quick_card_edge_fade(ch.y, bottom_row_y, bottom_clip_y, false);
+                    let ha = 0.075 * ch.a.clamp(0., 1.) * ch_edge * go;
+                    if ha > 0.001 {
+                        round_alpha_opt(s, ch.x, ch.y + grid_dy, ch.w, ch.h, 10., WHITE, ha, dx);
+                    }
+                }
+            }
+            for item_idx in order {
+                let (cx, gy) = if unfiltered && item_idx < s.quick_motion.len() {
+                    (s.quick_motion[item_idx].x, s.quick_motion[item_idx].y)
+                } else {
+                    quick_card_pos(item_idx)
+                };
+                let cy = gy - scroll_offset_y;
+                let draw_y = cy + grid_dy;
+                let card_hover_a = if !drag_busy && s.quick_anim.card_hover.last == item_idx as i32
+                {
+                    s.quick_anim.card_hover.a.clamp(0., 1.)
+                } else {
+                    0.
+                };
+                let lifted = Some(item_idx) == top_card && s.quick_drag_lift > 0.01;
+                let actively_dragged = dragged == Some(item_idx) && s.quick_drag_lift > 0.01;
+                let edge_fade =
+                    quick_card_edge_fade(cy, bottom_row_y, bottom_clip_y, actively_dragged);
+                let card_o = go * edge_fade;
+                if card_o <= 0.001 {
+                    continue;
+                }
+                if drag_busy {
+                    if lifted {
+                        round_opt(
+                            s,
+                            cx,
+                            draw_y + 3. * s.quick_drag_lift,
+                            QUICK_CARD_W,
+                            QUICK_CARD_H,
+                            10.,
+                            rgb(0, 0, 0),
+                            card_o * 0.42 * s.quick_drag_lift,
+                            dx,
+                        );
+                    }
+                    let bg = if lifted {
+                        blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift)
+                    } else {
+                        rgb(28, 28, 30)
+                    };
+                    round_opt(
+                        s,
+                        cx,
+                        draw_y,
+                        QUICK_CARD_W,
+                        QUICK_CARD_H,
+                        10.,
+                        bg,
+                        card_o,
+                        dx,
+                    );
+                }
+
+                draw_quick_icon(
+                    s,
+                    &filtered[item_idx].command,
+                    cx + 7.,
+                    draw_y + 7.,
+                    card_o,
+                    dx,
+                );
+                let text_w = if card_hover_a > 0.05 {
+                    QUICK_CARD_W - 74.
+                } else {
+                    QUICK_CARD_W - 52.
+                };
+                text_opt(
+                    dc,
+                    s,
+                    7,
+                    &filtered[item_idx].name,
+                    WHITE,
+                    cx + 44.,
+                    draw_y + 13.,
+                    text_w,
+                    18.,
+                    false,
+                    card_o,
+                    dx,
+                );
+                if card_hover_a > 0.01 {
+                    let del_bg = blend_color(
+                        rgb(44, 44, 48),
+                        rgb(255, 69, 58),
+                        s.quick_anim.del_hover_t.clamp(0., 1.),
+                    );
+                    pill_alpha_opt(
+                        s,
+                        cx + QUICK_CARD_W - 24.,
+                        draw_y + 14.,
+                        16.,
+                        16.,
+                        del_bg,
+                        card_o * card_hover_a,
+                        dx,
+                    );
+                    text_opt(
+                        dc,
+                        s,
+                        3,
+                        "x",
+                        WHITE,
+                        cx + QUICK_CARD_W - 24.,
+                        draw_y + 13.,
+                        16.,
+                        16.,
+                        true,
+                        card_o * card_hover_a,
+                        dx,
+                    );
+                }
+            }
+            if total_rows > QUICK_ROWS {
+                let track = QUICK_ROW_STEP * QUICK_ROWS as f64 - QUICK_CARD_GAP_Y;
+                let h = (track * QUICK_ROWS as f64 / total_rows as f64).max(14.);
+                let scroll_ratio =
+                    (s.quick_scroll_pos / (total_rows - QUICK_ROWS) as f64).clamp(0., 1.);
+                let y = QUICK_Y0 + (track - h) * scroll_ratio + grid_dy;
+                pill_opt(s, QUICK_W - 12., y, 3., h, rgb(72, 72, 76), go, dx);
+            }
+        }
+    }
+
+    // Add Shortcut composer (fades in after grid clears while gliding gently upward)
+    let fo = o * form_o;
+    if fo > 0.005 {
         round_opt(
             s,
             24.,
-            86.,
+            86. + form_dy,
             QUICK_W - 48.,
             150.,
             12.,
             rgb(28, 28, 30),
-            o,
+            fo,
             dx,
         );
         text_opt(
@@ -6886,126 +9563,109 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             "Add Shortcut",
             WHITE,
             36.,
-            94.,
+            94. + form_dy,
             200.,
             20.,
             false,
-            o,
+            fo,
             dx,
         );
 
-        // Field 0: App Name
+        // Field 0: App Name & Field 1: Command / Path (gliding focus ring + smooth field hover)
         let n_sel = s.quick_add_field == 0;
-        let n_hover = s.hover == 6010;
-        if n_sel {
-            round_opt(s, 36., 122., QUICK_W - 72., 28., 8., BLUE, o, dx);
-            round_opt(
-                s,
-                37.5,
-                123.5,
-                QUICK_W - 75.,
-                25.,
-                6.5,
-                rgb(36, 36, 40),
-                o,
-                dx,
-            );
-        } else {
-            round_opt(
-                s,
-                36.,
-                122.,
-                QUICK_W - 72.,
-                28.,
-                8.,
-                if n_hover {
-                    rgb(44, 44, 48)
-                } else {
-                    rgb(36, 36, 40)
-                },
-                o,
-                dx,
-            );
-        }
+        let c_sel = s.quick_add_field == 1;
+        let n_bg = blend_color(
+            rgb(36, 36, 40),
+            rgb(46, 46, 52),
+            s.quick_anim.form_field_hover[0].clamp(0., 1.),
+        );
+        let c_bg = blend_color(
+            rgb(36, 36, 40),
+            rgb(46, 46, 52),
+            s.quick_anim.form_field_hover[1].clamp(0., 1.),
+        );
+        round_opt(s, 36., 122. + form_dy, QUICK_W - 72., 28., 8., n_bg, fo, dx);
+        round_opt(s, 36., 158. + form_dy, QUICK_W - 72., 28., 8., c_bg, fo, dx);
+        let ring_y = 122. + s.quick_anim.form_field_t.clamp(0., 1.) * 36. + form_dy;
+        stroke_round_alpha_opt(
+            s,
+            36.75,
+            ring_y + 0.75,
+            QUICK_W - 73.5,
+            26.5,
+            7.25,
+            1.5,
+            BLUE,
+            fo,
+            dx,
+        );
         input_text(
             dc,
             s,
             &s.input_editors[2],
             &s.quick_name_input,
             "Name (e.g. Chrome, Discord)",
-            n_sel,
+            n_sel && s.quick_add_mode,
             2,
             46.,
-            125.0,
+            125.0 + form_dy,
             QUICK_W - 92.,
             22.,
             dx,
-            o,
+            fo,
         );
-
-        // Field 1: Command / Path
-        let c_sel = s.quick_add_field == 1;
-        let c_hover = s.hover == 6011;
-        if c_sel {
-            round_opt(s, 36., 158., QUICK_W - 72., 28., 8., BLUE, o, dx);
-            round_opt(
-                s,
-                37.5,
-                159.5,
-                QUICK_W - 75.,
-                25.,
-                6.5,
-                rgb(36, 36, 40),
-                o,
-                dx,
-            );
-        } else {
-            round_opt(
-                s,
-                36.,
-                158.,
-                QUICK_W - 72.,
-                28.,
-                8.,
-                if c_hover {
-                    rgb(44, 44, 48)
-                } else {
-                    rgb(36, 36, 40)
-                },
-                o,
-                dx,
-            );
-        }
         input_text(
             dc,
             s,
             &s.input_editors[3],
             &s.quick_cmd_input,
             "Command / Path (e.g. chrome.exe, code, calc)",
-            c_sel,
+            c_sel && s.quick_add_mode,
             2,
             46.,
-            161.0,
+            161.0 + form_dy,
             QUICK_W - 92.,
             22.,
             dx,
-            o,
+            fo,
         );
 
-        // Cancel and Save buttons
-        let cancel_hover = s.hover == 6013;
+        // Browse, Cancel and Save buttons
+        let browse_h = s.quick_anim.form_btn_hover[0].clamp(0., 1.);
+        pill_opt(
+            s,
+            QUICK_BROWSE_X,
+            198. + form_dy,
+            QUICK_BROWSE_W,
+            26.,
+            blend_color(rgb(36, 36, 40), rgb(48, 48, 54), browse_h),
+            fo,
+            dx,
+        );
+        text_opt(
+            dc,
+            s,
+            3,
+            "Browse…",
+            blend_color(SECONDARY, WHITE, browse_h),
+            QUICK_BROWSE_X,
+            199. + form_dy,
+            QUICK_BROWSE_W,
+            24.,
+            true,
+            fo,
+            dx,
+        );
+
+        let cancel_h = s.quick_anim.form_btn_hover[1].clamp(0., 1.);
         pill_opt(
             s,
             QUICK_W - 176.,
-            198.,
+            198. + form_dy,
             64.,
             26.,
-            if cancel_hover {
-                rgb(44, 44, 48)
-            } else {
-                rgb(36, 36, 40)
-            },
-            o,
+            blend_color(rgb(36, 36, 40), rgb(48, 48, 54), cancel_h),
+            fo,
             dx,
         );
         text_opt(
@@ -7013,27 +9673,25 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             s,
             3,
             "Cancel",
-            if cancel_hover { WHITE } else { SECONDARY },
+            blend_color(SECONDARY, WHITE, cancel_h),
             QUICK_W - 176.,
-            199.,
+            199. + form_dy,
             64.,
             24.,
             true,
-            o,
+            fo,
             dx,
         );
 
-        let save_hover = s.hover == 6012;
+        let save_h = s.quick_anim.form_btn_hover[2].clamp(0., 1.);
         let can_save =
             !s.quick_cmd_input.trim().is_empty() || !s.quick_name_input.trim().is_empty();
         let save_bg = if !can_save {
             rgb(40, 40, 44)
-        } else if save_hover {
-            rgb(20, 100, 220)
         } else {
-            rgb(10, 132, 255)
+            blend_color(rgb(10, 132, 255), rgb(24, 108, 224), save_h)
         };
-        pill_opt(s, QUICK_W - 104., 198., 68., 26., save_bg, o, dx);
+        pill_opt(s, QUICK_W - 104., 198. + form_dy, 68., 26., save_bg, fo, dx);
         text_opt(
             dc,
             s,
@@ -7041,217 +9699,13 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             "Save",
             if can_save { WHITE } else { TERTIARY },
             QUICK_W - 104.,
-            199.,
+            199. + form_dy,
             68.,
             24.,
             true,
-            o,
+            fo,
             dx,
         );
-        return;
-    }
-
-    // Grid of Quick Access Apps
-    let filtered = tasks::filter_quick_items(&s.quick_items, &s.quick_input);
-    if filtered.is_empty() {
-        round_opt(
-            s,
-            24.,
-            86.,
-            QUICK_W - 48.,
-            110.,
-            12.,
-            rgb(28, 28, 30),
-            o,
-            dx,
-        );
-        text_opt(
-            dc,
-            s,
-            0,
-            "No matching app found",
-            SECONDARY,
-            24.,
-            108.,
-            QUICK_W - 48.,
-            24.,
-            true,
-            o,
-            dx,
-        );
-        let run_hint = format!(
-            "Press Enter or click here to run \"{}\"",
-            s.quick_input.trim()
-        );
-        let run_hover = s.hover == 6099;
-        if run_hover {
-            pill_opt(s, 44., 144., QUICK_W - 88., 32., rgb(40, 40, 46), o, dx);
-        }
-        text_opt(
-            dc,
-            s,
-            2,
-            &run_hint,
-            if run_hover { BLUE } else { TERTIARY },
-            44.,
-            146.,
-            QUICK_W - 88.,
-            28.,
-            true,
-            o,
-            dx,
-        );
-        return;
-    }
-
-    let start_idx = s.quick_scroll * 2;
-    let scroll_offset_y = s.quick_scroll_pos * QUICK_ROW_STEP;
-    let unfiltered = s.quick_input.trim().is_empty();
-    let dragged = s
-        .quick_drag
-        .filter(|(_, _, _, active)| *active)
-        .map(|(i, _, _, _)| i);
-    let top_card = dragged.or(s.quick_settling);
-    if unfiltered && dragged.is_some() {
-        if let Some(slot) = s.quick_drag_hover {
-            if slot >= start_idx && slot < start_idx + 6 {
-                let (tx, gy) = quick_card_pos(slot);
-                let ty = gy - scroll_offset_y;
-                round_opt(
-                    s,
-                    tx,
-                    ty,
-                    QUICK_CARD_W,
-                    QUICK_CARD_H,
-                    10.,
-                    rgb(22, 22, 24),
-                    o * s.quick_drag_lift,
-                    dx,
-                );
-            }
-        }
-    }
-    let total_rows = filtered.len().div_ceil(2);
-    let first_row = (s.quick_scroll_pos.floor() as isize - 1).max(0) as usize;
-    let last_row = (s.quick_scroll_pos.ceil() as usize + QUICK_ROWS).min(total_rows);
-    let vis_start = (first_row * 2).min(filtered.len());
-    let vis_end = (last_row * 2).min(filtered.len());
-    let mut order: Vec<usize> = (vis_start..vis_end).collect();
-    if let Some(tc) = top_card {
-        if tc < filtered.len() && !order.contains(&tc) {
-            order.push(tc);
-        }
-    }
-    order.sort_by_key(|idx| Some(*idx) == top_card);
-    let bottom_row_y = QUICK_Y0 + (QUICK_ROWS - 1) as f64 * QUICK_ROW_STEP;
-    let bottom_clip_y = QUICK_H - QUICK_CARD_H;
-    for item_idx in order {
-        let (cx, gy) = if unfiltered && item_idx < s.quick_motion.len() {
-            (s.quick_motion[item_idx].x, s.quick_motion[item_idx].y)
-        } else {
-            quick_card_pos(item_idx)
-        };
-        let cy = gy - scroll_offset_y;
-        let hit_launch = 8000 + item_idx as i32;
-        let hit_del = 7000 + item_idx as i32;
-        let card_hover = dragged.is_none() && s.hover == hit_launch;
-        let del_hover = dragged.is_none() && s.hover == hit_del;
-        let lifted = Some(item_idx) == top_card && s.quick_drag_lift > 0.01;
-        let edge_fade = if lifted {
-            1.0
-        } else if cy < QUICK_Y0 {
-            let t = ((cy - 74.) / (QUICK_Y0 - 74.)).clamp(0., 1.);
-            t * t * (3. - 2. * t)
-        } else if cy > bottom_row_y {
-            let t = ((bottom_clip_y - cy) / (bottom_clip_y - bottom_row_y)).clamp(0., 1.);
-            t * t * (3. - 2. * t)
-        } else {
-            1.0
-        };
-        let card_o = o * edge_fade;
-        if card_o <= 0.001 {
-            continue;
-        }
-        if lifted {
-            round_opt(
-                s,
-                cx,
-                cy + 3. * s.quick_drag_lift,
-                QUICK_CARD_W,
-                QUICK_CARD_H,
-                10.,
-                rgb(0, 0, 0),
-                card_o * 0.42 * s.quick_drag_lift,
-                dx,
-            );
-        }
-        let bg = if lifted {
-            blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift)
-        } else if card_hover {
-            rgb(40, 40, 44)
-        } else {
-            rgb(28, 28, 30)
-        };
-        round_opt(s, cx, cy, QUICK_CARD_W, QUICK_CARD_H, 10., bg, card_o, dx);
-
-        draw_quick_icon(s, &filtered[item_idx].command, cx + 7., cy + 7., card_o, dx);
-        let text_w = if card_hover || del_hover {
-            QUICK_CARD_W - 74.
-        } else {
-            QUICK_CARD_W - 52.
-        };
-        text_opt(
-            dc,
-            s,
-            7,
-            &filtered[item_idx].name,
-            WHITE,
-            cx + 44.,
-            cy + 13.,
-            text_w,
-            18.,
-            false,
-            card_o,
-            dx,
-        );
-        if card_hover || del_hover {
-            let del_bg = if del_hover {
-                rgb(255, 69, 58)
-            } else {
-                rgb(44, 44, 48)
-            };
-            pill_opt(
-                s,
-                cx + QUICK_CARD_W - 24.,
-                cy + 14.,
-                16.,
-                16.,
-                del_bg,
-                card_o,
-                dx,
-            );
-            text_opt(
-                dc,
-                s,
-                3,
-                "x",
-                WHITE,
-                cx + QUICK_CARD_W - 24.,
-                cy + 13.,
-                16.,
-                16.,
-                true,
-                card_o,
-                dx,
-            );
-        }
-    }
-    if total_rows > QUICK_ROWS {
-        let track = QUICK_ROW_STEP * QUICK_ROWS as f64 - QUICK_CARD_GAP_Y;
-        let h = (track * QUICK_ROWS as f64 / total_rows as f64).max(14.);
-        let scroll_ratio = (s.quick_scroll_pos / (total_rows - QUICK_ROWS) as f64).clamp(0., 1.);
-        let y = QUICK_Y0 + (track - h) * scroll_ratio;
-        pill_opt(s, QUICK_W - 12., y, 3., h, rgb(72, 72, 76), o, dx);
     }
 }
 // Apple Clock timer layout: progress ring with the countdown, phase picker, and Reset / Start pills.
@@ -7274,32 +9728,21 @@ fn update_note_lines(notes: &str) -> Vec<String> {
     }
     lines
 }
-/// Helper to draw a single notification card (supports normal cards and animated dismissing cards).
-unsafe fn draw_notif_card(
-    dc: Handle,
+/// Helper to draw a notification card's background rect.
+unsafe fn draw_notif_card_bg(
     s: &State,
-    notice: &notify::Notice,
     card_x: f64,
     card_y: f64,
     card_w: f64,
     card_h: f64,
     card_opacity: f64,
     extra_dx: f64,
-    hot: bool,
-    pressed: bool,
-    del_hover: bool,
-    show_close: bool,
+    press_t: f64,
 ) {
     if card_opacity <= 0.001 {
         return;
     }
-    let card_bg = if pressed {
-        rgb(44, 44, 48)
-    } else if hot {
-        rgb(34, 34, 38)
-    } else {
-        rgb(26, 26, 28)
-    };
+    let card_bg = blend_color(rgb(26, 26, 28), rgb(46, 46, 52), press_t.clamp(0., 1.));
     round_opt(
         s,
         card_x,
@@ -7311,6 +9754,24 @@ unsafe fn draw_notif_card(
         card_opacity,
         extra_dx,
     );
+}
+/// Helper to draw a notification card's foreground content (icon, close button, time, app, title, body).
+unsafe fn draw_notif_card_content(
+    dc: Handle,
+    s: &State,
+    notice: &notify::Notice,
+    card_x: f64,
+    card_y: f64,
+    card_w: f64,
+    card_h: f64,
+    card_opacity: f64,
+    extra_dx: f64,
+    del_hover_t: f64,
+    show_close: bool,
+) {
+    if card_opacity <= 0.001 {
+        return;
+    }
 
     // Icon
     let icon_size = 32.;
@@ -7376,7 +9837,7 @@ unsafe fn draw_notif_card(
     let close_cx = card_x + card_w - 18.;
     let close_cy = card_y + 16.;
     if show_close {
-        draw_close_button_opt(s, close_cx, close_cy, del_hover, card_opacity, extra_dx);
+        draw_close_button_t(s, close_cx, close_cy, del_hover_t, card_opacity, extra_dx);
     }
 
     // Relative time
@@ -7483,7 +9944,17 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
         let dismiss_dx = p * 120.0;
         let dismiss_o = (1.0 - p) * o;
         if dismiss_o > 0.001 {
-            draw_notif_card(
+            draw_notif_card_bg(
+                s,
+                card_x,
+                d.y,
+                card_w,
+                card_h,
+                dismiss_o,
+                dx + dismiss_dx,
+                0.,
+            );
+            draw_notif_card_content(
                 dc,
                 s,
                 &d.notice,
@@ -7493,9 +9964,7 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 card_h,
                 dismiss_o,
                 dx + dismiss_dx,
-                false,
-                false,
-                false,
+                0.,
                 false,
             );
         }
@@ -7509,12 +9978,22 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let scroll_offset =
         (s.notif_scroll as f64 - s.notif_scroll_pos) * (NOTIF_CARD_H + NOTIF_CARD_GAP);
 
+    let notif_edge_fade = |cy: f64| -> f64 {
+        if cy < NOTIF_Y0 - 10. {
+            ((cy - (NOTIF_Y0 - 24.)) / 14.).clamp(0., 1.)
+        } else if cy + card_h > NOTIF_H - 4. {
+            ((NOTIF_H - cy) / (card_h + 4.)).clamp(0., 1.)
+        } else {
+            1.0
+        }
+    };
+
+    let mut visible: Vec<(usize, f64, f64)> = Vec::with_capacity(NOTIF_ROWS);
     for k in 0..NOTIF_ROWS {
         let i = s.notif_scroll + k;
         if i >= n {
             break;
         }
-        let notice = &s.notif_history[i];
         let base_y = NOTIF_Y0 + k as f64 * (NOTIF_CARD_H + NOTIF_CARD_GAP);
 
         // Staggered entrance animation: cards slide up slightly and fade in sequentially
@@ -7535,26 +10014,46 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
         };
 
         let card_y = base_y + scroll_offset + enter_dy + shift_y;
-
-        // Edge fade during smooth scrolling near top and bottom limits
-        let edge_fade = if card_y < NOTIF_Y0 - 10. {
-            ((card_y - (NOTIF_Y0 - 24.)) / 14.).clamp(0., 1.)
-        } else if card_y + card_h > NOTIF_H - 4. {
-            ((NOTIF_H - card_y) / (card_h + 4.)).clamp(0., 1.)
-        } else {
-            1.0
-        };
-
-        let card_opacity = o * enter_o * edge_fade;
+        let card_opacity = o * enter_o * notif_edge_fade(card_y);
         if card_opacity <= 0.001 {
             continue;
         }
+        visible.push((i, card_y, card_opacity));
+    }
 
-        let hot = s.hover == 6000 + i as i32;
-        let pressed = s.pressed == 6000 + i as i32;
-        let del_hover = s.hover == 7000 + i as i32 || s.pressed == 7000 + i as i32;
+    // Pass 1: base card backgrounds (including isolated active press tint)
+    for &(i, card_y, card_opacity) in &visible {
+        let press_t = if s.notif_anim.press_idx == i as i32 {
+            s.notif_anim.press_t.clamp(0., 1.)
+        } else {
+            0.
+        };
+        draw_notif_card_bg(s, card_x, card_y, card_w, card_h, card_opacity, dx, press_t);
+    }
 
-        draw_notif_card(
+    // Single gliding hover highlight over card surfaces, under foreground content
+    let ch = &s.notif_anim.card_hover;
+    if ch.a > 0.001 && ch.w > 0. {
+        let enter_scale = if s.reduced_motion {
+            1.
+        } else {
+            s.notif_enter_t.clamp(0., 1.)
+        };
+        let ha = 0.065 * ch.a.clamp(0., 1.) * notif_edge_fade(ch.y) * enter_scale * o;
+        if ha > 0.001 {
+            round_alpha_opt(s, ch.x, ch.y, ch.w, ch.h, 10., WHITE, ha, dx);
+        }
+    }
+
+    // Pass 2: card foreground content (icon, close button with isolated del_idx tint, text)
+    for &(i, card_y, card_opacity) in &visible {
+        let notice = &s.notif_history[i];
+        let del_hover_t = if s.notif_anim.del_idx == i as i32 {
+            s.notif_anim.del_hover_t.clamp(0., 1.)
+        } else {
+            0.
+        };
+        draw_notif_card_content(
             dc,
             s,
             notice,
@@ -7564,9 +10063,7 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
             card_h,
             card_opacity,
             dx,
-            hot,
-            pressed,
-            del_hover,
+            del_hover_t,
             true,
         );
     }
@@ -7583,7 +10080,7 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
 unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let now = std::time::Instant::now();
     let p = &s.pomo;
-    let color = phase_color(p.phase);
+    let color = blend_color(ORANGE, GREEN, s.pomo_anim.color_t.clamp(0., 1.));
     let (cx, cy, r, w) = (96., 114., 58., 6.);
     ring_opt(s, cx, cy, r, w, 0., 360., rgb(44, 44, 46), o, dx);
     let frac = p.fraction(now);
@@ -7635,20 +10132,25 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
 
     let sw = 224. / 3.;
     round_opt(s, 192., 46., 224., 28., 8., rgb(28, 28, 30), o, dx);
-    for (i, phase) in tasks::Phase::ALL.iter().enumerate() {
-        let x = 192. + i as f64 * sw;
-        let selected = p.phase == *phase;
-        if selected {
-            round_opt(s, x + 2., 48., sw - 4., 24., 6., rgb(62, 62, 66), o, dx);
-        } else if s.hover == 4000 + i as i32 {
-            round_opt(s, x + 2., 48., sw - 4., 24., 6., rgb(38, 38, 40), o, dx);
+    for i in 0..3 {
+        let h = s.pomo_anim.seg_hover[i].clamp(0., 1.);
+        if h > 0.005 {
+            let x = 192. + i as f64 * sw;
+            round_alpha_opt(s, x + 2., 48., sw - 4., 24., 6., WHITE, 0.09 * h * o, dx);
         }
+    }
+    let seg_x = 192. + s.pomo_anim.seg_pos.clamp(0., 2.) * sw;
+    round_opt(s, seg_x + 2., 48., sw - 4., 24., 6., rgb(62, 62, 66), o, dx);
+    for (i, label) in ["Focus", "Short", "Long"].iter().enumerate() {
+        let x = 192. + i as f64 * sw;
+        let prox = (1. - (s.pomo_anim.seg_pos - i as f64).abs()).clamp(0., 1.);
+        let lit = prox.max(s.pomo_anim.seg_hover[i].clamp(0., 1.) * 0.8);
         text_opt(
             dc,
             s,
             2,
-            ["Focus", "Short", "Long"][i],
-            if selected { WHITE } else { SECONDARY },
+            label,
+            blend_color(SECONDARY, WHITE, lit),
             x,
             46.,
             sw,
@@ -7690,11 +10192,17 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     text_opt(
         dc, s, 2, &status, TERTIARY, 192., 104., 224., 18., false, o, dx,
     );
-    // Between sessions, an iOS-style stepper sets the selected phase's length.
-    if !p.active() {
+    // Between sessions, an iOS-style stepper fades/slides smoothly out on Start and back on Reset.
+    let step_t = s.pomo_anim.step_t.clamp(0., 1.);
+    if step_t > 0.005 {
+        let so = o * step_t;
         let (can_less, can_more) = p.can_adjust();
-        let (sx, sy, half) = (POMO_STEP_X, POMO_STEP_Y, POMO_STEP_W / 2.);
-        round_opt(
+        let (sx, sy, half) = (
+            POMO_STEP_X,
+            POMO_STEP_Y + (1. - step_t) * 6.,
+            POMO_STEP_W / 2.,
+        );
+        round_alpha_opt(
             s,
             sx,
             sy,
@@ -7702,37 +10210,35 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
             POMO_STEP_H,
             8.,
             rgb(28, 28, 30),
-            o,
+            so,
             dx,
         );
         for (i, enabled) in [can_less, can_more].into_iter().enumerate() {
             let hx = sx + i as f64 * half;
-            let (hot, pressed) = (s.hover == 4020 + i as i32, s.pressed == 4020 + i as i32);
-            if enabled && (hot || pressed) {
-                round_opt(
+            let sh = s.pomo_anim.step_hover[i].clamp(0., 1.);
+            let sp = s.pomo_anim.step_press[i].clamp(0., 1.);
+            let ha = (0.10 * sh + 0.12 * sp).min(0.24) * so;
+            if enabled && ha > 0.001 {
+                round_alpha_opt(
                     s,
                     hx + 2.,
                     sy + 2.,
                     half - 4.,
                     POMO_STEP_H - 4.,
                     6.,
-                    if pressed {
-                        rgb(58, 58, 62)
-                    } else {
-                        rgb(44, 44, 46)
-                    },
-                    o,
+                    WHITE,
+                    ha,
                     dx,
                 );
             }
             let color = if enabled { WHITE } else { TERTIARY };
             let (gx, gy) = (hx + half / 2., sy + POMO_STEP_H / 2.);
-            round_opt(s, gx - 5., gy - 0.8, 10., 1.6, 0.8, color, o, dx);
+            round_alpha_opt(s, gx - 5., gy - 0.8, 10., 1.6, 0.8, color, so, dx);
             if i == 1 {
-                round_opt(s, gx - 0.8, gy - 5., 1.6, 10., 0.8, color, o, dx);
+                round_alpha_opt(s, gx - 0.8, gy - 5., 1.6, 10., 0.8, color, so, dx);
             }
         }
-        round_opt(
+        round_alpha_opt(
             s,
             sx + half - 0.5,
             sy + 5.,
@@ -7740,26 +10246,17 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
             POMO_STEP_H - 10.,
             0.,
             rgb(58, 58, 62),
-            o,
+            so,
             dx,
         );
     }
 
-    let reset_hot = s.hover == 4010 || s.pressed == 4010;
-    pill_opt(
-        s,
-        192.,
-        136.,
-        104.,
-        36.,
-        if reset_hot {
-            rgb(62, 62, 64)
-        } else {
-            rgb(48, 48, 50)
-        },
-        o,
-        dx,
+    let reset_bg = blend_color(
+        rgb(48, 48, 50),
+        rgb(66, 66, 70),
+        s.pomo_anim.reset_hover.clamp(0., 1.),
     );
+    pill_opt(s, 192., 136., 104., 36., reset_bg, o, dx);
     text_opt(
         dc,
         s,
@@ -7774,27 +10271,18 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         o,
         dx,
     );
-    let start_hot = s.hover == 4011 || s.pressed == 4011;
-    let (bg, fg, label) = if p.running {
-        (
-            if start_hot {
-                rgb(86, 56, 8)
-            } else {
-                rgb(70, 44, 4)
-            },
-            ORANGE,
-            "Pause",
-        )
+    let run_t = s.pomo_anim.run_t.clamp(0., 1.);
+    let start_h = s.pomo_anim.start_hover.clamp(0., 1.);
+    let green_bg = blend_color(rgb(16, 58, 28), rgb(26, 80, 42), start_h);
+    let orange_bg = blend_color(rgb(70, 44, 4), rgb(90, 60, 10), start_h);
+    let bg = blend_color(green_bg, orange_bg, run_t);
+    let fg = blend_color(GREEN, ORANGE, run_t);
+    let label = if p.running {
+        "Pause"
+    } else if p.active() {
+        "Resume"
     } else {
-        (
-            if start_hot {
-                rgb(24, 74, 38)
-            } else {
-                rgb(16, 58, 28)
-            },
-            GREEN,
-            if p.active() { "Resume" } else { "Start" },
-        )
+        "Start"
     };
     pill_opt(s, 312., 136., 104., 36., bg, o, dx);
     text_opt(dc, s, 1, label, fg, 312., 136., 104., 36., true, o, dx);
@@ -7909,9 +10397,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         let (fx, fw) = s.tab_x(s.tab_from);
         let (tx, tw) = s.tab_x(s.tab_to);
         let t = s.tab_t;
-        if (0..TAB_COUNT as i32).contains(&s.tab_hover) && s.tab_hover as usize != s.active_tab {
-            let (hx, hw) = s.tab_x(s.tab_hover as usize);
-            pill_opt(s, hx, 10., hw, 24., rgb(28, 28, 30), rv, 0.);
+        if s.header_hover_a > 0.001 && s.header_hover_w > 0. {
+            pill_alpha_opt(
+                s,
+                s.header_hover_x,
+                10.,
+                s.header_hover_w,
+                24.,
+                WHITE,
+                HEADER_HOVER_PILL_ALPHA * s.header_hover_a.clamp(0., 1.) * rv,
+                0.,
+            );
         }
         pill_opt(
             s,
@@ -7927,16 +10423,50 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             rv,
             0.,
         );
-        let lit = |i: usize| blend_color(SECONDARY, WHITE, mix[i].0);
-        icon_opt(s, 2, s.tab_x(TAB_MUSIC).0 + 8., 13., lit(TAB_MUSIC), rv, 0.);
-        icon_opt(s, 5, s.tab_x(TAB_CAL).0 + 8., 13., lit(TAB_CAL), rv, 0.);
-        icon_opt(s, 6, s.tab_x(TAB_TODO).0 + 8., 13., lit(TAB_TODO), rv, 0.);
-        icon_opt(s, 7, s.tab_x(TAB_POMO).0 + 8., 12.5, lit(TAB_POMO), rv, 0.);
+        let hover_t = |i: usize| s.header_item_t[i].clamp(0., 1.);
+        let lift = |i: usize| hover_t(i) * HEADER_HOVER_LIFT;
+        let lit = |i: usize| blend_color(SECONDARY, WHITE, mix[i].0.max(hover_t(i) * 0.85));
+        icon_opt(
+            s,
+            2,
+            s.tab_x(TAB_MUSIC).0 + 8.,
+            13. - lift(TAB_MUSIC),
+            lit(TAB_MUSIC),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            5,
+            s.tab_x(TAB_CAL).0 + 8.,
+            13. - lift(TAB_CAL),
+            lit(TAB_CAL),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            6,
+            s.tab_x(TAB_TODO).0 + 8.,
+            13. - lift(TAB_TODO),
+            lit(TAB_TODO),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            7,
+            s.tab_x(TAB_POMO).0 + 8.,
+            12.5 - lift(TAB_POMO),
+            lit(TAB_POMO),
+            rv,
+            0.,
+        );
         if s.pomo.running {
             pill_opt(
                 s,
                 s.tab_x(TAB_POMO).0 + 25.,
-                25.,
+                25. - lift(TAB_POMO),
                 5.,
                 5.,
                 phase_color(s.pomo.phase),
@@ -7944,11 +10474,12 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 0.,
             );
         }
+        let shelf_lift = lift(TAB_SHELF);
         icon_opt(
             s,
             3,
             s.tab_x(TAB_SHELF).0 + 8.,
-            12.5,
+            12.5 - shelf_lift,
             lit(TAB_SHELF),
             rv,
             0.,
@@ -7957,7 +10488,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         if total_count > 0 {
             let bw = s.shelf_tab_w() - 36.;
             let bx = s.tab_x(TAB_SHELF).0 + 28.;
-            pill_opt(s, bx, 15., bw, 14., rgb(66, 66, 70), rv, 0.);
+            pill_opt(s, bx, 15. - shelf_lift, bw, 14., rgb(66, 66, 70), rv, 0.);
             text_opt(
                 dc,
                 s,
@@ -7965,7 +10496,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 &total_count.to_string(),
                 WHITE,
                 bx,
-                14.,
+                14. - shelf_lift,
                 bw,
                 16.,
                 true,
@@ -7977,17 +10508,18 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             s,
             11,
             s.tab_x(TAB_QUICK).0 + 8.,
-            13.,
+            13. - lift(TAB_QUICK),
             lit(TAB_QUICK),
             rv,
             0.,
         );
+        let notif_lift = lift(TAB_NOTIF);
         let bell_hop = s.notif_bell_bounce * 2.5;
         icon_opt(
             s,
             13,
             s.tab_x(TAB_NOTIF).0 + 8.,
-            13. - bell_hop,
+            13. - bell_hop - notif_lift,
             lit(TAB_NOTIF),
             rv,
             0.,
@@ -7998,7 +10530,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             pill_opt(
                 s,
                 s.tab_x(TAB_NOTIF).0 + 22. + bpos,
-                12. + bpos,
+                12. + bpos - notif_lift,
                 bsize,
                 bsize,
                 RED,
@@ -8007,34 +10539,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             );
         }
         let (gx, gw) = gear_rect(cur_w);
-        let gear_hover = s.tab_hover == HEADER_SETTINGS;
         let gear_open = s.settings_win.is_open();
-        if gear_hover || gear_open {
-            pill_opt(
-                s,
-                gx,
-                10.,
-                gw,
-                24.,
-                if gear_open {
-                    rgb(40, 40, 43)
-                } else {
-                    rgb(28, 28, 30)
-                },
-                rv,
-                0.,
-            );
+        let gear_h = hover_t(HEADER_HOVER_GEAR);
+        if gear_open {
+            pill_opt(s, gx, 10., gw, 24., rgb(40, 40, 43), rv, 0.);
         }
         icon_opt(
             s,
             10,
             gx + 8.,
-            13.,
-            if gear_hover || gear_open {
-                WHITE
-            } else {
-                SECONDARY
-            },
+            13. - gear_h * HEADER_HOVER_LIFT,
+            blend_color(SECONDARY, WHITE, if gear_open { 1. } else { gear_h }),
             rv,
             0.,
         );
@@ -8048,16 +10563,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 continue;
             }
             let (cx, cw) = clear_rect(cur_w, tab);
-            let hover = s.tab_hover == 10 && s.active_tab == tab;
-            if hover {
-                pill_opt(s, cx, 10., cw, 24., rgb(40, 40, 43), o, 0.);
-            }
+            let clear_h = if s.header_hover_clear_tab == tab {
+                hover_t(HEADER_HOVER_CLEAR)
+            } else {
+                0.
+            };
             text_opt(
                 dc,
                 s,
                 2,
                 label,
-                if hover { WHITE } else { SECONDARY },
+                blend_color(SECONDARY, WHITE, clear_h),
                 cx,
                 12.,
                 cw,
@@ -8166,26 +10682,10 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         if ring_o > 0.001 {
             GdiFlush();
             let r = s.renderer.as_ref().unwrap();
-            r.ring(
-                24.,
-                COL_H / 2.,
-                8.,
-                2.2,
-                0.,
-                360.,
-                fade(blend_color(0, color, 0.3), ring_o),
-            );
+            r.ring_alpha(24., COL_H / 2., 8., 2.2, 0., 360., color, 0.3 * ring_o);
             let f = s.pomo.fraction(now);
             if f > 0.001 {
-                r.ring(
-                    24.,
-                    COL_H / 2.,
-                    8.,
-                    2.2,
-                    -90.,
-                    360. * f,
-                    fade(color, ring_o),
-                );
+                r.ring_alpha(24., COL_H / 2., 8., 2.2, -90., 360. * f, color, ring_o);
             }
         }
     }
@@ -8288,14 +10788,19 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     if !r.icon(16., icon_y, NOTICE_ICON, radius, o) {
-        r.round(
-            16.,
-            icon_y,
-            NOTICE_ICON,
-            NOTICE_ICON,
-            10.,
-            fade(rgb(44, 44, 48), o),
-        );
+        if o >= 0.999 {
+            r.round(16., icon_y, NOTICE_ICON, NOTICE_ICON, 10., rgb(44, 44, 48));
+        } else {
+            r.round_alpha(
+                16.,
+                icon_y,
+                NOTICE_ICON,
+                NOTICE_ICON,
+                10.,
+                rgb(44, 44, 48),
+                o,
+            );
+        }
         let initial = notice
             .app
             .chars()
@@ -8375,11 +10880,11 @@ unsafe fn line_text(
     align: u32,
     opacity: f64,
 ) {
-    if opacity <= 0. || w <= 0. {
+    if opacity <= 0.001 || w <= 0. {
         return;
     }
     SelectObject(dc, s.fonts[font]);
-    SetTextColor(dc, fade(color, opacity));
+    SetTextColor(dc, color);
     let rect = Rect {
         left: s.px(x),
         top: s.px(y),
@@ -8390,14 +10895,14 @@ unsafe fn line_text(
     buffer.clear();
     buffer.extend(label.chars().take(400).collect::<String>().encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8824 | align);
+    cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     SelectObject(dc, s.fonts[0]);
-    SetTextColor(dc, fade(WHITE, opacity));
+    SetTextColor(dc, WHITE);
     let mut now = Time::default();
     GetLocalTime(&mut now);
     let hour = if s.settings.clock_24h {
@@ -8416,33 +10921,34 @@ unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
     buffer.clear();
     buffer.extend(time.encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8825);
+    cached_text(dc, s, &buffer, rect, 0x8825, opacity);
 }
 unsafe fn artwork(s: &State, x: f64, y: f64, size: f64, radius: f64, opacity: f64) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     if !r.artwork(x, y, size, radius, opacity) {
-        r.round(x, y, size, size, radius, fade(rgb(36, 36, 40), opacity));
+        if opacity >= 0.999 {
+            r.round(x, y, size, size, radius, rgb(36, 36, 40));
+        } else {
+            r.round_alpha(x, y, size, size, radius, rgb(36, 36, 40), opacity);
+        }
         if size >= 30. {
-            icon_at(
+            cached_icon(
                 s,
                 2,
                 x + size / 2. - 9.,
                 y + size / 2. - 9.,
-                fade(SECONDARY, opacity),
+                SECONDARY,
+                opacity,
             );
         }
     }
 }
 /// SF Symbols-style line icons on an 18 pt grid (origin at x,y): antialiased 1.6 pt strokes with round caps.
 /// 2 music.note, 3 tray.and.arrow.down, 4 the same tray at drop-zone size, 5 calendar, 6 list.bullet, 7 stopwatch.
-unsafe fn icon_at(s: &State, index: usize, x: f64, y: f64, color: u32) {
-    GdiFlush();
-    icon_with(s, s.renderer.as_ref().unwrap(), index, x, y, color);
-}
 unsafe fn icon_with(s: &State, r: &render::Renderer, index: usize, x: f64, y: f64, color: u32) {
     let k = if index == 4 { 1.35 } else { 1. };
     let p = |px: f64, py: f64| (x + px * k, y + py * k);
@@ -8618,6 +11124,7 @@ unsafe fn icon_with(s: &State, r: &render::Renderer, index: usize, x: f64, y: f6
     }
 }
 pub(crate) const WM_SETTINGS_IMPORT_BG: u32 = 0x8009;
+const WM_QUICK_BROWSE: u32 = 0x800A;
 
 unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     let ptr = GetWindowLongPtrW(hwnd, -21) as *mut State;
@@ -8645,6 +11152,29 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
             if s.settings_win.is_open() {
                 settings_win::SettingsWindow::paint(s);
             }
+        }
+        return 0;
+    }
+    if msg == WM_QUICK_BROWSE && !ptr.is_null() {
+        {
+            let s = &mut *ptr;
+            if s.modal_dialog_open || s.smoke || !s.quick_add_mode {
+                return 0;
+            }
+            s.modal_dialog_open = true;
+        }
+        let picked = open_quick_browse_dialog(hwnd);
+        {
+            let s = &mut *ptr;
+            s.modal_dialog_open = false;
+            if s.quick_add_mode {
+                if let Some(path) = picked {
+                    s.apply_quick_browse_path(&path);
+                }
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         return 0;
     }
@@ -8677,12 +11207,23 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 .store(PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
         }
         match msg {
+            0x0021 => return 3,
             0x14 => return 1,
             0x0f => {
+                if s.fullscreen_mode == FullscreenMode::Exclusive {
+                    let mut ps: Paint = std::mem::zeroed();
+                    BeginPaint(hwnd, &mut ps);
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
                 paint(hwnd, s);
                 return 0;
             }
             0x8001 => {
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(s.last_frame).as_secs_f64();
+                s.last_frame = now;
+                s.update_fullscreen(hwnd, now);
                 let web_result = s.web_drop_rx.as_ref().and_then(|rx| match rx.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -8706,14 +11247,19 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             s.shelf_alert = Some(format!("Image download failed: {e}"));
                         }
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
-                if s.shelf_alert.is_some() && !s.expanded {
+                if s.shelf_alert.is_some()
+                    && !s.expanded
+                    && s.fullscreen_mode == FullscreenMode::None
+                {
                     s.expanded = true;
                     s.layout(hwnd);
                 }
                 let updater_changed = s.updater.poll();
-                if updater_changed {
+                if updater_changed && s.fullscreen_mode != FullscreenMode::Exclusive {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 s.ticks += 1;
@@ -8750,7 +11296,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             }
                         }
                         s.request_lyrics();
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 }
                 let replies: Vec<lyrics::Reply> = s
@@ -8761,8 +11309,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 for reply in replies {
                     if reply.key == s.lyrics_key {
                         s.lyrics = reply.status;
+                        s.reset_lyric_manual();
                         s.lyric_heights.borrow_mut().clear();
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 }
                 if !s.smoke
@@ -8783,7 +11334,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     if level != s.vol_level || muted != s.vol_muted {
                         s.vol_level = level;
                         s.vol_muted = muted;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 } else if (!s.expanded || s.active_tab != TAB_MUSIC) && !s.volume.app().is_empty() {
                     s.volume.disconnect();
@@ -8817,13 +11370,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.shelf_saved = data;
                     }
                 }
-                let now = std::time::Instant::now();
-                let dt = now.duration_since(s.last_frame).as_secs_f64();
-                s.last_frame = now;
                 if s.pomo.tick(now) {
                     // Like a Live Activity alert: chime, open on the timer page, close again after a few seconds.
                     MessageBeep(0x40);
-                    if !s.smoke {
+                    if !s.smoke && s.fullscreen_mode == FullscreenMode::None {
                         s.active_tab = TAB_POMO;
                         if !s.expanded {
                             s.expanded = true;
@@ -8831,7 +11381,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         }
                         s.alert_until = Some(now + std::time::Duration::from_secs(5));
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 if let Some(until) = s.alert_until {
                     if now >= until {
@@ -8846,6 +11398,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             && !s.quick_editing
                             && !s.quick_add_mode
                             && !s.menu_active
+                            && !s.modal_dialog_open
                             && s.shelf_alert.is_none()
                         {
                             s.expanded = false;
@@ -8857,10 +11410,13 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let pomo_sec = s.pomo.remaining(now).ceil() as i64;
                 if pomo_sec != s.last_pomo_sec {
                     s.last_pomo_sec = pomo_sec;
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 if (s.todo_editing || s.cal_editing || s.quick_editing || s.quick_add_mode)
                     && s.ticks % 15 == 0
+                    && s.fullscreen_mode != FullscreenMode::Exclusive
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -8890,7 +11446,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.clyric_t != prev_ct
                     || s.notice_t != prev_nt
                     || s.mini_t != prev_mini;
-                if animating {
+                if animating && s.fullscreen_mode != FullscreenMode::Exclusive {
                     if resized {
                         s.layout(hwnd);
                     }
@@ -8905,22 +11461,35 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 // How fast the frame thread runs next (see the thread in main): vsync-locked while the notch
                 // itself moves, a cheaper timer at the display rate while only the waveform or a lyric line
                 // moves (or the panel is open), and ~10 ticks a second when nothing does.
-                let motion = s.smoke
-                    || resized
-                    || settings_sw_moving
-                    || s.tab_t != prev_tab
-                    || s.lyrics_t != prev_lt
-                    || s.is_dragging
-                    || s.dragging_out
-                    || s.quick_drag.is_some_and(|(_, _, _, a)| a)
-                    || s.quick_settling.is_some();
-                let ambient = animating
-                    || s.expanded
-                    || s.media.playing
-                    || s.notice.is_some()
-                    || !s.notices.is_empty()
-                    || s.alert_until.is_some()
-                    || (s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading);
+                let exclusive_hidden = s.fullscreen_mode == FullscreenMode::Exclusive;
+                let motion = if exclusive_hidden {
+                    settings_sw_moving
+                } else {
+                    s.smoke
+                        || resized
+                        || settings_sw_moving
+                        || s.header_hover_moving
+                        || s.ui_animating
+                        || s.tab_t != prev_tab
+                        || s.lyrics_t != prev_lt
+                        || s.is_dragging
+                        || s.dragging_out
+                        || s.quick_drag.is_some_and(|d| d.active)
+                        || s.quick_settling.is_some()
+                };
+                let ambient = if exclusive_hidden {
+                    s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading
+                } else {
+                    animating
+                        || s.expanded
+                        || s.media.playing
+                        || s.notice.is_some()
+                        || !s.notices.is_empty()
+                        || s.alert_until.is_some()
+                        || s.lyric_manual_until.is_some()
+                        || (s.settings_win.is_open()
+                            && s.updater.phase == updater::Phase::Downloading)
+                };
                 let pace_target = if motion {
                     PACE_MOTION
                 } else if ambient {
@@ -8963,12 +11532,15 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 if minute_changed {
                     s.last_minute = now_time.minute;
                 }
-                if (!s.expanded && (s.media.playing || s.play_progress > 0.) && !s.reduced_motion)
-                    || (s.expanded
-                        && s.active_tab == TAB_MUSIC
-                        && (s.media.playing || s.lyrics_on)
+                if s.fullscreen_mode != FullscreenMode::Exclusive
+                    && ((!s.expanded
+                        && (s.media.playing || s.play_progress > 0.)
                         && !s.reduced_motion)
-                    || (!s.expanded && !s.media.playing && minute_changed)
+                        || (s.expanded
+                            && s.active_tab == TAB_MUSIC
+                            && (s.media.playing || s.lyrics_on)
+                            && !s.reduced_motion)
+                        || (!s.expanded && !s.media.playing && minute_changed))
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -9042,22 +11614,24 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         return 0;
                     }
                 }
-                UpdateWindow(hwnd);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    UpdateWindow(hwnd);
+                }
                 return 0;
             }
             0x200 => {
-                if let Some((idx, sx, sy, dragged)) = s.quick_drag {
+                if let Some(mut drag) = s.quick_drag {
                     let x = (l as i16) as f64 / s.scale;
                     let y = ((l >> 16) as i16) as f64 / s.scale;
-                    let dragging = dragged || (x - sx).abs().max((y - sy).abs()) >= 6.;
-                    s.quick_drag = Some((idx, sx, sy, dragging));
+                    drag.active = drag.active || (x - drag.sx).abs().max((y - drag.sy).abs()) >= 6.;
+                    s.quick_drag = Some(drag);
                     s.quick_pointer = (x, y);
-                    s.quick_drag_hover = if dragging {
-                        quick_drop_target(x, y, s.quick_scroll * 2, s.quick_items.len())
+                    s.quick_drag_hover = if drag.active {
+                        quick_drag_drop_target(x, y, s.quick_scroll * 2, s.quick_items.len())
                     } else {
                         None
                     };
-                    s.hover = s.quick_hit(x, y);
+                    s.hover = if drag.active { -1 } else { s.quick_hit(x, y) };
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
@@ -9072,7 +11646,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.notice_hover = true;
                     return 0;
                 }
-                if !s.smoke && !s.expanded && s.settings.open_on_hover {
+                if !s.smoke
+                    && !s.expanded
+                    && s.settings.open_on_hover
+                    && s.fullscreen_mode == FullscreenMode::None
+                {
                     s.expanded = true;
                     s.layout(hwnd);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -9302,10 +11880,17 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     if hit >= 8000 && ((hit - 8000) as usize) < s.quick_items.len() {
                         s.quick_editing = false;
                         s.sync_quick_motion(false);
-                        s.quick_drag = Some(((hit - 8000) as usize, x, y, false));
+                        s.quick_drag = Some(QuickDrag {
+                            idx: (hit - 8000) as usize,
+                            sx: x,
+                            sy: y,
+                            start_scroll_y: s.quick_scroll_pos * QUICK_ROW_STEP,
+                            active: false,
+                        });
                         s.quick_pointer = (x, y);
                         s.quick_drag_hover = None;
                         s.quick_settling = None;
+                        s.reset_quick_drag_scroll();
                         SetCapture(hwnd);
                         return 0;
                     }
@@ -9442,26 +12027,40 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     }
                     return 0;
                 }
-                if !s.smoke
-                    && !s.menu_active
-                    && s.shelf_alert.is_none()
-                    && !s.todo_editing
-                    && !s.cal_editing
-                    && !s.quick_editing
-                    && !s.quick_add_mode
-                    && !s.vol_drag
-                    && !s.is_dragging
-                    && s.drag_source.is_none()
-                    && s.quick_drag.is_none()
-                {
-                    s.expanded = false;
+                let dragging = s.vol_drag
+                    || s.is_dragging
+                    || s.drag_source.is_some()
+                    || s.quick_drag.is_some()
+                    || s.dragging_input().is_some();
+                if !dragging {
+                    let had_hover = s.hover != -1
+                        || s.shelf_hover != -1
+                        || s.shelf_remove_hover != -1
+                        || s.tab_hover != -1
+                        || s.add_button_hover
+                        || s.breadcrumb_hover;
                     s.hover = -1;
-                    s.pressed = -1;
                     s.shelf_hover = -1;
                     s.shelf_remove_hover = -1;
                     s.tab_hover = -1;
                     s.add_button_hover = false;
                     s.breadcrumb_hover = false;
+                    if had_hover {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+                if !s.smoke
+                    && !s.menu_active
+                    && !s.modal_dialog_open
+                    && s.shelf_alert.is_none()
+                    && !s.todo_editing
+                    && !s.cal_editing
+                    && !s.quick_editing
+                    && !s.quick_add_mode
+                    && !dragging
+                {
+                    s.expanded = false;
+                    s.pressed = -1;
                     s.drag_source = None;
                     s.drag_target = None;
                     s.is_dragging = false;
@@ -9472,16 +12071,22 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x202 => {
-                if let Some((from, _, _, dragged)) = s.quick_drag.take() {
+                if let Some(drag) = s.quick_drag.take() {
                     ReleaseCapture();
                     s.quick_drag_hover = None;
+                    s.reset_quick_drag_scroll();
+                    let from = drag.idx;
                     let x = (l as i16) as f64 / s.scale;
                     let y = ((l >> 16) as i16) as f64 / s.scale;
                     let hit = s.quick_hit(x, y);
                     if s.expanded && s.active_tab == TAB_QUICK && s.quick_input.trim().is_empty() {
-                        if dragged {
-                            let to =
-                                quick_drop_target(x, y, s.quick_scroll * 2, s.quick_items.len());
+                        if drag.active {
+                            let to = quick_drag_drop_target(
+                                x,
+                                y,
+                                s.quick_scroll * 2,
+                                s.quick_items.len(),
+                            );
                             if let Some(to) = to.filter(|&i| i < s.quick_items.len()) {
                                 if from < s.quick_items.len() && from != to {
                                     let item = s.quick_items.remove(from);
@@ -9514,7 +12119,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
-                if s.notice_shown() {
+                if s.notice_shown() && s.fullscreen_mode == FullscreenMode::None {
                     s.open_notice(hwnd);
                     return 0;
                 }
@@ -9660,7 +12265,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             _ => {}
                         }
                     }
-                    if !s.expanded {
+                    if !s.expanded && s.fullscreen_mode == FullscreenMode::None {
                         s.expanded = true;
                         s.layout(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -9777,6 +12382,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             }
                             s.shelf_hover = -1;
                             s.shelf_remove_hover = -1;
+                            s.shelf_anim.card_hover.reset();
+                            s.shelf_anim.rem_hover_t = 0.;
+                            s.shelf_anim.rem_hover_v = 0.;
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                         } else if let Some(idx) = clicked_idx {
                             if s.shelf_items[idx].is_group() {
@@ -9794,7 +12402,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x205 => {
-                if s.notice_shown() {
+                if s.notice_shown() && s.fullscreen_mode == FullscreenMode::None {
                     s.notice_until = None;
                     s.notice_hover = false;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -9884,12 +12492,28 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         return 0;
                     }
                 }
+                // Wheel inside the expanded synced lyrics viewport scrolls lyrics manually.
+                if msg == 0x020a
+                    && s.usable()
+                    && s.active_tab == TAB_MUSIC
+                    && s.lyrics_t == 1.
+                    && (LYRIC_TOP..s.panel_h - LYRIC_BOTTOM_PAD).contains(&y)
+                    && s.scroll_lyrics_by(delta, std::time::Instant::now())
+                {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    return 0;
+                }
+                let cal_rows = s.agenda_rows().1;
                 if msg == 0x020a
                     && s.usable()
                     && s.active_tab == TAB_CAL
-                    && s.calendar.selected_schedules().len() > 5
+                    && s.calendar.selected_schedules().len() > cal_rows
                 {
-                    let max_scroll = s.calendar.selected_schedules().len().saturating_sub(5);
+                    let max_scroll = s
+                        .calendar
+                        .selected_schedules()
+                        .len()
+                        .saturating_sub(cal_rows);
                     s.cal_scroll = if delta < 0. {
                         (s.cal_scroll + 1).min(max_scroll)
                     } else {
@@ -9940,7 +12564,30 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
-                if s.quick_drag.is_some() {
+                if let Some(drag) = s.quick_drag {
+                    if msg == 0x020a
+                        && drag.active
+                        && s.active_tab == TAB_QUICK
+                        && !s.quick_add_mode
+                    {
+                        let max_scroll = quick_max_scroll(s.quick_items.len());
+                        if max_scroll > 0 {
+                            s.quick_scroll = if delta < 0. {
+                                (s.quick_scroll + 1).min(max_scroll)
+                            } else {
+                                s.quick_scroll.saturating_sub(1)
+                            };
+                            s.reset_quick_drag_scroll();
+                            let (px, py) = s.quick_pointer;
+                            s.quick_drag_hover = quick_drag_drop_target(
+                                px,
+                                py,
+                                s.quick_scroll * 2,
+                                s.quick_items.len(),
+                            );
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
                     return 0;
                 }
                 if msg == 0x020a
@@ -10007,7 +12654,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x8004 => {
-                if s.dragging_out {
+                if s.dragging_out || s.fullscreen_mode != FullscreenMode::None {
                     return 0;
                 }
                 s.expanded = true;
@@ -10034,7 +12681,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 s.is_dragging = false;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8006 => {
@@ -10043,11 +12692,15 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 let paths = &*(w as *const Vec<String>);
                 s.add_shelf_items(paths, hwnd);
-                s.expanded = true;
+                if s.fullscreen_mode == FullscreenMode::None {
+                    s.expanded = true;
+                }
                 s.active_tab = TAB_SHELF;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8008 => {
@@ -10070,15 +12723,19 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     diagnostics::log("WARN","shelf","Browser image drop rejected: no supported HTTPS image source; format details recorded during extraction");
                     s.shelf_alert=Some("This content is not supported. Wisp could not find a direct HTTPS image source. Browser-local or login-protected images may not be accessible.".into());
                 }
-                s.expanded = true;
+                if s.fullscreen_mode == FullscreenMode::None {
+                    s.expanded = true;
+                }
                 s.active_tab = TAB_SHELF;
                 s.ole_drag_target = None;
                 s.layout(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             0x8007 => {
-                if s.dragging_out {
+                if s.dragging_out || s.fullscreen_mode != FullscreenMode::None {
                     return 0;
                 }
                 let screen_x = w as i32;
@@ -10093,13 +12750,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
             }
             0x215 => {
                 // WM_CAPTURECHANGED
-                if let Some((from, _, _, true)) = s.quick_drag.take() {
-                    s.quick_settling = Some(from);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                } else {
-                    s.quick_drag = None;
+                if let Some(drag) = s.quick_drag.take() {
+                    if drag.active {
+                        s.quick_settling = Some(drag.idx);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 s.quick_drag_hover = None;
+                s.reset_quick_drag_scroll();
                 s.end_input_drag();
             }
             0x100 if s.active_input().is_some() && w != 27 => {
@@ -10216,6 +12874,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x0008 => {
+                if s.modal_dialog_open {
+                    return 0;
+                }
                 if s.dragging_input().is_some() {
                     ReleaseCapture();
                 }
@@ -10246,6 +12907,16 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 s.end_input_drag();
                 if s.active_tab == TAB_QUICK {
+                    if let Some(drag) = s.quick_drag.take() {
+                        ReleaseCapture();
+                        s.quick_drag_hover = None;
+                        s.reset_quick_drag_scroll();
+                        if drag.active {
+                            s.quick_settling = Some(drag.idx);
+                        }
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return 0;
+                    }
                     if s.quick_add_mode {
                         s.quick_add_mode = false;
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -10339,6 +13010,8 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             0x7e | 0x2e0 => {
+                s.fullscreen_checked = None;
+                s.update_fullscreen(hwnd, std::time::Instant::now());
                 s.layout(hwnd);
                 return 0;
             }
@@ -10358,7 +13031,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
 /// Frame-thread pace, chosen by the UI thread at the end of each tick.
 const PACE_IDLE: u8 = 0;
 const PACE_AMBIENT: u8 = 1;
-const PACE_MOTION: u8 = 2;
+pub(crate) const PACE_MOTION: u8 = 2;
 #[link(name = "user32")]
 extern "system" {
     fn GetDC(hwnd: Hwnd) -> Handle;
@@ -10376,8 +13049,77 @@ extern "system" {
     fn IsIconic(hwnd: Hwnd) -> i32;
     fn GetClassNameW(hwnd: Hwnd, name: *mut u16, count: i32) -> i32;
 }
-/// Windows hidden by DWM (other virtual desktops, suspended Store apps) still report as visible.
-unsafe fn cloaked(hwnd: Hwnd) -> bool {
+/// Fullscreen state of the active foreground window on the primary display.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FullscreenMode {
+    /// Normal desktop or maximized window: notch is visible and interactive.
+    None,
+    /// Borderless / windowed-fullscreen game or fullscreen browser video on primary display:
+    /// notch stays visible as a passive click-through HUD (`WS_EX_TRANSPARENT`).
+    Borderless,
+    /// Exclusive Direct3D fullscreen (or DXGI topmost fullscreen) on primary display:
+    /// notch hides completely (`SW_HIDE`) with zero paint, layout, or screen capture work.
+    Exclusive,
+}
+struct ForegroundInfo {
+    quns: u32,
+    is_own: bool,
+    is_desktop_or_shell: bool,
+    visible_and_unminimized: bool,
+    rect: Rect,
+    screen_w: i32,
+    screen_h: i32,
+    style: u32,
+    ex_style: u32,
+}
+fn is_desktop_or_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+fn classify_fullscreen_mode(info: &ForegroundInfo) -> FullscreenMode {
+    const QUNS_BUSY: u32 = 2;
+    const QUNS_RUNNING_D3D_FULL_SCREEN: u32 = 3;
+    const QUNS_PRESENTATION_MODE: u32 = 4;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+
+    if info.is_own || info.is_desktop_or_shell || !info.visible_and_unminimized {
+        return FullscreenMode::None;
+    }
+    if info.screen_w <= 0 || info.screen_h <= 0 {
+        return FullscreenMode::None;
+    }
+    let r = info.rect;
+    if r.right <= r.left || r.bottom <= r.top {
+        return FullscreenMode::None;
+    }
+    let cx = r.left + (r.right - r.left) / 2;
+    let cy = r.top + (r.bottom - r.top) / 2;
+    let on_primary = (0..info.screen_w).contains(&cx) && (0..info.screen_h).contains(&cy);
+    if !on_primary {
+        return FullscreenMode::None;
+    }
+    if info.quns == QUNS_RUNNING_D3D_FULL_SCREEN {
+        return FullscreenMode::Exclusive;
+    }
+    let covers_primary =
+        r.left <= 0 && r.top <= 0 && r.right >= info.screen_w && r.bottom >= info.screen_h;
+    if !covers_primary {
+        return FullscreenMode::None;
+    }
+    let has_caption = (info.style & WS_CAPTION) == WS_CAPTION;
+    let is_topmost = (info.ex_style & WS_EX_TOPMOST) != 0;
+    if !has_caption && is_topmost {
+        return FullscreenMode::Exclusive;
+    }
+    if !has_caption || info.quns == QUNS_BUSY || info.quns == QUNS_PRESENTATION_MODE {
+        return FullscreenMode::Borderless;
+    }
+    FullscreenMode::None
+}
+unsafe fn dwm_get_window_attribute(hwnd: Hwnd, attr: u32, out: *mut c_void, size: u32) -> bool {
     static GET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| unsafe {
         let module = LoadLibraryW(wide("dwmapi.dll").as_ptr());
         if module.is_null() {
@@ -10391,8 +13133,65 @@ unsafe fn cloaked(hwnd: Hwnd) -> bool {
     }
     let get: unsafe extern "system" fn(Hwnd, u32, *mut c_void, u32) -> i32 =
         std::mem::transmute(*GET);
+    get(hwnd, attr, out, size) == 0
+}
+/// Visible screen bounds without invisible DWM resize borders; falls back to `GetWindowRect`.
+unsafe fn visible_window_rect(hwnd: Hwnd) -> Rect {
+    let mut r = Rect::default();
+    if dwm_get_window_attribute(
+        hwnd,
+        9,
+        (&mut r as *mut Rect).cast(),
+        size_of::<Rect>() as u32,
+    ) {
+        return r;
+    }
+    GetWindowRect(hwnd, &mut r);
+    r
+}
+/// Windows hidden by DWM (other virtual desktops, suspended Store apps) still report as visible.
+unsafe fn cloaked(hwnd: Hwnd) -> bool {
     let mut value = 0u32;
-    get(hwnd, 14, (&mut value as *mut u32).cast(), 4) == 0 && value != 0
+    dwm_get_window_attribute(hwnd, 14, (&mut value as *mut u32).cast(), 4) && value != 0
+}
+unsafe fn detect_fullscreen_mode(own: Hwnd, settings_hwnd: Hwnd) -> FullscreenMode {
+    let mut quns = 0u32;
+    if SHQueryUserNotificationState(&mut quns) != 0 {
+        quns = 0;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_null() {
+        return if quns == 3 {
+            FullscreenMode::Exclusive
+        } else {
+            FullscreenMode::None
+        };
+    }
+    let is_own = fg == own || (!settings_hwnd.is_null() && fg == settings_hwnd);
+    let visible_and_unminimized = IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 && !cloaked(fg);
+    let mut name = [0u16; 64];
+    let len = GetClassNameW(fg, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+    let class = String::from_utf16_lossy(&name[..len]);
+    let info = ForegroundInfo {
+        quns,
+        is_own,
+        is_desktop_or_shell: is_desktop_or_shell_class(&class),
+        visible_and_unminimized,
+        rect: visible_window_rect(fg),
+        screen_w: GetSystemMetrics(0),
+        screen_h: GetSystemMetrics(1),
+        style: GetWindowLongPtrW(fg, -16) as u32,
+        ex_style: GetWindowLongPtrW(fg, -20) as u32,
+    };
+    classify_fullscreen_mode(&info)
+}
+unsafe fn set_click_through(hwnd: Hwnd, enable: bool) {
+    let ex = GetWindowLongPtrW(hwnd, -20) as u32;
+    let next = if enable { ex | 0x20 } else { ex & !0x20 };
+    if next != ex {
+        SetWindowLongPtrW(hwnd, -20, next as isize);
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, 0x0037);
+    }
 }
 /// True when the topmost real window under `footprint` (screen pixels) is an app window rather than
 /// the desktop: something would sit behind the closed notch. Click-through overlays are ignored.
@@ -10678,7 +13477,7 @@ fn main() {
             return;
         }
         let hwnd = CreateWindowExW(
-            0x80000 | 0x80 | 0x8,
+            0x0800_0000 | 0x80000 | 0x80 | 0x8,
             class.as_ptr(),
             wide("Wisp").as_ptr(),
             0x80000000,
@@ -10717,8 +13516,11 @@ fn main() {
         state.apply_settings();
         state.snap_switches();
         SetWindowLongPtrW(hwnd, -21, (&mut *state) as *mut State as isize);
-        state.layout(hwnd);
-        ShowWindow(hwnd, 4);
+        state.update_fullscreen(hwnd, std::time::Instant::now());
+        if state.fullscreen_mode != FullscreenMode::Exclusive {
+            state.layout(hwnd);
+            ShowWindow(hwnd, 4);
+        }
         updater::health_ready();
         diagnostics::info("app", "Native window initialized successfully");
         let running = state.running.clone();
@@ -11036,8 +13838,13 @@ mod tests {
             assert_eq!(text, "a中z");
             editor.move_to(text, 0, false);
             editor.move_to(text, text.len(), true);
-            editor.replace(text, &"x".repeat(150));
-            assert_eq!(text.len(), if id == 1 { 100 } else { 80 });
+            editor.replace(text, &"x".repeat(600));
+            let expected = match id {
+                1 => 100,
+                4 => QUICK_CMD_LIMIT,
+                _ => 80,
+            };
+            assert_eq!(text.len(), expected);
         }
         assert!(s.todo_input.is_empty());
     }
@@ -11165,7 +13972,13 @@ mod tests {
         s.sync_quick_motion(true);
         let (x0, y0) = quick_card_pos(0);
         let (x1, y1) = quick_card_pos(1);
-        s.quick_drag = Some((0, x0 + 20., y0 + 20., true));
+        s.quick_drag = Some(QuickDrag {
+            idx: 0,
+            sx: x0 + 20.,
+            sy: y0 + 20.,
+            start_scroll_y: 0.,
+            active: true,
+        });
         s.quick_pointer = (x1 + 20., y1 + 20.);
         s.quick_drag_hover = Some(1);
 
@@ -11268,7 +14081,7 @@ mod tests {
             todos: Vec::new(),
             todo_input: String::new(),
             todo_editor: Default::default(),
-            input_editors: [100, 80, 80, 80].map(todo_input::Editor::with_limit),
+            input_editors: [100, 80, 80, QUICK_CMD_LIMIT].map(todo_input::Editor::with_limit),
             todo_editing: false,
             todo_scroll: 0,
             quick_items: tasks::default_quick_items(),
@@ -11283,8 +14096,12 @@ mod tests {
             quick_settling: None,
             quick_drag_lift: 0.,
             quick_drag_lift_v: 0.,
+            quick_drag_scroll_dir: 0,
+            quick_drag_scroll_t: 0.,
             quick_motion: Vec::new(),
             quick_add_mode: false,
+            quick_add_t: 0.,
+            quick_add_tv: 0.,
             quick_name_input: String::new(),
             quick_cmd_input: String::new(),
             quick_add_field: 0,
@@ -11301,6 +14118,14 @@ mod tests {
             agenda_key: (0, 0, 0),
             cal_scroll: 0,
             pomo: tasks::Pomodoro::new(),
+            pomo_anim: PomoAnim::default(),
+            music_anim: MusicAnim::default(),
+            cal_anim: CalAnim::new(2026, 11),
+            todo_anim: TodoAnim::default(),
+            shelf_anim: ShelfAnim::default(),
+            quick_anim: QuickAnim::default(),
+            notif_anim: NotifAnim::default(),
+            ui_animating: false,
             timer_t: 0.,
             timer_vel: 0.,
             alert_until: None,
@@ -11314,6 +14139,12 @@ mod tests {
             lyrics_tv: 0.,
             lyric_scroll: -1.,
             lyric_vel: 0.,
+            lyric_view_scroll: -1.,
+            lyric_view_vel: 0.,
+            lyric_manual_until: None,
+            lyric_manual_target: 0.,
+            lyric_follow_t: 0.,
+            lyric_follow_tv: 0.,
             lyric_heights: std::cell::RefCell::new(Vec::new()),
             lyric_hits: std::cell::RefCell::new(Vec::new()),
             play_pos: 0.,
@@ -11337,6 +14168,18 @@ mod tests {
             shelf_hover: -1,
             shelf_remove_hover: -1,
             tab_hover: -1,
+            header_hover_last: -1,
+            header_hover_clear_tab: usize::MAX,
+            header_hover_panel_w: 0.,
+            header_hover_x: 0.,
+            header_hover_vx: 0.,
+            header_hover_w: 0.,
+            header_hover_vw: 0.,
+            header_hover_a: 0.,
+            header_hover_va: 0.,
+            header_item_t: [0.; HEADER_HOVER_SLOTS],
+            header_item_v: [0.; HEADER_HOVER_SLOTS],
+            header_hover_moving: false,
             add_button_hover: false,
             active_folder: None,
             breadcrumb_hover: false,
@@ -11379,6 +14222,8 @@ mod tests {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            fullscreen_mode: FullscreenMode::None,
+            fullscreen_checked: None,
             deep_idle_ticks: 0,
             settings: settings::Settings::default(),
             main_hwnd: null_mut(),
@@ -11805,5 +14650,1475 @@ mod tests {
         // Bell bounce moves toward 0.0, badge_t moves toward 1.0
         assert!(state.notif_bell_bounce < 1.0);
         assert!(state.notif_badge_t > 0.0);
+    }
+
+    #[test]
+    fn browser_lyrics_gate_skips_excluded_sites_and_resumes_when_allowed() {
+        let mut s = create_test_state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.lyrics_tx = Some(tx);
+        s.lyrics_on = true;
+        s.settings.collapsed_lyrics = true;
+
+        // 1. Excluded browser video (e.g. Facebook/IG/TikTok): no request sent, Unsupported set, lyrics_on kept.
+        s.media = media::Media {
+            title: "Funny Reel".into(),
+            artist: "@creator".into(),
+            app: "chrome".into(),
+            playing: true,
+            lyrics_allowed: false,
+            ..Default::default()
+        };
+        s.request_lyrics();
+        assert!(
+            rx.try_recv().is_err(),
+            "must not send lyrics request for excluded site"
+        );
+        assert!(matches!(s.lyrics, lyrics::Status::Unsupported));
+        assert!(s.lyrics_key.is_empty());
+        assert!(s.lyrics_on, "lyrics_on preference must be preserved");
+        assert!(!s.collapsed_lyrics_active());
+        assert!(!s.lyrics_retryable());
+
+        // Even a forced retry must not send a request when disallowed.
+        s.retry_lyrics();
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(s.lyrics, lyrics::Status::Unsupported));
+
+        // 2. Same browser track becomes allowed (e.g. user returns to YouTube tab) -> immediately fetches.
+        s.media.lyrics_allowed = true;
+        s.request_lyrics();
+        let req = rx.try_recv().expect("expected lyrics request once allowed");
+        assert_eq!(req.title, "Funny Reel");
+        assert!(matches!(s.lyrics, lyrics::Status::Loading));
+
+        // 3. Switch back to an excluded site, then go idle -> Unsupported resets to NotFound when idle.
+        s.media = media::Media {
+            title: "Another Reel".into(),
+            artist: "@creator".into(),
+            app: "msedge".into(),
+            playing: true,
+            lyrics_allowed: false,
+            ..Default::default()
+        };
+        s.request_lyrics();
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(s.lyrics, lyrics::Status::Unsupported));
+        assert!(s.lyrics_on);
+
+        s.media = media::Media {
+            title: media::IDLE_TITLE.into(),
+            artist: media::IDLE_ARTIST.into(),
+            lyrics_allowed: false,
+            ..Default::default()
+        };
+        s.request_lyrics();
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(s.lyrics, lyrics::Status::NotFound));
+        assert!(s.lyrics_key.is_empty());
+        assert!(s.lyrics_on);
+    }
+
+    fn sample_synced_lyrics(count: usize) -> lyrics::Status {
+        lyrics::Status::Synced(
+            (0..count)
+                .map(|i| lyrics::Line {
+                    time: (i * 5) as f64,
+                    text: format!("Line {}", i + 1),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn lyric_manual_scroll_clamps_supports_touchpad_deltas_and_isolates_collapsed_scroll() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.lyrics_on = true;
+        s.lyrics_t = 1.;
+        s.panel_h = NP_LYRICS_H;
+        s.play_pos = 5.; // lyric_target() == 1.0
+        s.lyrics = sample_synced_lyrics(5);
+        s.lyric_scroll = 1.;
+        s.lyric_view_scroll = 1.;
+
+        let now = std::time::Instant::now();
+        // Half-notch touchpad delta (-60) advances by 0.625 lines.
+        assert!(s.scroll_lyrics_by(-60., now));
+        assert!(s.lyric_manual_until.is_some());
+        assert!((s.lyric_manual_target - 1.625).abs() < 1e-6);
+
+        // Repeated scroll down clamps at last line index (4.0).
+        for _ in 0..10 {
+            assert!(s.scroll_lyrics_by(-120., now));
+        }
+        assert!((s.lyric_manual_target - 4.).abs() < 1e-6);
+
+        // Advance one frame: view scroll moves toward 4.0 while collapsed lyric_scroll stays at 1.0.
+        s.advance(0.016);
+        assert!(s.lyric_view_scroll > 1.);
+        assert!((s.lyric_scroll - 1.).abs() < 1e-6);
+        assert!(s.lyric_follow_t > 0.);
+
+        // Repeated scroll up clamps at 0.0.
+        for _ in 0..10 {
+            assert!(s.scroll_lyrics_by(120., now));
+        }
+        assert!((s.lyric_manual_target - 0.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lyric_manual_scroll_ignores_single_line_and_non_synced() {
+        let mut s = create_test_state();
+        let now = std::time::Instant::now();
+        for status in [
+            lyrics::Status::Plain(Vec::new()),
+            lyrics::Status::Plain(vec!["Only one".into()]),
+            lyrics::Status::NotFound,
+            sample_synced_lyrics(1),
+        ] {
+            s.lyrics = status;
+            assert!(!s.scroll_lyrics_by(-120., now));
+            assert!(s.lyric_manual_until.is_none());
+        }
+    }
+
+    #[test]
+    fn plain_lyrics_target_estimates_evenly_handles_zero_duration_and_stays_out_of_collapsed() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.lyrics_on = true;
+        s.lyrics_t = 1.;
+        s.settings.collapsed_lyrics = true;
+        s.media.playing = true;
+        s.media.duration = 200;
+        s.lyrics = lyrics::Status::Plain(
+            (1..=5).map(|i| format!("Plain line {i}")).collect(),
+        );
+
+        s.play_pos = 0.;
+        assert!((s.lyric_target() - 0.).abs() < 1e-6);
+        s.play_pos = 100.;
+        assert!((s.lyric_target() - 2.).abs() < 1e-6);
+        s.play_pos = 250.;
+        assert!((s.lyric_target() - 4.).abs() < 1e-6);
+
+        // Zero duration must not divide by zero.
+        s.media.duration = 0;
+        assert_eq!(s.lyric_target(), 0.);
+
+        // Plain lyrics never appear in the collapsed notch pill.
+        assert!(!s.collapsed_lyrics_active());
+
+        // Plain lyrics with >1 line support manual wheel scrolling + Follow, but clicking a line never seeks.
+        let now = std::time::Instant::now();
+        assert!(s.scroll_lyrics_by(-120., now));
+        assert!(s.lyric_manual_until.is_some());
+        s.play_pos = 42.;
+        s.music_click(MEDIA_X + 10., 9002);
+        assert_eq!(s.play_pos, 42.);
+        assert!(s.lyric_manual_until.is_some());
+    }
+
+    #[test]
+    fn lyric_manual_auto_follows_on_timeout_collapse_toggle_and_reduced_motion() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.lyrics_on = true;
+        s.lyrics_t = 1.;
+        s.panel_h = NP_LYRICS_H;
+        s.play_pos = 5.; // lyric_target() == 1.0
+        s.lyrics = sample_synced_lyrics(5);
+        s.lyric_scroll = 1.;
+        s.lyric_view_scroll = 1.;
+
+        // Expired timeout clears manual mode.
+        s.lyric_manual_target = 3.5;
+        s.lyric_manual_until =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        s.advance(0.016);
+        assert!(s.lyric_manual_until.is_none());
+
+        // Reduced motion snaps view scroll and follow button immediately.
+        let now = std::time::Instant::now();
+        s.reduced_motion = true;
+        assert!(s.scroll_lyrics_by(-240., now));
+        s.advance(0.016);
+        assert!((s.lyric_view_scroll - s.lyric_manual_target).abs() < 1e-6);
+        assert!((s.lyric_follow_t - 1.).abs() < 1e-6);
+        assert_eq!(s.lyric_view_vel, 0.);
+        assert_eq!(s.lyric_follow_tv, 0.);
+
+        // Collapsing clears manual mode and snaps back to lyric_target().
+        s.expanded = false;
+        s.advance(0.016);
+        assert!(s.lyric_manual_until.is_none());
+        assert!((s.lyric_view_scroll - 1.).abs() < 1e-6);
+        assert_eq!(s.lyric_follow_t, 0.);
+
+        // Toggling lyrics off also clears manual mode.
+        s.expanded = true;
+        assert!(s.scroll_lyrics_by(-120., now));
+        s.lyrics_on = false;
+        s.advance(0.016);
+        assert!(s.lyric_manual_until.is_none());
+    }
+
+    #[test]
+    fn lyric_follow_button_hit_takes_priority_over_lyric_lines_and_resets_manual_mode() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.lyrics_on = true;
+        s.lyrics_t = 1.;
+        s.panel_h = NP_LYRICS_H;
+        s.lyrics = sample_synced_lyrics(5);
+        let (fx, fy, fw, fh) = s.lyric_follow_rect();
+        s.lyric_hits
+            .borrow_mut()
+            .push((fy - 4., fy + fh + 4., 0));
+        s.lyric_follow_t = 1.;
+        s.lyric_manual_until = Some(std::time::Instant::now() + LYRIC_MANUAL_TIMEOUT);
+
+        // Follow pill wins over underlying lyric line.
+        assert_eq!(s.music_hit(fx + fw * 0.5, fy + fh * 0.5), 9);
+        s.music_click(fx + fw * 0.5, 9);
+        assert!(s.lyric_manual_until.is_none());
+
+        // Once Follow is hidden, the underlying lyric line is clickable again.
+        s.lyric_follow_t = 0.;
+        assert_eq!(s.music_hit(fx + fw * 0.5, fy + fh * 0.5), 9000);
+    }
+
+    #[test]
+    fn lyric_line_click_clears_manual_mode() {
+        let mut s = create_test_state();
+        s.lyrics = sample_synced_lyrics(5);
+        s.lyric_manual_until = Some(std::time::Instant::now() + LYRIC_MANUAL_TIMEOUT);
+        s.music_click(MEDIA_X + 10., 9002);
+        assert!(s.lyric_manual_until.is_none());
+        assert!((s.play_pos - 10.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lyric_wheel_scrolls_inside_viewport_and_switches_tab_in_header() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                NP_W as i32,
+                NP_LYRICS_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+
+            let mut s = create_test_state();
+            s.smoke = true;
+            s.scale = 1.0;
+            s.expanded = true;
+            s.progress = 1.0;
+            s.active_tab = TAB_MUSIC;
+            s.tab_from = TAB_MUSIC;
+            s.tab_to = TAB_MUSIC;
+            s.tab_t = 1.0;
+            s.lyrics_on = true;
+            s.lyrics_t = 1.0;
+            s.panel_w = NP_W;
+            s.panel_h = NP_LYRICS_H;
+            s.lyrics = sample_synced_lyrics(5);
+            s.lyric_scroll = 0.;
+            s.lyric_view_scroll = 0.;
+            assert!(s.usable());
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            let mut r = Rect::default();
+            GetWindowRect(hwnd, &mut r);
+            let wheel_down = ((-120i16 as u16) as usize) << 16;
+
+            // Inside lyrics viewport -> scrolls lyrics, stays on TAB_MUSIC.
+            let y_in_lyrics = ((r.top + (LYRIC_TOP as i32 + 20)) as u16 as isize) << 16;
+            let x_mid = (r.left + 100) as u16 as isize;
+            procedure(hwnd, 0x020A, wheel_down, y_in_lyrics | x_mid);
+            assert_eq!(s.active_tab, TAB_MUSIC);
+            assert!(s.lyric_manual_until.is_some());
+            assert!(s.lyric_manual_target > 0.);
+
+            // In header -> switches tab away from TAB_MUSIC.
+            let y_in_header = ((r.top + 16) as u16 as isize) << 16;
+            procedure(hwnd, 0x020A, wheel_down, y_in_header | x_mid);
+            assert_eq!(s.active_tab, TAB_MUSIC + 1);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn quick_add_spring_animates_snaps_on_reduced_motion_and_resets_on_leave() {
+        let (go0, gdy0, fo0, fdy0) = quick_add_mix(0.);
+        assert!((go0 - 1.).abs() < 1e-6 && gdy0 == 0. && fo0 == 0. && (fdy0 - 12.).abs() < 1e-6);
+        let (go1, gdy1, fo1, fdy1) = quick_add_mix(1.);
+        assert!(go1 == 0. && (gdy1 - 10.).abs() < 1e-6 && (fo1 - 1.).abs() < 1e-6 && fdy1 == 0.);
+        // Out-of-range spring overshoot clamps cleanly.
+        assert_eq!(quick_add_mix(-0.05), quick_add_mix(0.));
+        assert_eq!(quick_add_mix(1.05), quick_add_mix(1.));
+        // Mid-crossover avoids double-exposure.
+        let (gom, _, fom, _) = quick_add_mix(0.35);
+        assert!(gom < 0.2 && fom < 0.1);
+
+        let mut s = create_test_state();
+        s.smoke = true;
+        s.expanded = true;
+        s.active_tab = TAB_QUICK;
+        s.quick_add_mode = true;
+
+        assert!(s.advance(0.016));
+        assert!(s.quick_add_t > 0. && s.quick_add_t < 1.);
+
+        // Reduced motion snaps immediately with zero velocity.
+        s.reduced_motion = true;
+        s.advance(0.016);
+        assert_eq!(s.quick_add_t, 1.);
+        assert_eq!(s.quick_add_tv, 0.);
+
+        // Committing keeps typed inputs intact while fading out, then clears once hidden.
+        s.reduced_motion = false;
+        s.quick_name_input = "Calc".into();
+        s.quick_cmd_input = "calc".into();
+        s.commit_quick_item();
+        assert!(!s.quick_add_mode);
+        s.advance(0.016);
+        assert!(s.quick_add_t > 0.32);
+        assert_eq!(s.quick_name_input, "Calc");
+        assert_eq!(s.quick_cmd_input, "calc");
+        for _ in 0..80 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_add_t, 0.);
+        assert!(s.quick_name_input.is_empty());
+        assert!(s.quick_cmd_input.is_empty());
+
+        // Leaving Quick Access or collapsing clears quick_add_mode and snaps quick_add_t to 0.
+        s.quick_add_mode = true;
+        s.quick_add_t = 1.;
+        s.active_tab = TAB_MUSIC;
+        s.advance(0.016);
+        assert!(!s.quick_add_mode);
+        assert_eq!(s.quick_add_t, 0.);
+        assert_eq!(s.quick_add_tv, 0.);
+
+        s.active_tab = TAB_QUICK;
+        s.quick_add_mode = true;
+        s.quick_add_t = 1.;
+        s.expanded = false;
+        s.advance(0.016);
+        assert!(!s.quick_add_mode);
+        assert_eq!(s.quick_add_t, 0.);
+        assert_eq!(s.quick_add_tv, 0.);
+    }
+
+    #[test]
+    fn quick_browse_fills_long_path_auto_names_and_preserves_existing_name() {
+        let mut s = create_test_state();
+        s.active_tab = TAB_QUICK;
+        assert_ne!(s.quick_hit(QUICK_BROWSE_X + 10., 210.), 6014);
+        s.quick_add_mode = true;
+        assert_eq!(s.quick_hit(QUICK_BROWSE_X + 10., 210.), 6014);
+
+        let long_path = r"C:\Users\tester\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Discord Inc\VeryLongFolderName\Discord.lnk";
+        assert!(long_path.len() > 100);
+        s.apply_quick_browse_path(long_path);
+        assert_eq!(s.quick_cmd_input, long_path);
+        assert_eq!(s.input_editors[3].caret, long_path.len());
+        assert_eq!(s.quick_name_input, "Discord");
+        assert_eq!(s.input_editors[2].caret, "Discord".len());
+
+        // Preserves existing custom name when picking another executable.
+        s.quick_name_input = "My App".into();
+        s.apply_quick_browse_path(r"C:\Program Files\Example\app.exe");
+        assert_eq!(s.quick_cmd_input, r"C:\Program Files\Example\app.exe");
+        assert_eq!(s.quick_name_input, "My App");
+
+        // Whitespace-only or control-only paths are no-ops.
+        s.apply_quick_browse_path("   ");
+        assert_eq!(s.quick_cmd_input, r"C:\Program Files\Example\app.exe");
+        assert_eq!(s.quick_name_input, "My App");
+
+        // Whitespace-only name is treated as empty and replaced with the file stem.
+        s.quick_name_input = "   ".into();
+        s.apply_quick_browse_path(r"C:\Tools\Code.exe");
+        assert_eq!(s.quick_cmd_input, r"C:\Tools\Code.exe");
+        assert_eq!(s.quick_name_input, "Code");
+
+        // Paths longer than QUICK_CMD_LIMIT cap cleanly at QUICK_CMD_LIMIT.
+        let huge = format!(r"C:\{}\tool.exe", "a".repeat(600));
+        s.apply_quick_browse_path(&huge);
+        assert_eq!(s.quick_cmd_input.chars().count(), QUICK_CMD_LIMIT);
+    }
+
+    #[test]
+    fn modal_dialog_open_preserves_quick_add_mode_on_killfocus() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                QUICK_W as i32,
+                QUICK_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+
+            let mut s = create_test_state();
+            s.smoke = false;
+            s.expanded = true;
+            s.active_tab = TAB_QUICK;
+            s.quick_add_mode = true;
+            s.modal_dialog_open = true;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            procedure(hwnd, 0x0008, 0, 0);
+            assert!(s.quick_add_mode);
+            assert!(s.expanded);
+
+            procedure(hwnd, 0x2a3, 0, 0);
+            assert!(s.quick_add_mode);
+            assert!(s.expanded);
+
+            // Smoke mode skips opening any real OS dialog on WM_QUICK_BROWSE.
+            s.smoke = true;
+            s.modal_dialog_open = false;
+            procedure(hwnd, WM_QUICK_BROWSE, 0, 0);
+            assert!(!s.modal_dialog_open);
+            assert!(s.quick_add_mode);
+
+            // Without modal_dialog_open, WM_KILLFOCUS closes quick_add_mode as usual.
+            procedure(hwnd, 0x0008, 0, 0);
+            assert!(!s.quick_add_mode);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn quick_drag_drop_target_clamps_edge_overshoot_for_scrollable_grid() {
+        // Edge scroll zone classification (cursor + card edge, unbounded vertical overshoot)
+        assert_eq!(
+            quick_drag_scroll_zone(100., 20., 0., 44.),
+            Some((-1, QUICK_DRAG_SCROLL_FAST))
+        );
+        let (top_dir, top_int) = quick_drag_scroll_zone(100., 100., 86., 130.).unwrap();
+        assert_eq!(top_dir, -1);
+        assert!(top_int > QUICK_DRAG_SCROLL_FAST && top_int <= QUICK_DRAG_SCROLL_SLOW);
+        // Card top touching top edge triggers scroll up even if cursor is below QUICK_DRAG_SCROLL_TOP_Y
+        assert!(quick_drag_scroll_zone(100., 120., 82., 126.).is_some_and(|(d, _)| d == -1));
+        // Neutral middle zone
+        assert_eq!(quick_drag_scroll_zone(100., 160., 138., 182.), None);
+        // Card bottom touching bottom edge triggers scroll down even if cursor is above QUICK_DRAG_SCROLL_BOT_Y
+        assert!(quick_drag_scroll_zone(100., 202., 196., 240.).is_some_and(|(d, _)| d == 1));
+        let (bot_dir, bot_int) = quick_drag_scroll_zone(100., 225., 205., 249.).unwrap();
+        assert_eq!(bot_dir, 1);
+        assert!(bot_int > QUICK_DRAG_SCROLL_FAST && bot_int <= QUICK_DRAG_SCROLL_SLOW);
+        // Pulling far below the notch keeps scrolling at fast speed instead of stalling
+        assert_eq!(
+            quick_drag_scroll_zone(100., 500., 480., 524.),
+            Some((1, QUICK_DRAG_SCROLL_FAST))
+        );
+        // Dragging far left/right outside horizontal tolerance stops auto-scroll
+        assert_eq!(
+            quick_drag_scroll_zone(-QUICK_DRAG_OVERSHOOT_X - 10., 225., 205., 249.),
+            None
+        );
+        assert_eq!(
+            quick_drag_scroll_zone(QUICK_W + QUICK_DRAG_OVERSHOOT_X + 10., 225., 205., 249.),
+            None
+        );
+
+        // Scrollable list (10 items -> max_scroll = 2) clamps vertical & slight horizontal overshoot
+        assert_eq!(quick_drag_drop_target(80., 265., 2, 10), Some(6));
+        assert_eq!(quick_drag_drop_target(80., 500., 2, 10), Some(6));
+        assert_eq!(quick_drag_drop_target(300., 265., 4, 10), Some(9));
+        assert_eq!(quick_drag_drop_target(80., 20., 2, 10), Some(2));
+        assert_eq!(quick_drag_drop_target(4., 265., 2, 10), Some(6));
+        assert_eq!(quick_drag_drop_target(QUICK_W - 4., 265., 2, 10), Some(7));
+        assert_eq!(
+            quick_drag_drop_target(-QUICK_DRAG_OVERSHOOT_X - 10., 265., 2, 10),
+            None
+        );
+        assert_eq!(
+            quick_drag_drop_target(QUICK_W + QUICK_DRAG_OVERSHOOT_X + 10., 265., 2, 10),
+            None
+        );
+
+        // Odd item counts (7 and 9 items -> partial last row with empty bottom-right slot)
+        assert_eq!(quick_drag_drop_target(80., 265., 2, 7), Some(6));
+        assert_eq!(quick_drag_drop_target(300., 265., 2, 7), Some(5));
+        assert_eq!(quick_drag_drop_target(80., 265., 4, 9), Some(8));
+        assert_eq!(quick_drag_drop_target(300., 265., 4, 9), Some(7));
+
+        // Non-scrollable list (6 items -> max_scroll = 0) never accepts out-of-grid overshoot
+        assert_eq!(quick_drag_drop_target(80., 265., 0, 6), None);
+        assert_eq!(quick_drag_drop_target(80., 20., 0, 6), None);
+
+        // Edge fade: actively dragged cards stay opaque at clamped bounds, while settling
+        // off-screen cards fade to 0 before reaching the search bar or panel bottom.
+        let bottom_row_y = QUICK_Y0 + (QUICK_ROWS - 1) as f64 * QUICK_ROW_STEP;
+        let bottom_clip_y = QUICK_H - QUICK_CARD_H;
+        assert_eq!(
+            quick_card_edge_fade(QUICK_Y0 - 8., bottom_row_y, bottom_clip_y, true),
+            1.0
+        );
+        assert_eq!(
+            quick_card_edge_fade(70., bottom_row_y, bottom_clip_y, false),
+            0.0
+        );
+        assert_eq!(
+            quick_card_edge_fade(bottom_clip_y + 4., bottom_row_y, bottom_clip_y, false),
+            0.0
+        );
+        assert_eq!(
+            quick_card_edge_fade(QUICK_Y0, bottom_row_y, bottom_clip_y, false),
+            1.0
+        );
+    }
+
+    #[test]
+    fn quick_drag_autoscroll_steps_glues_card_and_updates_hover() {
+        let mut s = create_test_state();
+        s.active_tab = TAB_QUICK;
+        s.tab_to = TAB_QUICK;
+        s.panel_w = QUICK_W;
+        s.panel_h = QUICK_H;
+        s.expanded = true;
+        while s.quick_items.len() < 10 {
+            s.quick_items.push(tasks::QuickItem {
+                name: format!("App {}", s.quick_items.len()),
+                command: "notepad".into(),
+            });
+        }
+        s.sync_quick_motion(true);
+
+        let (x0, y0) = quick_card_pos(0);
+        // Pre-threshold drag (active = false) never auto-scrolls.
+        s.quick_drag = Some(QuickDrag {
+            idx: 0,
+            sx: x0 + 20.,
+            sy: y0 + 20.,
+            start_scroll_y: 0.,
+            active: false,
+        });
+        s.quick_pointer = (x0 + 20., 225.);
+        for _ in 0..20 {
+            s.advance(0.05);
+        }
+        assert_eq!(s.quick_scroll, 0);
+        assert_eq!(s.quick_drag_scroll_dir, 0);
+
+        // Active drag in bottom zone dwells ~0.11s before stepping to row 1, then row 2.
+        s.quick_drag = Some(QuickDrag {
+            idx: 0,
+            sx: x0 + 20.,
+            sy: y0 + 20.,
+            start_scroll_y: 0.,
+            active: true,
+        });
+        s.quick_drag_hover = quick_drag_drop_target(x0 + 20., 225., 0, s.quick_items.len());
+        assert_eq!(s.quick_drag_hover, Some(4));
+
+        // First tick arms dwell; next 5 ticks (0.08s < 0.11s) must not scroll yet.
+        for _ in 0..6 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_scroll, 0);
+        assert_eq!(s.quick_drag_scroll_dir, 1);
+
+        // Passing 0.11s steps quick_scroll 0 -> 1 and updates hover to slot 6 (bottom-left of row 1..3).
+        for _ in 0..3 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_scroll, 1);
+        assert_eq!(s.quick_drag_hover, Some(6));
+
+        // Pulling far below the notch (y = 420) keeps scrolling cleanly to row 2 (max_scroll).
+        s.quick_pointer = (x0 + 20., 420.);
+        for _ in 0..10 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_scroll, 2);
+        assert_eq!(s.quick_drag_hover, Some(8));
+        assert_eq!(s.quick_drag_scroll_dir, 0);
+
+        // Dragged card's screen Y stays glued to pointer (clamped inside viewport) despite scroll=2.
+        s.reduced_motion = true;
+        s.advance(0.016);
+        assert_eq!(s.quick_scroll_pos, 2.);
+        let clamped_screen_y = s.quick_motion[0].y - s.quick_scroll_pos * QUICK_ROW_STEP;
+        assert!((clamped_screen_y - (QUICK_H - QUICK_CARD_H - 2.)).abs() < 0.01);
+
+        // Moving pointer to middle neutral zone tracks cursor 1:1 on screen despite scroll=2.
+        s.quick_pointer = (x0 + 20., 160.);
+        s.advance(0.016);
+        assert_eq!(s.quick_drag_scroll_dir, 0);
+        let mid_screen_y = s.quick_motion[0].y - s.quick_scroll_pos * QUICK_ROW_STEP;
+        assert!((mid_screen_y - (y0 + (160. - (y0 + 20.)))).abs() < 0.01);
+
+        // Dragging into top fast zone auto-scrolls back up from 2 -> 1 -> 0.
+        s.reduced_motion = false;
+        s.quick_pointer = (x0 + 20., 40.);
+        for _ in 0..18 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_scroll, 0);
+        assert_eq!(s.quick_drag_scroll_dir, 0);
+        assert_eq!(s.quick_drag_hover, Some(0));
+    }
+
+    #[test]
+    fn quick_drag_wheel_scrolls_and_cancel_messages_reset_autoscroll() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                QUICK_W as i32,
+                QUICK_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+
+            let mut s = create_test_state();
+            s.smoke = true;
+            s.scale = 1.0;
+            s.expanded = true;
+            s.progress = 1.0;
+            s.active_tab = TAB_QUICK;
+            s.tab_from = TAB_QUICK;
+            s.tab_to = TAB_QUICK;
+            s.tab_t = 1.0;
+            s.panel_w = QUICK_W;
+            s.panel_h = QUICK_H;
+            s.quick_items = (0..10)
+                .map(|i| tasks::QuickItem {
+                    name: format!("App {i}"),
+                    command: "notepad".into(),
+                })
+                .collect();
+            s.sync_quick_motion(true);
+            assert!(s.usable());
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            let pack =
+                |x: i16, y: i16| -> isize { ((y as u16 as isize) << 16) | (x as u16 as isize) };
+            let mut r = Rect::default();
+            GetWindowRect(hwnd, &mut r);
+            let wheel_down = ((-120i16 as u16) as usize) << 16;
+            let screen_l =
+                (((r.top + 160) as u16 as isize) << 16) | ((r.left + 100) as u16 as isize);
+
+            let (x0, y0) = quick_card_pos(0);
+            // Pre-threshold press: vertical wheel is consumed without scrolling or switching tabs.
+            procedure(hwnd, 0x201, 0, pack((x0 + 20.) as i16, (y0 + 20.) as i16));
+            assert!(s.quick_drag.is_some_and(|d| !d.active && d.idx == 0));
+            procedure(hwnd, 0x020A, wheel_down, screen_l);
+            assert_eq!(s.quick_scroll, 0);
+            assert_eq!(s.active_tab, TAB_QUICK);
+
+            // Active drag + vertical wheel steps quick_scroll, updates hover, resets dwell, keeps tab.
+            procedure(hwnd, 0x200, 0, pack((x0 + 20.) as i16, 225));
+            assert!(s.quick_drag.is_some_and(|d| d.active));
+            assert_eq!(s.quick_drag_hover, Some(4));
+            s.quick_drag_scroll_dir = 1;
+            s.quick_drag_scroll_t = 0.05;
+            procedure(hwnd, 0x020A, wheel_down, screen_l);
+            assert_eq!(s.quick_scroll, 1);
+            assert_eq!(s.quick_drag_hover, Some(6));
+            assert_eq!(s.quick_drag_scroll_dir, 0);
+            assert_eq!(s.quick_drag_scroll_t, 0.);
+            assert_eq!(s.active_tab, TAB_QUICK);
+
+            // Horizontal wheel during drag is consumed without scrolling or switching tabs.
+            procedure(hwnd, 0x020E, wheel_down, screen_l);
+            assert_eq!(s.quick_scroll, 1);
+            assert_eq!(s.active_tab, TAB_QUICK);
+
+            // Escape cancels active drag, settles dragged item, and resets auto-scroll state.
+            s.quick_drag_scroll_dir = 1;
+            s.quick_drag_scroll_t = 0.1;
+            procedure(hwnd, 0x100, 27, 0);
+            assert!(s.quick_drag.is_none());
+            assert_eq!(s.quick_settling, Some(0));
+            assert!(s.quick_drag_hover.is_none());
+            assert_eq!(s.quick_drag_scroll_dir, 0);
+            assert_eq!(s.quick_drag_scroll_t, 0.);
+
+            // Dragging while scrolled records start_scroll_y and reorders into scrolled overshoot slot.
+            s.quick_scroll = 1;
+            s.quick_scroll_pos = 1.;
+            let moved_name = s.quick_items[2].name.clone();
+            procedure(hwnd, 0x201, 0, pack((x0 + 20.) as i16, (y0 + 20.) as i16));
+            let started = s.quick_drag.unwrap();
+            assert_eq!(started.idx, 2);
+            assert!((started.start_scroll_y - QUICK_ROW_STEP).abs() < 1e-6);
+            procedure(hwnd, 0x200, 0, pack(300, 265));
+            assert_eq!(s.quick_drag_hover, Some(7));
+            procedure(hwnd, 0x202, 0, pack(300, 265));
+            assert!(s.quick_drag.is_none());
+            assert_eq!(s.quick_items[7].name, moved_name);
+            assert_eq!(s.quick_settling, Some(7));
+
+            // WM_CAPTURECHANGED cancels active drag and resets auto-scroll state.
+            procedure(hwnd, 0x201, 0, pack((x0 + 20.) as i16, (y0 + 20.) as i16));
+            procedure(hwnd, 0x200, 0, pack((x0 + 20.) as i16, 225));
+            s.quick_drag_scroll_dir = -1;
+            s.quick_drag_scroll_t = 0.1;
+            procedure(hwnd, 0x215, 0, 0);
+            assert!(s.quick_drag.is_none());
+            assert_eq!(s.quick_settling, Some(2));
+            assert!(s.quick_drag_hover.is_none());
+            assert_eq!(s.quick_drag_scroll_dir, 0);
+            assert_eq!(s.quick_drag_scroll_t, 0.);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn hover_box_snaps_on_fresh_entry_glides_and_fades_cleanly() {
+        let mut hb = HoverBox::default();
+        // Fresh entry snaps position/size and starts fading in.
+        assert!(hb.advance(Some((1, 40., 80., 20., 20.)), None, false, 0.016));
+        assert_eq!((hb.x, hb.y, hb.w, hb.h), (40., 80., 20., 20.));
+        assert_eq!(hb.last, 1);
+        assert!(hb.a > 0. && hb.a < 1.);
+        for _ in 0..40 {
+            hb.advance(Some((1, 40., 80., 20., 20.)), None, false, 0.016);
+        }
+        assert!((hb.a - 1.).abs() < 0.01);
+
+        // Moving to a second target glides x/y/w/h smoothly.
+        hb.advance(Some((2, 100., 120., 40., 24.)), None, false, 0.016);
+        hb.advance(Some((2, 100., 120., 40., 24.)), None, false, 0.016);
+        assert!(hb.x > 40. && hb.x < 100.);
+        assert!(hb.y > 80. && hb.y < 120.);
+        assert!(hb.w > 20. && hb.w < 40.);
+        assert_eq!(hb.last, 2);
+
+        // Leaving fades alpha to 0 while honoring anchor, then clears last.
+        for _ in 0..45 {
+            hb.advance(None, Some((100., 120., 40., 24.)), false, 0.016);
+        }
+        assert_eq!(hb.a, 0.);
+        assert_eq!(hb.last, -1);
+
+        // Reduced motion snaps immediately.
+        hb.advance(Some((3, 12., 18., 30., 22.)), None, true, 0.016);
+        assert_eq!((hb.x, hb.y, hb.w, hb.h, hb.a), (12., 18., 30., 22., 1.));
+        assert!(hb.reset());
+        assert_eq!((hb.a, hb.last), (0., -1));
+    }
+
+    #[test]
+    fn pomo_music_and_calendar_month_animations_transition_cleanly() {
+        // Calendar month mix is directional and non-overlapping at midpoint.
+        let (out_o_start, out_dx_next, in_o_start, in_dx_next) = cal_month_mix(0.1, 1.);
+        let (_, out_dx_prev, _, in_dx_prev) = cal_month_mix(0.1, -1.);
+        assert!(out_o_start > 0.5 && in_o_start == 0.);
+        assert!(out_dx_next < 0. && in_dx_next > 0.);
+        assert!(out_dx_prev > 0. && in_dx_prev < 0.);
+        let (out_o_end, _, in_o_end, in_dx_end) = cal_month_mix(1., 1.);
+        assert_eq!((out_o_end, in_o_end, in_dx_end), (0., 1., 0.));
+
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.progress = 1.;
+
+        // Pomodoro: segmented pill glide, phase color blend, stepper fade on Start, Start->Pause color.
+        s.active_tab = TAB_POMO;
+        s.pomo.select(tasks::Phase::Short);
+        s.hover = 4010;
+        s.advance(0.016);
+        s.advance(0.016);
+        assert!(s.pomo_anim.seg_pos > 0. && s.pomo_anim.seg_pos < 1.);
+        assert!(s.pomo_anim.color_t > 0. && s.pomo_anim.color_t < 1.);
+        assert!(s.pomo_anim.reset_hover > 0.);
+        assert!(s.ui_animating);
+
+        s.pomo.toggle(std::time::Instant::now());
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!((s.pomo_anim.seg_pos - 1.).abs() < 0.01);
+        assert!((s.pomo_anim.color_t - 1.).abs() < 0.01);
+        assert!(s.pomo_anim.step_t < 0.01);
+        assert!((s.pomo_anim.run_t - 1.).abs() < 0.01);
+
+        // Now Playing: transport hover/press, lyrics disc morph, volume/scrubber/Follow springs.
+        s.active_tab = TAB_MUSIC;
+        s.lyrics_on = true;
+        s.hover = 0;
+        s.pressed = 0;
+        s.advance(0.016);
+        s.advance(0.016);
+        assert!(s.music_anim.btn_hover[0] > 0.);
+        assert!(s.music_anim.btn_press[0] > 0.);
+        assert!(s.music_anim.lyrics_btn_t > 0. && s.music_anim.lyrics_btn_t < 1.);
+        s.hover = 7;
+        s.advance(0.016);
+        assert!(s.music_anim.vol_th_t > 0.);
+        s.hover = 8;
+        s.advance(0.016);
+        assert!(s.music_anim.seek_th_t > 0.);
+        s.hover = 9;
+        s.advance(0.016);
+        assert!(s.music_anim.follow_hover > 0.);
+
+        // Calendar: next/prev month directional slide, gliding day hover, and agenda scroll spring.
+        s.active_tab = TAB_CAL;
+        s.hover = 5105;
+        s.advance(0.016);
+        assert!(s.cal_anim.day_hover.a > 0.);
+        let prev_day_x = s.cal_anim.day_hover.x;
+        s.hover = 5106;
+        s.advance(0.016);
+        assert!(s.cal_anim.day_hover.x > prev_day_x);
+
+        s.calendar.next_month();
+        s.advance(0.016);
+        assert_eq!(s.cal_anim.month_dir, 1.);
+        assert_eq!(s.cal_anim.from_month, (2026, 11));
+        assert!(s.cal_anim.month_t > 0. && s.cal_anim.month_t < 1.);
+        assert_eq!(s.cal_anim.day_hover.a, 0.);
+
+        s.calendar.prev_month();
+        s.advance(0.016);
+        assert_eq!(s.cal_anim.month_dir, -1.);
+        assert_eq!(s.cal_anim.from_month, (2026, 12));
+
+        // Reduced motion snaps everything in one tick.
+        s.reduced_motion = true;
+        s.advance(0.016);
+        assert_eq!(s.cal_anim.month_t, 1.);
+        assert_eq!(s.music_anim.lyrics_btn_t, 1.);
+    }
+
+    #[test]
+    fn todo_shelf_quick_and_notif_animations_transition_cleanly() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.progress = 1.;
+
+        // To-do: focus ring, checkbox toggle spring, length resync on add/delete, spring scroll.
+        s.active_tab = TAB_TODO;
+        for i in 0..6 {
+            s.todos.push(tasks::Todo {
+                text: format!("Task {i}"),
+                done: false,
+            });
+        }
+        s.todo_editing = true;
+        s.todo_scroll = 2;
+        s.hover = 2002;
+        s.advance(0.016);
+        assert_eq!(s.todo_anim.checks.len(), 6);
+        assert!(s.todo_anim.focus_t > 0.);
+        assert!(s.todo_anim.scroll_pos > 0. && s.todo_anim.scroll_pos < 2.);
+        assert!(s.todo_anim.row_hover.a > 0.);
+
+        s.todos[0].done = true;
+        s.advance(0.016);
+        assert!(s.todo_anim.checks[0].0 > 0. && s.todo_anim.checks[0].0 < 1.);
+        s.todos.pop();
+        s.advance(0.016);
+        assert_eq!(s.todo_anim.checks.len(), 5);
+
+        // WM_MOUSELEAVE while editing clears hover without collapsing the notch.
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+            procedure(hwnd, 0x2a3, 0, 0);
+            assert!(s.expanded);
+            assert_eq!(s.hover, -1);
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+
+        // File Shelf: drop zone hover when empty, then horizontal scroll & folder transition.
+        s.active_tab = TAB_SHELF;
+        s.add_button_hover = true;
+        s.advance(0.016);
+        assert!(s.shelf_anim.drop_hover > 0.);
+        for i in 0..6 {
+            s.shelf_items
+                .push(create_shelf_item(&format!("C:\\temp\\file_{i}.txt")));
+        }
+        s.shelf_scroll = 100.;
+        s.shelf_hover = 1;
+        s.advance(0.016);
+        assert!(s.shelf_anim.scroll_pos > 0. && s.shelf_anim.scroll_pos < 100.);
+        assert!(s.shelf_anim.card_hover.a > 0.);
+        s.merge_items(1, 0);
+        s.active_folder = Some(0);
+        s.advance(0.016);
+        assert!(s.shelf_anim.folder_t > 0. && s.shelf_anim.folder_t < 1.);
+
+        // Quick Access: focus ring, form field focus glide, and card hover reset on drag.
+        s.active_tab = TAB_QUICK;
+        s.quick_editing = true;
+        s.quick_add_mode = true;
+        s.quick_add_field = 1;
+        s.advance(0.016);
+        assert!(s.quick_anim.focus_t > 0.);
+        assert!(s.quick_anim.form_field_t > 0. && s.quick_anim.form_field_t < 1.);
+        s.quick_add_mode = false;
+        s.hover = 8000;
+        s.advance(0.016);
+        assert!(s.quick_anim.card_hover.a > 0.);
+
+        // Notification Center: gliding card hover, isolated press_idx & del_idx, and clean reset.
+        s.active_tab = TAB_NOTIF;
+        for title in ["Hi", "Second"] {
+            s.notif_history.push(notify::Notice {
+                aumid: "App.Test".into(),
+                app: "Test".into(),
+                title: title.into(),
+                body: "Body".into(),
+                icon: None,
+                picture: false,
+                circle: false,
+                arrival: 1,
+            });
+        }
+        s.hover = 7000;
+        s.advance(0.016);
+        assert!(s.notif_anim.card_hover.a > 0.);
+        assert!(s.notif_anim.del_hover_t > 0.);
+        assert_eq!(s.notif_anim.del_idx, 0);
+
+        // Press on card 0 and drag onto card 1: press_idx stays isolated to 0 and releases cleanly.
+        s.pressed = 6000;
+        s.hover = 6000;
+        s.advance(0.016);
+        assert_eq!(s.notif_anim.press_idx, 0);
+        assert!(s.notif_anim.press_t > 0.);
+        s.hover = 6001;
+        s.advance(0.016);
+        assert_eq!(s.notif_anim.press_idx, 0);
+        assert!(s.notif_anim.reset_interaction());
+        assert_eq!(s.notif_anim.press_idx, -1);
+        assert_eq!(s.notif_anim.del_idx, -1);
+        assert_eq!(s.notif_anim.card_hover.a, 0.);
+    }
+
+    #[test]
+    fn blend_mask_alpha_into_fades_over_non_black_without_darkening() {
+        // Non-black custom theme backdrop (BGR in memory: R=0x40, G=0x70, B=0xa0).
+        let bg = 0xff40_70a0u32;
+        let mut pixels = vec![bg; 4 * 4];
+        let mask = [255u8; 4];
+        let rect = Rect {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 3,
+        };
+        let clip = Rect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        unsafe {
+            blend_mask_alpha_into(pixels.as_mut_ptr(), 4, 4, &mask, 2, rect, clip, WHITE, 0.25);
+        }
+        let px = pixels[1 * 4 + 1];
+        assert_eq!(px >> 24, 0xff);
+        let (r, g, b) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
+        // True alpha blending white at 25% over a colored background must brighten every channel,
+        // never darken it toward black (as scaling RGB by 0.25 would).
+        assert!(r > 0x40 && r < 0xff);
+        assert!(g > 0x70 && g < 0xff);
+        assert!(b > 0xa0 && b < 0xff);
+        // Pixels outside rect remain untouched.
+        assert_eq!(pixels[0], bg);
+    }
+
+    #[test]
+    fn header_hover_pill_glides_morphs_width_and_reacts_per_item() {
+        for tab in 0..TAB_COUNT {
+            assert_eq!(header_hover_slot(tab as i32), Some(tab));
+        }
+        assert_eq!(header_hover_slot(10), Some(HEADER_HOVER_CLEAR));
+        assert_eq!(header_hover_slot(HEADER_SETTINGS), Some(HEADER_HOVER_GEAR));
+        assert_eq!(header_hover_slot(-1), None);
+        assert_eq!(header_hover_slot(12), None);
+
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.progress = 1.0;
+        s.active_tab = TAB_MUSIC;
+        s.tab_from = TAB_MUSIC;
+        s.tab_to = TAB_MUSIC;
+        s.tab_t = 1.0;
+        s.panel_w = NP_W;
+        s.shelf_items.push(create_shelf_item("C:\\temp\\a.txt"));
+
+        // Fresh entry snaps x/w immediately to target and fades alpha + per-item hover in.
+        let (cal_x, cal_w) = s.tab_x(TAB_CAL);
+        s.tab_hover = TAB_CAL as i32;
+        s.advance(0.016);
+        assert!((s.header_hover_x - cal_x).abs() < 1e-6);
+        assert!((s.header_hover_w - cal_w).abs() < 1e-6);
+        assert!(s.header_hover_a > 0. && s.header_hover_a < 1.);
+        assert!(s.header_item_t[TAB_CAL] > 0.);
+        assert!(s.header_hover_moving);
+
+        for _ in 0..40 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_a - 1.).abs() < 0.01);
+        assert!((s.header_item_t[TAB_CAL] - 1.).abs() < 0.01);
+        assert!(!s.header_hover_moving);
+
+        // Sweeping to Shelf (wider due to item count badge) glides x and morphs width smoothly.
+        let (shelf_x, shelf_w) = s.tab_x(TAB_SHELF);
+        assert!(shelf_w > cal_w);
+        s.tab_hover = TAB_SHELF as i32;
+        s.advance(0.016);
+        s.advance(0.016);
+        assert!(s.header_hover_x > cal_x && s.header_hover_x < shelf_x);
+        assert!(s.header_hover_w > cal_w && s.header_hover_w < shelf_w);
+        assert!(s.header_item_t[TAB_CAL] < 1.);
+        assert!(s.header_item_t[TAB_SHELF] > 0.);
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_x - shelf_x).abs() < 0.05);
+        assert!((s.header_hover_w - shelf_w).abs() < 0.05);
+        assert!(s.header_item_t[TAB_CAL] < 0.01);
+        assert!((s.header_item_t[TAB_SHELF] - 1.).abs() < 0.01);
+
+        // Gliding to Gear and Clear (and handling Clear disappearing while hovered).
+        s.tab_hover = HEADER_SETTINGS;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        let (gx, gw) = gear_rect(s.panel_w_now());
+        assert!((s.header_hover_x - gx).abs() < 0.05);
+        assert!((s.header_hover_w - gw).abs() < 0.05);
+        assert!((s.header_item_t[HEADER_HOVER_GEAR] - 1.).abs() < 0.01);
+
+        s.active_tab = TAB_SHELF;
+        s.tab_from = TAB_SHELF;
+        s.tab_to = TAB_SHELF;
+        s.panel_w = EXP_W;
+        s.tab_hover = 10;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        let (cx, cw) = clear_rect(EXP_W, TAB_SHELF);
+        assert!((s.header_hover_x - cx).abs() < 0.05);
+        assert!((s.header_hover_w - cw).abs() < 0.05);
+        assert!((s.header_item_t[HEADER_HOVER_CLEAR] - 1.).abs() < 0.01);
+
+        // Removing the last shelf item hides Clear; hover pill fades out cleanly in place.
+        s.shelf_items.clear();
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!(s.header_hover_a < 0.01);
+        assert!(s.header_item_t[HEADER_HOVER_CLEAR] < 0.01);
+        assert_eq!(s.header_hover_last, -1);
+
+        // Leaving header fades out cleanly; collapsing notch immediately resets hover state.
+        s.tab_hover = TAB_QUICK as i32;
+        for _ in 0..10 {
+            s.advance(0.016);
+        }
+        assert!(s.header_hover_a > 0.2);
+        s.expanded = false;
+        s.progress = 0.;
+        s.advance(0.016);
+        assert_eq!(s.header_hover_a, 0.);
+        assert_eq!(s.header_hover_last, -1);
+        assert!(s.header_item_t.iter().all(|&t| t == 0.));
+        assert!(!s.header_hover_moving);
+
+        // Reduced motion snaps all hover springs in a single tick.
+        s.expanded = true;
+        s.progress = 1.;
+        s.reduced_motion = true;
+        s.tab_hover = TAB_NOTIF as i32;
+        s.advance(0.016);
+        let (nx, nw) = s.tab_x(TAB_NOTIF);
+        assert_eq!(s.header_hover_x, nx);
+        assert_eq!(s.header_hover_w, nw);
+        assert_eq!(s.header_hover_a, 1.);
+        assert_eq!(s.header_item_t[TAB_NOTIF], 1.);
+        assert_eq!(s.header_hover_va, 0.);
+
+        // Right-aligned hover pill rides with panel_w_now() shrink instead of lagging outside right edge.
+        s.reduced_motion = false;
+        s.active_tab = TAB_SHELF;
+        s.tab_from = TAB_SHELF;
+        s.tab_to = TAB_SHELF;
+        s.panel_w = EXP_W;
+        s.tab_hover = HEADER_SETTINGS;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_x - gear_rect(s.panel_w_now()).0).abs() < 0.05);
+        s.active_tab = TAB_NOTIF;
+        s.tab_hover = -1;
+        for _ in 0..5 {
+            s.advance(0.016);
+            let cur_gear_x = gear_rect(s.panel_w_now()).0;
+            assert!((s.header_hover_x - cur_gear_x).abs() < 0.5);
+        }
+
+        // WM_MOUSELEAVE while editing clears tab_hover without collapsing the notch.
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            s.expanded = true;
+            s.todo_editing = true;
+            s.tab_hover = TAB_CAL as i32;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+            procedure(hwnd, 0x2a3, 0, 0);
+            assert!(s.expanded);
+            assert_eq!(s.tab_hover, -1);
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn fullscreen_mode_classifies_exclusive_borderless_maximized_and_secondary_monitors() {
+        const WS_CAPTION: u32 = 0x00C0_0000;
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let base = |rect: Rect, style: u32, ex_style: u32, quns: u32| ForegroundInfo {
+            quns,
+            is_own: false,
+            is_desktop_or_shell: false,
+            visible_and_unminimized: true,
+            rect,
+            screen_w: 1920,
+            screen_h: 1080,
+            style,
+            ex_style,
+        };
+
+        // Normal desktop window.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 100,
+                    top: 100,
+                    right: 1100,
+                    bottom: 800,
+                },
+                WS_CAPTION,
+                0,
+                5,
+            )),
+            FullscreenMode::None
+        );
+        // Normal maximized window with taskbar visible.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                },
+                WS_CAPTION,
+                0,
+                5,
+            )),
+            FullscreenMode::None
+        );
+        // Maximized app covering full monitor with auto-hide taskbar still has WS_CAPTION.
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, WS_CAPTION, 0, 5)),
+            FullscreenMode::None
+        );
+        // Exclusive Direct3D fullscreen (16:9 native).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 3)),
+            FullscreenMode::Exclusive
+        );
+        // Exclusive Direct3D fullscreen at 4:3 stretched resolution (e.g. Valorant 1280x960).
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1280,
+                    bottom: 960,
+                },
+                0,
+                0,
+                3,
+            )),
+            FullscreenMode::Exclusive
+        );
+        // DXGI / FSO borderless topmost fullscreen (QUNS_BUSY = 2, !WS_CAPTION, WS_EX_TOPMOST).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, WS_EX_TOPMOST, 2)),
+            FullscreenMode::Exclusive
+        );
+        // Windowed Fullscreen game (borderless, non-topmost).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 5)),
+            FullscreenMode::Borderless
+        );
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 2)),
+            FullscreenMode::Borderless
+        );
+        // Presentation mode covering primary display.
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, WS_CAPTION, 0, 4)),
+            FullscreenMode::Borderless
+        );
+        // Fullscreen game on secondary monitor (right or left of primary) stays None.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 1920,
+                    top: 0,
+                    right: 3840,
+                    bottom: 1080,
+                },
+                0,
+                WS_EX_TOPMOST,
+                3,
+            )),
+            FullscreenMode::None
+        );
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: -1920,
+                    top: 0,
+                    right: 0,
+                    bottom: 1080,
+                },
+                0,
+                0,
+                3,
+            )),
+            FullscreenMode::None
+        );
+        // Desktop / shell classes, own window, minimized/cloaked, and degenerate rects stay None.
+        assert!(is_desktop_or_shell_class("Progman"));
+        assert!(is_desktop_or_shell_class("WorkerW"));
+        assert!(is_desktop_or_shell_class("Shell_TrayWnd"));
+        assert!(is_desktop_or_shell_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_desktop_or_shell_class("UnrealWindow"));
+
+        let mut shell = base(full, 0, WS_EX_TOPMOST, 3);
+        shell.is_desktop_or_shell = true;
+        assert_eq!(classify_fullscreen_mode(&shell), FullscreenMode::None);
+
+        let mut own = base(full, 0, WS_EX_TOPMOST, 3);
+        own.is_own = true;
+        assert_eq!(classify_fullscreen_mode(&own), FullscreenMode::None);
+
+        let mut hidden = base(full, 0, WS_EX_TOPMOST, 3);
+        hidden.visible_and_unminimized = false;
+        assert_eq!(classify_fullscreen_mode(&hidden), FullscreenMode::None);
+
+        assert_eq!(
+            classify_fullscreen_mode(&base(Rect::default(), 0, 0, 3)),
+            FullscreenMode::None
+        );
+    }
+
+    #[test]
+    fn mouse_activate_never_steals_focus_and_fullscreen_mode_transitions_cleanly() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0x0800_0000 | 0x80,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                COL_W as i32,
+                COL_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, 4);
+
+            let mut s = create_test_state();
+            s.smoke = false;
+            s.settings.open_on_hover = true;
+            s.settings.notifications = true;
+            s.expanded = true;
+            s.progress = 1.0;
+            s.covered = true;
+            s.notice_hover = true;
+            s.quick_add_mode = true;
+            s.todo_editing = true;
+            s.hover = 3;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            // WM_MOUSEACTIVATE (0x0021) must always return MA_NOACTIVATE (3).
+            assert_eq!(procedure(hwnd, 0x0021, 0, 0), 3);
+
+            // update_fullscreen skips polling while modal_dialog_open, menu_active, or smoke is active.
+            let now = std::time::Instant::now();
+            s.modal_dialog_open = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.modal_dialog_open = false;
+            s.menu_active = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.menu_active = false;
+            s.smoke = true;
+            s.update_fullscreen(hwnd, now);
+            assert!(s.fullscreen_checked.is_none());
+            s.smoke = false;
+
+            // None -> Borderless: collapses UI, clears covered/notice_hover, enables WS_EX_TRANSPARENT, stays visible.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
+            assert_eq!(s.fullscreen_mode, FullscreenMode::Borderless);
+            assert!(!s.expanded);
+            assert!(!s.covered);
+            assert!(!s.notice_hover);
+            assert!(!s.quick_add_mode);
+            assert!(!s.todo_editing);
+            assert_eq!(s.hover, -1);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            // Hover, header click-up, and OLE drag-enter must not expand while in Borderless HUD mode.
+            procedure(hwnd, 0x200, 0, (10 << 16) | 10);
+            assert!(!s.expanded);
+            procedure(hwnd, 0x202, 0, (10 << 16) | 10);
+            assert!(!s.expanded);
+            procedure(hwnd, 0x8004, 0, 0);
+            assert!(!s.expanded);
+
+            // Borderless -> Exclusive: hides window, snaps progress/mini/notice, skips WM_PAINT body.
+            let sample_notice = notify::Notice {
+                aumid: "App.Test".into(),
+                app: "TestApp".into(),
+                title: "Ping".into(),
+                body: "Hello".into(),
+                icon: None,
+                picture: false,
+                circle: false,
+                arrival: 1,
+            };
+            s.notice = Some(sample_notice.clone());
+            s.notices.push_back(sample_notice.clone());
+            s.mini_t = 0.5;
+            s.progress = 0.8;
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Exclusive);
+            assert_eq!(s.fullscreen_mode, FullscreenMode::Exclusive);
+            assert_eq!(s.progress, 0.);
+            assert_eq!(s.mini_t, 0.);
+            assert!(s.notice.is_none());
+            assert!(s.notices.is_empty());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            // WM_PAINT must validate without invoking paint() (renderer is None in test state).
+            assert_eq!(procedure(hwnd, 0x0f, 0, 0), 0);
+
+            // Incoming notifications during Exclusive still log to Notification Center history, no popup.
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.notify_rx = Some(rx);
+            tx.send(sample_notice).unwrap();
+            s.update_notices(hwnd, std::time::Instant::now());
+            assert_eq!(s.notif_history.len(), 1);
+            assert!(s.notif_unread);
+            assert!(s.notice.is_none());
+            assert!(s.notices.is_empty());
+
+            // Exclusive -> Borderless: restores visibility with WS_EX_TRANSPARENT active.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+
+            // Borderless -> None: strips WS_EX_TRANSPARENT immediately, remains visible.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            // None -> Exclusive -> None: hides and restores cleanly without click-through stuck.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Exclusive);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
     }
 }

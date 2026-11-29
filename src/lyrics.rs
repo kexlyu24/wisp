@@ -21,10 +21,12 @@ pub enum Status {
     Busy,
     Synced(Vec<Line>),
     /// LRCLIB only has unsynced text for this track.
-    Plain,
+    Plain(Vec<String>),
     Instrumental,
     NotFound,
     Failed,
+    /// Lyrics are intentionally skipped for this source (e.g. excluded browser site).
+    Unsupported,
 }
 
 pub struct Request {
@@ -136,15 +138,14 @@ pub fn start() -> (Sender<Request>, Receiver<Reply>) {
 fn fetch(client: &HttpClient, req: &Request) -> Status {
     let status = lrclib(client, req);
     match status {
-        Status::NotFound | Status::Plain | Status::Failed => netease(client, req).unwrap_or(status),
+        Status::NotFound | Status::Plain(_) | Status::Failed => {
+            netease(client, req).unwrap_or(status)
+        }
         _ => status,
     }
 }
 
-/// Tries an exact `/get`, then progressively looser searches, stopping at the first synced (or
-/// instrumental) answer. An overloaded server is only reported as `Failed`, never as "not found",
-/// so the worker keeps retrying.
-fn lrclib(client: &HttpClient, req: &Request) -> Status {
+fn lrclib_urls(req: &Request) -> Vec<String> {
     let mut get = format!(
         "https://lrclib.net/api/get?artist_name={}&track_name={}",
         encode(&req.artist),
@@ -165,32 +166,95 @@ fn lrclib(client: &HttpClient, req: &Request) -> Status {
             encode(&req.artist)
         ),
     ];
+    let push_unique = |urls: &mut Vec<String>, u: String| {
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    };
     // Titles like "Song (feat. X) - Remastered 2011" or "A, B & C" artists rarely match exactly.
     if title != req.title || artist != req.artist {
-        urls.push(format!(
-            "https://lrclib.net/api/search?track_name={}&artist_name={}",
-            encode(&title),
-            encode(&artist)
-        ));
+        push_unique(
+            &mut urls,
+            format!(
+                "https://lrclib.net/api/search?track_name={}&artist_name={}",
+                encode(&title),
+                encode(&artist)
+            ),
+        );
     }
-    urls.push(format!(
-        "https://lrclib.net/api/search?q={}",
-        encode(&format!("{} {}", artist, title))
-    ));
+    push_unique(
+        &mut urls,
+        format!(
+            "https://lrclib.net/api/search?q={}",
+            encode(&format!("{} {}", artist, title))
+        ),
+    );
+    for (parsed_artist, parsed_title) in split_fallback_pairs(&req.title) {
+        if parsed_artist != artist || parsed_title != title {
+            push_unique(
+                &mut urls,
+                format!(
+                    "https://lrclib.net/api/search?track_name={}&artist_name={}",
+                    encode(&parsed_title),
+                    encode(&parsed_artist)
+                ),
+            );
+            push_unique(
+                &mut urls,
+                format!(
+                    "https://lrclib.net/api/search?q={}",
+                    encode(&format!("{} {}", parsed_artist, parsed_title))
+                ),
+            );
+        }
+    }
+    urls
+}
 
-    let (mut plain, mut unreachable) = (false, 0);
+/// Tries an exact `/get`, then progressively looser artist-matched searches, and finally a strict
+/// title+duration fallback for artist rebrands (e.g. `Jace!` <-> `iayze`), stopping at the first
+/// synced (or instrumental) answer. An overloaded server is only reported as `Failed`, never as
+/// "not found", so the worker keeps retrying.
+fn lrclib(client: &HttpClient, req: &Request) -> Status {
+    let urls = lrclib_urls(req);
+
+    let (mut plain, mut unreachable): (Option<Vec<String>>, usize) = (None, 0);
     for url in urls {
-        match classify(http_get(client, &url)) {
+        match classify_for(http_get(client, &url), req, true) {
             Some(status @ (Status::Synced(_) | Status::Instrumental)) => return status,
-            Some(Status::Plain) => plain = true,
+            Some(Status::Plain(lines)) if plain.is_none() && !lines.is_empty() => {
+                plain = Some(lines);
+            }
             Some(_) => {}
             // Twice busy means the whole API is overloaded; looser searches would be busy too.
-            None if unreachable == 1 => return if plain { Status::Plain } else { Status::Failed },
+            None if unreachable == 1 => {
+                return match plain {
+                    Some(lines) => Status::Plain(lines),
+                    None => Status::Failed,
+                };
+            }
             None => unreachable += 1,
         }
     }
-    if plain {
-        Status::Plain
+    if req.duration > 0 {
+        let title = clean_title(&req.title);
+        if !title.is_empty() {
+            let url = format!(
+                "https://lrclib.net/api/search?track_name={}",
+                encode(&title)
+            );
+            match classify_for(http_get(client, &url), req, false) {
+                Some(status @ (Status::Synced(_) | Status::Instrumental)) => return status,
+                Some(Status::Plain(lines)) if plain.is_none() && !lines.is_empty() => {
+                    plain = Some(lines);
+                }
+                Some(_) => {}
+                None => unreachable += 1,
+            }
+        }
+    }
+    if let Some(lines) = plain {
+        Status::Plain(lines)
     } else if unreachable > 0 {
         Status::Failed
     } else {
@@ -201,6 +265,30 @@ fn lrclib(client: &HttpClient, req: &Request) -> Status {
 /// Searches NetEase for the track and reads its LRC; `None` when nothing matches closely or the
 /// API does not answer.
 fn netease(client: &HttpClient, req: &Request) -> Option<Status> {
+    if let Some(status) = netease_search(client, req) {
+        return Some(status);
+    }
+    let clean = clean_title(&req.title);
+    let primary = primary_artist(&req.artist);
+    for (parsed_artist, parsed_title) in split_fallback_pairs(&req.title) {
+        if parsed_title != clean || parsed_artist != primary {
+            let fallback = Request {
+                key: req.key.clone(),
+                title: parsed_title,
+                artist: parsed_artist,
+                album: req.album.clone(),
+                duration: req.duration,
+                fresh: req.fresh,
+            };
+            if let Some(status) = netease_search(client, &fallback) {
+                return Some(status);
+            }
+        }
+    }
+    None
+}
+
+fn netease_search(client: &HttpClient, req: &Request) -> Option<Status> {
     let query = format!(
         "{} {}",
         primary_artist(&req.artist),
@@ -314,6 +402,7 @@ fn is_credit(text: &str) -> bool {
 }
 
 /// 200 is an answer, 404 is "no match"; anything else (503 overload, 429, no connection) is `None`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn classify(response: Option<(i32, String)>) -> Option<Status> {
     match response {
         Some((200, body)) => Some(parse_record(&body)),
@@ -322,36 +411,397 @@ fn classify(response: Option<(i32, String)>) -> Option<Status> {
     }
 }
 
-/// Drops featured artists and edition suffixes: "Song (feat. X) - Remastered 2011" -> "Song".
-pub fn clean_title(title: &str) -> String {
-    let mut s = title.to_string();
-    let noise = [
-        "remaster", "live", "edit", "version", "mono", "stereo", "mix", "bonus", "deluxe",
-    ];
-    if let Some(i) = s.find(" - ") {
-        let tail = s[i + 3..].to_ascii_lowercase();
-        if noise.iter().any(|k| tail.contains(k)) {
-            s.truncate(i);
-        }
+fn classify_for(
+    response: Option<(i32, String)>,
+    req: &Request,
+    require_artist: bool,
+) -> Option<Status> {
+    match response {
+        Some((200, body)) => Some(parse_record_for(&body, req, require_artist)),
+        Some((404, _)) => Some(Status::NotFound),
+        _ => None,
     }
-    for (open, close) in [('(', ')'), ('[', ']')] {
-        let mut from = 0;
-        while let Some(start) = s[from..].find(open).map(|i| i + from) {
-            let Some(end) = s[start..].find(close).map(|i| i + start) else {
-                break;
-            };
-            let inner = s[start + 1..end].trim().to_ascii_lowercase();
-            let featured = ["feat", "ft.", "with "]
-                .iter()
-                .any(|k| inner.starts_with(k));
-            if featured || noise.iter().any(|k| inner.contains(k)) {
-                s.replace_range(start..=end, "");
-            } else {
-                from = end + 1;
+}
+
+fn has_word_token(haystack: &str, token: &str) -> bool {
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(token) {
+        let start = from + pos;
+        let end = start + token.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + haystack[start..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
+fn has_word_prefix(haystack: &str, prefix: &str) -> bool {
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(prefix) {
+        let start = from + pos;
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok {
+            return true;
+        }
+        from = start + haystack[start..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
+fn has_tempo_variant(lower: &str) -> bool {
+    ["slowed", "sped up", "nightcore", "8d"]
+        .iter()
+        .any(|k| has_word_token(lower, k))
+}
+
+fn has_noise_keyword(lower: &str) -> bool {
+    if ["remaster", "remix"]
+        .iter()
+        .any(|k| has_word_prefix(lower, k))
+    {
+        return true;
+    }
+    [
+        "official video",
+        "official music video",
+        "official audio",
+        "official lyric video",
+        "official lyrics",
+        "official mv",
+        "official m/v",
+        "official visualizer",
+        "official",
+        "lyric video",
+        "lyrics video",
+        "with lyrics",
+        "lyrics",
+        "music video",
+        "visualizer",
+        "audio",
+        "mv",
+        "m/v",
+        "4k",
+        "hd",
+        "hq",
+        "full song",
+        "full audio",
+        "video clip",
+        "clip officiel",
+        "vidéo officielle",
+        "video musik resmi",
+        "video musik",
+        "musik video",
+        "video klip resmi",
+        "video klip",
+        "video lirik resmi",
+        "video lirik",
+        "lirik video",
+        "lirik lagu",
+        "dengan lirik",
+        "audio resmi",
+        "video resmi",
+        "official video klip",
+        "official lirik video",
+        "official lirik",
+        "lirik",
+        "video oficial",
+        "video musical oficial",
+        "video musical",
+        "audio oficial",
+        "video letra",
+        "lyric oficial",
+        "letra oficial",
+        "letra",
+        "offizielles video",
+        "offizielles musikvideo",
+        "performance video",
+        "special clip",
+        "live clip",
+        "music clip",
+        "live",
+        "edit",
+        "version",
+        "mono",
+        "stereo",
+        "mix",
+        "bonus",
+        "deluxe",
+        "topic",
+    ]
+    .iter()
+    .any(|k| has_word_token(lower, k))
+}
+
+fn is_year_token(s: &str) -> bool {
+    s.len() == 4
+        && s.as_bytes().iter().all(u8::is_ascii_digit)
+        && (s.starts_with("19") || s.starts_with("20"))
+}
+
+fn is_dash_noise_tail(lower: &str) -> bool {
+    let lower = lower.trim();
+    if lower.is_empty() {
+        return false;
+    }
+    if has_word_prefix(lower, "remaster") {
+        return true;
+    }
+    if lower == "remix" {
+        return true;
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() == 2
+        && ((words[0] == "remix" && is_year_token(words[1]))
+            || (is_year_token(words[0]) && words[1] == "remix"))
+    {
+        return true;
+    }
+    if matches!(
+        lower,
+        "lyrics"
+            | "lirik"
+            | "letra"
+            | "live"
+            | "visualizer"
+            | "mv"
+            | "m/v"
+            | "4k"
+            | "hd"
+            | "hq"
+            | "topic"
+    ) {
+        return true;
+    }
+    if [
+        "live at ",
+        "live from ",
+        "live in ",
+        "live on ",
+        "prod.",
+        "prod ",
+        "produced by ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+    {
+        return true;
+    }
+    [
+        "official video",
+        "official music video",
+        "official audio",
+        "official lyric video",
+        "official lyrics",
+        "official mv",
+        "official m/v",
+        "official visualizer",
+        "official clip",
+        "official live",
+        "lyric video",
+        "lyrics video",
+        "with lyrics",
+        "music video",
+        "full song",
+        "full audio",
+        "video clip",
+        "clip officiel",
+        "vidéo officielle",
+        "video musik resmi",
+        "video musik",
+        "musik video",
+        "video klip resmi",
+        "video klip",
+        "video lirik resmi",
+        "video lirik",
+        "lirik video",
+        "lirik lagu",
+        "dengan lirik",
+        "audio resmi",
+        "video resmi",
+        "official video klip",
+        "official lirik video",
+        "official lirik",
+        "video oficial",
+        "video musical oficial",
+        "video musical",
+        "audio oficial",
+        "video letra",
+        "lyric oficial",
+        "letra oficial",
+        "offizielles video",
+        "offizielles musikvideo",
+        "performance video",
+        "special clip",
+        "live clip",
+        "music clip",
+        "live session",
+        "live performance",
+        "live version",
+        "live acoustic",
+        "radio edit",
+        "single edit",
+        "album edit",
+        "extended edit",
+        "clean edit",
+        "explicit edit",
+        "single version",
+        "album version",
+        "acoustic version",
+        "explicit version",
+        "clean version",
+        "original version",
+        "extended version",
+        "instrumental version",
+        "studio version",
+        "mono mix",
+        "stereo mix",
+        "mono version",
+        "stereo version",
+        "extended mix",
+        "club mix",
+        "radio mix",
+        "dub mix",
+        "acoustic mix",
+        "original mix",
+        "club remix",
+        "radio remix",
+        "extended remix",
+        "dj remix",
+        "official remix",
+        "acoustic remix",
+        "dub remix",
+        "original remix",
+        "instrumental remix",
+        "clean remix",
+        "explicit remix",
+        "single remix",
+        "album remix",
+        "studio remix",
+        "dance remix",
+        "live remix",
+        "remix version",
+        "bonus track",
+        "deluxe edition",
+        "deluxe version",
+        "expanded edition",
+        "anniversary edition",
+        "special edition",
+        "4k video",
+        "hd video",
+    ]
+    .iter()
+    .any(|k| has_word_token(lower, k))
+}
+
+fn find_matching_close(s: &str, open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, ch) in s[open_idx..].char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(open_idx + offset);
             }
         }
     }
-    let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    None
+}
+
+fn trim_trailing_separator(s: &mut String) {
+    loop {
+        s.truncate(s.trim_end().len());
+        let cut = [" -", " –", " —", " |"]
+            .iter()
+            .find_map(|sep| s.strip_suffix(sep).map(|rest| rest.len()));
+        match cut {
+            Some(new_len) => s.truncate(new_len),
+            None => break,
+        }
+    }
+}
+
+fn strip_title_tags(title: &str, strip_tempo: bool) -> String {
+    let mut s = title.to_string();
+    while let Some(i) = s.rfind(" | ") {
+        let tail = s[i + 3..].trim().to_ascii_lowercase();
+        let tempo = has_tempo_variant(&tail);
+        if (strip_tempo && tempo) || (!tempo && is_dash_noise_tail(&tail)) {
+            s.truncate(i);
+        } else {
+            break;
+        }
+    }
+    let mut removed_bracket = false;
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        let mut from = 0;
+        while let Some(start) = s[from..].find(open).map(|i| i + from) {
+            let Some(end) = find_matching_close(&s, start, open, close) else {
+                break;
+            };
+            let inner = s[start + open.len_utf8()..end].trim().to_ascii_lowercase();
+            let featured = [
+                "feat",
+                "ft.",
+                "ft ",
+                "with ",
+                "prod.",
+                "prod ",
+                "produced by ",
+            ]
+            .iter()
+            .any(|k| inner.starts_with(k));
+            let tempo = has_tempo_variant(&inner);
+            if (strip_tempo && tempo) || (!tempo && (featured || has_noise_keyword(&inner))) {
+                s.replace_range(start..end + close.len_utf8(), "");
+                removed_bracket = true;
+            } else {
+                from = end + close.len_utf8();
+            }
+        }
+    }
+    if removed_bracket {
+        trim_trailing_separator(&mut s);
+    }
+    loop {
+        let cut = [" - ", " – ", " — "]
+            .iter()
+            .filter_map(|sep| s.rfind(sep).map(|i| (i, sep.len())))
+            .max_by_key(|&(i, _)| i);
+        let Some((i, sep_len)) = cut else {
+            break;
+        };
+        let tail = s[i + sep_len..].trim().to_ascii_lowercase();
+        let tempo = has_tempo_variant(&tail);
+        if (strip_tempo && tempo) || (!tempo && is_dash_noise_tail(&tail)) {
+            s.truncate(i);
+        } else {
+            break;
+        }
+    }
+    if removed_bracket {
+        trim_trailing_separator(&mut s);
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Drops featured artists and edition/YouTube noise suffixes:
+/// "Song (feat. X) - Remastered 2011" -> "Song",
+/// "Yellow (Official Music Video)" -> "Yellow", while preserving tempo variants like "(slowed + reverb)".
+pub fn clean_title(title: &str) -> String {
+    let cleaned = strip_title_tags(title, false);
     if cleaned.is_empty() {
         title.to_string()
     } else {
@@ -359,19 +809,118 @@ pub fn clean_title(title: &str) -> String {
     }
 }
 
+/// Strips YouTube channel suffixes like " - Topic", " Official", and "VEVO", as well as trailing
+/// SoundCloud/social handle parentheticals like " (@handle)", when an artist stem remains.
+pub fn clean_artist(artist: &str) -> String {
+    let mut s = artist.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let stripped_suffix = [" - topic", " - official", " official", " vevo", "vevo"]
+            .iter()
+            .find_map(|sfx| {
+                if lower.ends_with(sfx) {
+                    let stem = s[..s.len() - sfx.len()].trim();
+                    (!stem.is_empty()).then_some(stem)
+                } else {
+                    None
+                }
+            });
+        if let Some(next) = stripped_suffix {
+            s = next;
+            continue;
+        }
+        let stripped_handle = [('(', ')'), ('[', ']')].iter().find_map(|&(open, close)| {
+            let inner_and_before = s.strip_suffix(close)?;
+            let open_idx = inner_and_before.rfind(open)?;
+            let inner = inner_and_before[open_idx + open.len_utf8()..].trim();
+            if inner.starts_with('@') && inner.len() > 1 {
+                let stem = s[..open_idx].trim();
+                (!stem.is_empty()).then_some(stem)
+            } else {
+                None
+            }
+        });
+        match stripped_handle {
+            Some(next) => s = next,
+            None => break,
+        }
+    }
+    s.to_string()
+}
+
 /// The first of several credited artists: "A, B & C feat. D" -> "A".
 pub fn primary_artist(artist: &str) -> String {
-    let lower = artist.to_ascii_lowercase();
+    let cleaned = clean_artist(artist);
+    let lower = cleaned.to_ascii_lowercase();
     let cut = [", ", " & ", " feat", " ft.", " x ", "; ", " and "]
         .iter()
         .filter_map(|sep| lower.find(sep))
         .min();
-    let first = cut.map_or(artist, |i| &artist[..i]).trim();
+    let first = cut.map_or(cleaned.as_str(), |i| &cleaned[..i]).trim();
+    let first = clean_artist(first);
     if first.is_empty() {
-        artist.trim().to_string()
+        cleaned
     } else {
-        first.to_string()
+        first
     }
+}
+
+/// Splits a YouTube-style "Artist - Title (Official Video)" into `Some((artist, title))`,
+/// rejecting pure edition/video/tempo tails so "Song - Remastered 2011" is never split.
+pub fn split_title_artist(title: &str) -> Option<(String, String)> {
+    let cleaned = clean_title(title);
+    let sep = [" - ", " – ", " — "]
+        .iter()
+        .filter_map(|s| cleaned.find(s).map(|i| (i, s.len())))
+        .min_by_key(|&(i, _)| i)?;
+    let raw_left = cleaned[..sep.0].trim();
+    let raw_right = cleaned[sep.0 + sep.1..].trim();
+    if raw_left.is_empty() || raw_right.is_empty() {
+        return None;
+    }
+    let right_stripped = strip_title_tags(raw_right, true);
+    let right_stripped_lower = right_stripped.to_ascii_lowercase();
+    if right_stripped_lower.is_empty()
+        || has_tempo_variant(&right_stripped_lower)
+        || is_dash_noise_tail(&right_stripped_lower)
+    {
+        return None;
+    }
+    let artist = primary_artist(raw_left);
+    let track = clean_title(raw_right);
+    if artist.is_empty() || track.is_empty() {
+        return None;
+    }
+    Some((artist, track))
+}
+
+/// Returns ordered `(artist, track)` fallback candidates from a YouTube-style title.
+/// Includes the full split first, followed by the leading track segment when a third
+/// trailing metadata segment remains (e.g. `"Artist - Song - Album Name"` or `"Artist - Song | Extra"`).
+fn split_fallback_pairs(title: &str) -> Vec<(String, String)> {
+    let Some((artist, track)) = split_title_artist(title) else {
+        return Vec::new();
+    };
+    let mut pairs = vec![(artist.clone(), track.clone())];
+    if !has_tempo_variant(&track.to_ascii_lowercase()) {
+        if let Some(i) = [" - ", " – ", " — ", " | "]
+            .iter()
+            .filter_map(|sep| track.find(sep))
+            .min()
+        {
+            let head = clean_title(track[..i].trim());
+            let head_stripped = strip_title_tags(&head, true).to_ascii_lowercase();
+            if !head.is_empty()
+                && head != track
+                && !head_stripped.is_empty()
+                && !has_tempo_variant(&head_stripped)
+                && !is_dash_noise_tail(&head_stripped)
+            {
+                pairs.push((artist, head));
+            }
+        }
+    }
+    pairs
 }
 
 /// `%APPDATA%\Wisp\lyrics\<hash>.lrc`, keyed by title and artist.
@@ -408,10 +957,20 @@ fn encode_cache(status: &Status, now: u64) -> Option<String> {
             }
             out
         }
-        Status::Plain => "#plain\n".into(),
+        Status::Plain(lines) => {
+            if lines.is_empty() {
+                return None;
+            }
+            let mut out = String::from("#plain\n");
+            for line in lines {
+                out += line;
+                out.push('\n');
+            }
+            out
+        }
         Status::Instrumental => "#instrumental\n".into(),
         Status::NotFound => format!("#notfound {}\n", now),
-        Status::Loading | Status::Busy | Status::Failed => return None,
+        Status::Loading | Status::Busy | Status::Failed | Status::Unsupported => return None,
     })
 }
 
@@ -420,7 +979,10 @@ fn decode_cache(src: &str, now: u64) -> Option<Status> {
     match head.trim() {
         "#synced" => Some(Status::Synced(parse_lrc(body)))
             .filter(|s| matches!(s, Status::Synced(l) if !l.is_empty())),
-        "#plain" => Some(Status::Plain),
+        "#plain" => {
+            let lines = parse_plain(body);
+            (!lines.is_empty()).then_some(Status::Plain(lines))
+        }
         "#instrumental" => Some(Status::Instrumental),
         h => {
             let at: u64 = h.strip_prefix("#notfound ")?.parse().ok()?;
@@ -478,6 +1040,190 @@ fn http_get(client: &HttpClient, url: &str) -> Option<(i32, String)> {
     Some((code, body))
 }
 
+fn parse_entry(item: &serde_json::Value) -> Status {
+    if let Some(text) = item["syncedLyrics"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+    {
+        let lines = parse_lrc(text);
+        if !lines.is_empty() {
+            return Status::Synced(lines);
+        }
+    }
+    if item["instrumental"].as_bool() == Some(true) {
+        return Status::Instrumental;
+    }
+    if let Some(text) = item["plainLyrics"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+    {
+        let lines = parse_plain(text);
+        if !lines.is_empty() {
+            return Status::Plain(lines);
+        }
+    }
+    Status::NotFound
+}
+
+fn status_tier(status: &Status) -> u8 {
+    match status {
+        Status::Synced(_) => 0,
+        Status::Instrumental => 1,
+        Status::Plain(_) => 2,
+        _ => 3,
+    }
+}
+
+fn lrclib_artist_matches(item_artist: &str, target_artist: &str) -> bool {
+    if target_artist.is_empty() {
+        return true;
+    }
+    let raw = normalize(item_artist);
+    let primary = normalize(&primary_artist(item_artist));
+    [raw, primary]
+        .iter()
+        .any(|a| !a.is_empty() && (a.contains(target_artist) || target_artist.contains(a.as_str())))
+}
+
+fn lrclib_title_rank(item_title: &str, raw_target: &str, clean_target: &str) -> Option<u8> {
+    let n_raw = normalize(item_title);
+    if n_raw.is_empty() {
+        return None;
+    }
+    if n_raw == raw_target || n_raw == clean_target {
+        return Some(0);
+    }
+    let n_clean = normalize(&clean_title(item_title));
+    if !n_clean.is_empty() && (n_clean == raw_target || n_clean == clean_target) {
+        return Some(1);
+    }
+    None
+}
+
+/// Validates a `/get` object or `/search` array against the requested track so LRCLIB search
+/// never picks a wrong sequel/remix (e.g. `Fuck Iayze, Pt. 3` for `Fuck iayze!`).
+/// When `require_artist` is `false` (the track-only rebrand fallback), requires an exact title
+/// match, duration within ±3 s, and either a matching album or a multi-word title with a single
+/// unique matching artist.
+pub fn parse_record_for(json: &str, req: &Request, require_artist: bool) -> Status {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Status::NotFound;
+    };
+    if doc.is_object() {
+        return parse_entry(&doc);
+    }
+    let Some(items) = doc.as_array() else {
+        return Status::NotFound;
+    };
+
+    let primary_raw = normalize(&req.title);
+    let primary_clean = normalize(&clean_title(&req.title));
+    let primary_art = normalize(&primary_artist(&req.artist));
+
+    if require_artist {
+        let mut targets = vec![(primary_raw, primary_clean, primary_art)];
+        for (parsed_artist, parsed_title) in split_fallback_pairs(&req.title) {
+            targets.push((
+                normalize(&parsed_title),
+                normalize(&clean_title(&parsed_title)),
+                normalize(&primary_artist(&parsed_artist)),
+            ));
+        }
+        let mut best: Option<((u8, u8, u8, i64), Status)> = None;
+        for item in items {
+            let status = parse_entry(item);
+            let tier = status_tier(&status);
+            if tier >= 3 {
+                continue;
+            }
+            let item_title = item["trackName"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .unwrap_or("");
+            let item_artist = item["artistName"].as_str().unwrap_or("");
+            let Some(title_rank) = targets
+                .iter()
+                .filter(|(_, _, art)| lrclib_artist_matches(item_artist, art))
+                .filter_map(|(raw, clean, _)| lrclib_title_rank(item_title, raw, clean))
+                .min()
+            else {
+                continue;
+            };
+            let item_dur = item["duration"].as_f64().unwrap_or(0.);
+            let dur_diff = if req.duration > 0 && item_dur > 0. {
+                (item_dur - req.duration as f64).abs()
+            } else {
+                0.
+            };
+            let within_5s = if dur_diff <= 5. { 0u8 } else { 1u8 };
+            let key = (
+                tier,
+                within_5s,
+                title_rank,
+                (dur_diff * 100.).round() as i64,
+            );
+            if best.as_ref().is_none_or(|(b, _)| key < *b) {
+                best = Some((key, status));
+            }
+        }
+        return best.map_or(Status::NotFound, |(_, s)| s);
+    }
+
+    // Strict artist-rebrand fallback (`require_artist == false`): needs duration + exact title.
+    if req.duration <= 0 {
+        return Status::NotFound;
+    }
+    let req_album = normalize(&req.album);
+    let mut matches: Vec<(String, bool, (u8, i64), Status)> = Vec::new();
+    for item in items {
+        let status = parse_entry(item);
+        let tier = status_tier(&status);
+        if tier >= 3 {
+            continue;
+        }
+        let item_title = item["trackName"]
+            .as_str()
+            .or_else(|| item["name"].as_str())
+            .unwrap_or("");
+        if lrclib_title_rank(item_title, &primary_raw, &primary_clean) != Some(0) {
+            continue;
+        }
+        let item_dur = item["duration"].as_f64().unwrap_or(0.);
+        if item_dur <= 0. {
+            continue;
+        }
+        let dur_diff = (item_dur - req.duration as f64).abs();
+        if dur_diff > 3. {
+            continue;
+        }
+        let item_artist = normalize(&primary_artist(item["artistName"].as_str().unwrap_or("")));
+        let album_match = !req_album.is_empty()
+            && normalize(item["albumName"].as_str().unwrap_or("")) == req_album;
+        let key = (tier, (dur_diff * 100.).round() as i64);
+        matches.push((item_artist, album_match, key, status));
+    }
+    if matches.is_empty() {
+        return Status::NotFound;
+    }
+    if matches.iter().any(|(_, album_match, _, _)| *album_match) {
+        matches.retain(|(_, album_match, _, _)| *album_match);
+    } else {
+        let multi_word = primary_raw.split_whitespace().count() >= 2
+            || primary_clean.split_whitespace().count() >= 2;
+        if !multi_word {
+            return Status::NotFound;
+        }
+        let first_artist = &matches[0].0;
+        if first_artist.is_empty() || matches.iter().any(|(a, _, _, _)| a != first_artist) {
+            return Status::NotFound;
+        }
+    }
+    matches
+        .into_iter()
+        .min_by_key(|(_, _, key, _)| *key)
+        .map_or(Status::NotFound, |(_, _, _, s)| s)
+}
+
 /// Interprets a `/get` object or a `/search` array: synced lyrics win, then instrumental, then plain.
 pub fn parse_record(json: &str) -> Status {
     if let Some(text) = json_strings(json, "syncedLyrics")
@@ -492,13 +1238,22 @@ pub fn parse_record(json: &str) -> Status {
     if json.contains("\"instrumental\":true") {
         return Status::Instrumental;
     }
-    if json_strings(json, "plainLyrics")
-        .iter()
-        .any(|t| !t.trim().is_empty())
-    {
-        return Status::Plain;
+    for text in json_strings(json, "plainLyrics") {
+        let lines = parse_plain(&text);
+        if !lines.is_empty() {
+            return Status::Plain(lines);
+        }
     }
     Status::NotFound
+}
+
+/// Splits unsynced plain lyrics into trimmed non-empty lines.
+pub fn parse_plain(src: &str) -> Vec<String> {
+    src.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// `[mm:ss.xx]text` lines; a line may carry several timestamps. Metadata tags are skipped.
@@ -635,10 +1390,34 @@ mod tests {
             Status::Instrumental
         ));
         assert!(matches!(
-            parse_record(r#"{"plainLyrics":"words","syncedLyrics":null}"#),
-            Status::Plain
+            parse_record(r#"{"plainLyrics":"words\nmore words","syncedLyrics":null}"#),
+            Status::Plain(ref l) if l == &["words", "more words"]
         ));
         assert!(matches!(parse_record("[]"), Status::NotFound));
+    }
+
+    #[test]
+    fn parse_plain_trims_and_skips_blank_lines() {
+        assert_eq!(
+            parse_plain("  Line 1 \r\n\n\n  Line 2  \r\n   "),
+            vec!["Line 1", "Line 2"]
+        );
+        assert!(parse_plain("   \n\r\n\t ").is_empty());
+    }
+
+    #[test]
+    fn plain_cache_round_trip_and_legacy_empty_miss() {
+        // Legacy `#plain\n` cache files without lyrics text must be treated as a cache miss.
+        assert!(decode_cache("#plain\n", 1000).is_none());
+        assert!(decode_cache("#plain", 1000).is_none());
+        assert!(encode_cache(&Status::Plain(Vec::new()), 1000).is_none());
+
+        let plain = Status::Plain(vec!["First line".into(), "Second line".into()]);
+        let encoded = encode_cache(&plain, 1000).unwrap();
+        assert!(matches!(
+            decode_cache(&encoded, 1000),
+            Some(Status::Plain(ref l)) if l == &["First line", "Second line"]
+        ));
     }
 
     #[test]
@@ -794,5 +1573,401 @@ mod tests {
     #[test]
     fn percent_encodes_queries() {
         assert_eq!(encode("Beyoncé & Co"), "Beyonc%C3%A9%20%26%20Co");
+    }
+
+    #[test]
+    fn cleans_youtube_titles_and_artists_while_preserving_tempo_variants() {
+        assert_eq!(clean_title("Yellow (Official Music Video)"), "Yellow");
+        assert_eq!(clean_title("Yellow [Official Audio] [4K]"), "Yellow");
+        assert_eq!(clean_title("Yellow | Official Lyric Video"), "Yellow");
+        assert_eq!(clean_title("Yellow - Official Video"), "Yellow");
+        assert_eq!(clean_title("Nightcall (Official MV)"), "Nightcall");
+        assert_eq!(
+            clean_title("Coldplay - Yellow - Official Video"),
+            "Coldplay - Yellow"
+        );
+        // Short noise tokens use word boundaries so real words stay intact.
+        assert_eq!(clean_title("Song (Shadow)"), "Song (Shadow)");
+        assert_eq!(clean_title("Song (Audiophile)"), "Song (Audiophile)");
+        // Tempo-changing variants stay intact so synced timestamps don't drift.
+        assert_eq!(
+            clean_title("Yellow (slowed + reverb)"),
+            "Yellow (slowed + reverb)"
+        );
+        assert_eq!(clean_title("Yellow (Sped Up)"), "Yellow (Sped Up)");
+        assert_eq!(clean_title("Yellow (Nightcore)"), "Yellow (Nightcore)");
+        assert_eq!(clean_title("Yellow (8D Audio)"), "Yellow (8D Audio)");
+        assert_eq!(clean_artist("Coldplay - Topic"), "Coldplay");
+        assert_eq!(clean_artist("Coldplay Official"), "Coldplay");
+        assert_eq!(clean_artist("Coldplay - Official"), "Coldplay");
+        assert_eq!(clean_artist("Coldplay VEVO"), "Coldplay");
+        assert_eq!(clean_artist("TaylorSwiftVEVO"), "TaylorSwift");
+        assert_eq!(clean_artist("VEVO"), "VEVO");
+    }
+
+    #[test]
+    fn splits_youtube_artist_dash_title_without_false_splits() {
+        assert_eq!(
+            split_title_artist("Coldplay - Yellow (Official Music Video)"),
+            Some(("Coldplay".into(), "Yellow".into()))
+        );
+        assert_eq!(
+            split_title_artist("Daft Punk – Instant Crush (Official Audio) [HD]"),
+            Some(("Daft Punk".into(), "Instant Crush".into()))
+        );
+        assert_eq!(
+            split_title_artist("Artist — Track Name | Lyrics"),
+            Some(("Artist".into(), "Track Name".into()))
+        );
+        assert_eq!(
+            split_title_artist("Coldplay - Yellow - Official Video"),
+            Some(("Coldplay".into(), "Yellow".into()))
+        );
+        // Edition / video / tempo suffixes after " - " are NOT split into fake artists.
+        assert_eq!(split_title_artist("Yellow - Remastered 2011"), None);
+        assert_eq!(split_title_artist("Yellow - Official Video"), None);
+        assert_eq!(split_title_artist("Track - Official Audio"), None);
+        assert_eq!(split_title_artist("Yellow - Slowed + Reverb"), None);
+        assert_eq!(split_title_artist("Yellow"), None);
+    }
+
+    #[test]
+    fn preserves_real_songs_with_live_stereo_audio_official_and_cleans_dangling_nested() {
+        let real_songs = [
+            ("Oasis - Live Forever", "Oasis", "Live Forever"),
+            (
+                "Gym Class Heroes - Stereo Hearts",
+                "Gym Class Heroes",
+                "Stereo Hearts",
+            ),
+            ("Madonna - Live to Tell", "Madonna", "Live to Tell"),
+            ("Edward Maya - Stereo Love", "Edward Maya", "Stereo Love"),
+            ("LSD - Audio", "LSD", "Audio"),
+            ("Artist - Official", "Artist", "Official"),
+            (
+                "A Tribe Called Quest - Lyrics to Go",
+                "A Tribe Called Quest",
+                "Lyrics to Go",
+            ),
+            (
+                "R. Kelly - Remix to Ignition",
+                "R. Kelly",
+                "Remix to Ignition",
+            ),
+        ];
+        for (raw, artist, track) in real_songs {
+            assert_eq!(clean_title(raw), raw, "clean_title mangled '{raw}'");
+            assert_eq!(
+                split_title_artist(raw),
+                Some((artist.into(), track.into())),
+                "split_title_artist failed for '{raw}'"
+            );
+        }
+
+        // Unambiguous edition / live-venue tails are still stripped.
+        assert_eq!(clean_title("Track - Live at Wembley"), "Track");
+        assert_eq!(split_title_artist("Track - Live at Wembley"), None);
+        assert_eq!(clean_title("Track - Official Audio"), "Track");
+        assert_eq!(split_title_artist("Track - Official Audio"), None);
+
+        // Dangling dash before bracketed noise tags and nested parentheses.
+        assert_eq!(
+            clean_title("Coldplay - Yellow - (Official Video)"),
+            "Coldplay - Yellow"
+        );
+        assert_eq!(
+            split_title_artist("Coldplay - Yellow - (Official Video)"),
+            Some(("Coldplay".into(), "Yellow".into()))
+        );
+        assert_eq!(clean_title("Coldplay - Yellow - [4K]"), "Coldplay - Yellow");
+        assert_eq!(clean_title("Song (feat. Artist (Remix))"), "Song");
+        assert_eq!(clean_title("Song [Live [At Wembley]]"), "Song");
+        assert_eq!(clean_title("Love (Is (Strange))"), "Love (Is (Strange))");
+    }
+
+    #[test]
+    fn lrclib_urls_include_youtube_split_fallback_queries() {
+        let req = request("Coldplay - Yellow (Official Music Video)", "7clouds", 267);
+        let urls = lrclib_urls(&req);
+        assert!(urls
+            .iter()
+            .any(|u| u.contains("track_name=Yellow") && u.contains("artist_name=Coldplay")));
+        assert!(urls.iter().any(|u| u.contains("q=Coldplay%20Yellow")));
+    }
+
+    #[test]
+    fn unsupported_status_is_never_cached() {
+        assert!(encode_cache(&Status::Unsupported, 0).is_none());
+    }
+
+    #[test]
+    fn netease_pick_song_matches_topic_channel_and_split_youtube_title() {
+        let json = r#"{"result":{"songs":[
+            {"id":4,"name":"Yellow","duration":266773,"artists":[{"name":"Coldplay"}]}]}}"#;
+        assert_eq!(
+            pick_song(
+                json,
+                &request("Yellow (Official Video)", "Coldplay - Topic", 267)
+            ),
+            Some(4)
+        );
+        let yt = request("Coldplay - Yellow (Official Music Video)", "7clouds", 267);
+        let (artist, title) = split_title_artist(&yt.title).unwrap();
+        assert_eq!(
+            pick_song(json, &request(&title, &artist, yt.duration)),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn preserves_slowed_splits_and_remix_titles_without_false_positives() {
+        // Songs with tempo variants on the right-hand side still split cleanly while keeping the tempo tag.
+        let split_cases = [
+            (
+                "Artist - Song (Slowed + Reverb)",
+                "Artist - Song (Slowed + Reverb)",
+                Some(("Artist", "Song (Slowed + Reverb)")),
+            ),
+            (
+                "Artist - Song (Sped Up) (Official Video)",
+                "Artist - Song (Sped Up)",
+                Some(("Artist", "Song (Sped Up)")),
+            ),
+            (
+                "Artist - Song - Slowed + Reverb",
+                "Artist - Song - Slowed + Reverb",
+                Some(("Artist", "Song - Slowed + Reverb")),
+            ),
+            // Real tracks whose title ends with "Remix" must not be truncated to the artist name.
+            (
+                "Dua Lipa - Levitating Remix",
+                "Dua Lipa - Levitating Remix",
+                Some(("Dua Lipa", "Levitating Remix")),
+            ),
+            (
+                "R. Kelly - Ignition Remix",
+                "R. Kelly - Ignition Remix",
+                Some(("R. Kelly", "Ignition Remix")),
+            ),
+            (
+                "Usher - DJ Got Us Fallin' in Love Remix",
+                "Usher - DJ Got Us Fallin' in Love Remix",
+                Some(("Usher", "DJ Got Us Fallin' in Love Remix")),
+            ),
+            // Explicit qualifier/year dash remixes and bracketed remixes are still stripped.
+            (
+                "Artist - Track - Club Remix",
+                "Artist - Track",
+                Some(("Artist", "Track")),
+            ),
+            (
+                "Artist - Track - Official Remix",
+                "Artist - Track",
+                Some(("Artist", "Track")),
+            ),
+            (
+                "Artist - Track - 2024 Remix",
+                "Artist - Track",
+                Some(("Artist", "Track")),
+            ),
+            (
+                "Artist - Track - Remix 2024",
+                "Artist - Track",
+                Some(("Artist", "Track")),
+            ),
+            (
+                "Dua Lipa - Levitating (Remix)",
+                "Dua Lipa - Levitating",
+                Some(("Dua Lipa", "Levitating")),
+            ),
+        ];
+        for (raw, expected_clean, expected_split) in split_cases {
+            assert_eq!(clean_title(raw), expected_clean, "clean_title for '{raw}'");
+            assert_eq!(
+                split_title_artist(raw),
+                expected_split.map(|(a, t)| (a.to_string(), t.to_string())),
+                "split_title_artist for '{raw}'"
+            );
+        }
+
+        // Pure tempo or bare-remix tails never split into fake artists.
+        assert_eq!(
+            clean_title("Yellow - (Slowed + Reverb)"),
+            "Yellow - (Slowed + Reverb)"
+        );
+        assert_eq!(split_title_artist("Yellow - (Slowed + Reverb)"), None);
+        assert_eq!(clean_title("Yellow - 8D Audio"), "Yellow - 8D Audio");
+        assert_eq!(split_title_artist("Yellow - 8D Audio"), None);
+        assert_eq!(split_title_artist("Yellow (slowed + reverb)"), None);
+        assert_eq!(split_title_artist("Yellow (Sped Up)"), None);
+        assert_eq!(split_title_artist("Yellow (Nightcore)"), None);
+        assert_eq!(split_title_artist("Yellow (8D Audio)"), None);
+        assert_eq!(clean_title("Track - Remix"), "Track");
+        assert_eq!(split_title_artist("Track - Remix"), None);
+    }
+
+    #[test]
+    fn cleans_localized_youtube_suffixes_and_multi_segment_fallbacks() {
+        let cases = [
+            (
+                "FSTVLST - JEFFERSON - Video Musik Resmi",
+                "FSTVLST - JEFFERSON",
+                Some(("FSTVLST", "JEFFERSON")),
+            ),
+            (
+                "Hindia - Evaluasi (Video Musik Resmi)",
+                "Hindia - Evaluasi",
+                Some(("Hindia", "Evaluasi")),
+            ),
+            (
+                "Tulus - Monokrom | Video Lirik Resmi",
+                "Tulus - Monokrom",
+                Some(("Tulus", "Monokrom")),
+            ),
+            (
+                "Nadin Amizah - Bertaut [Video Klip]",
+                "Nadin Amizah - Bertaut",
+                Some(("Nadin Amizah", "Bertaut")),
+            ),
+            (
+                "Pamungkas - To The Bone - Audio Resmi",
+                "Pamungkas - To The Bone",
+                Some(("Pamungkas", "To The Bone")),
+            ),
+            (
+                "Artist - Song (Video Oficial)",
+                "Artist - Song",
+                Some(("Artist", "Song")),
+            ),
+            (
+                "Artist - Song - Performance Video",
+                "Artist - Song",
+                Some(("Artist", "Song")),
+            ),
+        ];
+        for (raw, expected_clean, expected_split) in cases {
+            assert_eq!(clean_title(raw), expected_clean, "clean_title for '{raw}'");
+            assert_eq!(
+                split_title_artist(raw),
+                expected_split.map(|(a, t)| (a.to_string(), t.to_string())),
+                "split_title_artist for '{raw}'"
+            );
+        }
+
+        // Two-segment localized video tail must not split into a fake artist.
+        assert_eq!(clean_title("JEFFERSON - Video Musik Resmi"), "JEFFERSON");
+        assert_eq!(split_title_artist("JEFFERSON - Video Musik Resmi"), None);
+
+        // LRCLIB queries include both clean FSTVLST - JEFFERSON and 3-segment unrecognized metadata fallback.
+        let fstvlst = request("FSTVLST - JEFFERSON - Video Musik Resmi", "FSTVLST", 278);
+        let urls = lrclib_urls(&fstvlst);
+        assert!(
+            urls.iter()
+                .any(|u| u.contains("track_name=JEFFERSON&artist_name=FSTVLST")),
+            "expected clean FSTVLST/JEFFERSON URL in {urls:?}"
+        );
+
+        let multi = request("Tulus - Monokrom - Album Monokrom", "Tulus", 214);
+        let multi_urls = lrclib_urls(&multi);
+        assert!(
+            multi_urls
+                .iter()
+                .any(|u| u.contains("track_name=Monokrom&artist_name=Tulus")),
+            "expected 3-segment fallback URL in {multi_urls:?}"
+        );
+
+        let pipe_multi = request("Hindia - Evaluasi | Album Menari", "Hindia", 195);
+        let pipe_urls = lrclib_urls(&pipe_multi);
+        assert!(
+            pipe_urls
+                .iter()
+                .any(|u| u.contains("track_name=Evaluasi&artist_name=Hindia")),
+            "expected pipe 3-segment fallback URL in {pipe_urls:?}"
+        );
+
+        // Tempo-variant 3-segment titles must never fall back to the normal-speed bare song title.
+        let slowed = request("Coldplay - Yellow - Slowed + Reverb", "User", 310);
+        let slowed_urls = lrclib_urls(&slowed);
+        assert!(
+            !slowed_urls
+                .iter()
+                .any(|u| u.contains("track_name=Yellow&artist_name=Coldplay")),
+            "must not strip tempo tail into normal-speed lookup: {slowed_urls:?}"
+        );
+    }
+
+    #[test]
+    fn strips_producer_credits_and_artist_handles_for_soundcloud_uploads() {
+        assert_eq!(clean_title("Eye (Prod. Cullen Saintracks)"), "Eye");
+        assert_eq!(clean_title("Eye [prod by Cullen]"), "Eye");
+        assert_eq!(clean_title("Eye (Produced by Cullen)"), "Eye");
+        assert_eq!(clean_title("Eye - Prod. Cullen Saintracks"), "Eye");
+        assert_eq!(clean_title("Eye (ft someone)"), "Eye");
+        // Tempo variants must still be preserved even alongside producer credits.
+        assert_eq!(
+            clean_title("Eye (Prod. Cullen) (Slowed + Reverb)"),
+            "Eye (Slowed + Reverb)"
+        );
+
+        assert_eq!(clean_artist("Jace! (@iayze)"), "Jace!");
+        assert_eq!(clean_artist("Artist [@handle]"), "Artist");
+        assert_eq!(clean_artist("@iayze"), "@iayze");
+        assert_eq!(primary_artist("Jace! (@iayze)"), "Jace!");
+
+        let sc = request("Eye (Prod. Cullen Saintracks)", "Jace! (@iayze)", 118);
+        let urls = lrclib_urls(&sc);
+        assert!(
+            urls.iter()
+                .any(|u| u.contains("track_name=Eye&artist_name=Jace%21")),
+            "expected cleaned SoundCloud URL in {urls:?}"
+        );
+    }
+
+    #[test]
+    fn lrclib_search_rejects_wrong_sequels_prefers_closest_duration_and_handles_artist_rebrands() {
+        // LRCLIB artist search for "Fuck iayze!" by "Jace!" returns Pt. 3 / Pt. 2 / Pt. 4 —
+        // all must be rejected instead of returning the wrong sequel's lyrics.
+        let wrong_sequels = r#"[
+            {"id":12337993,"trackName":"Fuck Iayze, Pt. 3","artistName":"Jace!","duration":132.0,"syncedLyrics":"[00:01.00]Wrong Pt 3"},
+            {"id":23263342,"trackName":"Fuck iayze, Pt. 2 (Dear Dad)","artistName":"Jace!","duration":121.0,"syncedLyrics":"[00:01.00]Wrong Pt 2"},
+            {"id":10910659,"trackName":"Let\u2019s Diss Jace (Fuck iayze 4)","artistName":"Jace!","duration":119.0,"syncedLyrics":"[00:01.00]Wrong Pt 4"}
+        ]"#;
+        let req = request("Fuck iayze!", "Jace!", 142);
+        assert!(matches!(
+            parse_record_for(wrong_sequels, &req, true),
+            Status::NotFound
+        ));
+
+        // Track-only rebrand fallback finds exact title "Fuck iayze!" under old artist "iayze"
+        // (143 s vs 142 s) while still ignoring Pt. 2/3/4.
+        let rebrand_results = r#"[
+            {"id":14029506,"trackName":"Fuck iayze!","artistName":"iayze","duration":143.0,"syncedLyrics":"[00:01.00]Right track"},
+            {"id":12337993,"trackName":"Fuck Iayze, Pt. 3","artistName":"Jace!","duration":132.0,"syncedLyrics":"[00:01.00]Wrong Pt 3"}
+        ]"#;
+        assert!(matches!(
+            parse_record_for(rebrand_results, &req, false),
+            Status::Synced(ref l) if l[0].text == "Right track"
+        ));
+
+        // Generic single-word titles without matching album must NOT match an unrelated artist.
+        let generic_req = request("Home", "Indie Artist", 200);
+        let generic_results = r#"[
+            {"id":1,"trackName":"Home","artistName":"Other Band","duration":200.0,"syncedLyrics":"[00:01.00]Other song"}
+        ]"#;
+        assert!(matches!(
+            parse_record_for(generic_results, &generic_req, false),
+            Status::NotFound
+        ));
+
+        // Multiple matching durations with same artist+title pick the closest duration (118 s over 120 s).
+        let eye_req = request("Eye", "Jace!", 118);
+        let eye_results = r#"[
+            {"id":1,"trackName":"Eye","artistName":"Jace!","duration":120.0,"syncedLyrics":"[00:01.00]2:00 version"},
+            {"id":2,"trackName":"Eye","artistName":"Jace!","duration":118.0,"syncedLyrics":"[00:01.00]1:58 version"}
+        ]"#;
+        assert!(matches!(
+            parse_record_for(eye_results, &eye_req, true),
+            Status::Synced(ref l) if l[0].text == "1:58 version"
+        ));
     }
 }

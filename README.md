@@ -19,12 +19,13 @@ What's playing, synced lyrics, notifications, a calendar, to-dos, a Pomodoro tim
 ## Features
 
 - 🎵 **Now Playing** for Spotify, Apple Music, Spotifast, the SoundCloud app, and Chrome or Edge, with artwork, seeking, controls and a volume slider for that app only
-- 🎤 **Synced lyrics** in the panel and in the closed notch, from LRCLIB with NetEase as a fallback, cached for offline use
+- 🎤 **Synced & plain lyrics** in the panel (scrollable with a **Follow** button to jump back; unsynced lyrics auto-scroll by track progress) and synced lyrics in the closed notch, from LRCLIB with NetEase as a fallback, cached for offline use (desktop players, YouTube, and web music platforms; skips social video sites)
 - 🔔 **Notifications** from any app pop up in the notch, and a Notification Center tab keeps the recent ones
 - 📅 **Calendar** with your own events, ✅ **to-dos**, and a ⏱️ **Pomodoro** timer with adjustable lengths
 - 📥 **File shelf**: drop local files or browser images onto the notch, drag them back out, and group them into folders
 - 🪶 **Minimal mode**: shrinks to a sliver when it would hide something, like browser tabs
-- 🚀 **Quick Access**: search and launch apps with high-res icons, smooth scrolling, drag-to-reorder, or custom shortcuts
+- 🎮 **Game-aware fullscreen**: hides completely during exclusive fullscreen games and turns click-through in windowed/borderless fullscreen without stealing focus or alt-tabbing games
+- 🚀 **Quick Access**: search and launch apps with high-res icons, smooth scrolling, drag-to-reorder, or custom shortcuts (typed or browsed)
 - ⬆️ **In-app updates**: check for official GitHub Releases and update cleanly from Settings → Updates
 - ⚙️ **Settings** in a standalone dark-mode popup window (Notch, General, Appearance background themes, and Updates), opened from the notch gear button or tray icon, with spring-driven motion throughout
 
