@@ -62,6 +62,7 @@ gdiplus! {
     fn GdipSetImageAttributesColorMatrix(imageattr:Handle,colortype:i32,enable:i32,colormatrix:*const f32,graymatrix:*const f32,flags:i32)->i32;
     fn GdipDisposeImageAttributes(imageattr:Handle)->i32;
     fn GdipSetClipPath(graphics:Handle,path:Handle,combineMode:i32)->i32;
+    fn GdipSetClipRect(graphics:Handle,x:f32,y:f32,w:f32,h:f32,combineMode:i32)->i32;
     fn GdipResetClip(graphics:Handle)->i32;
     fn GdipCreatePen1(color:u32,width:f32,unit:i32,pen:*mut Handle)->i32;
     fn GdipDeletePen(pen:Handle)->i32;
@@ -87,6 +88,7 @@ pub struct Renderer {
     target: *mut u32,
     target_w: usize,
     target_h: usize,
+    clip: std::cell::Cell<Option<(usize, usize, usize, usize)>>,
     art_cache: std::cell::RefCell<Option<ArtCache>>,
     token: usize,
     image: Handle,
@@ -109,6 +111,7 @@ impl Renderer {
             target: pixels,
             target_w: width,
             target_h: height.unsigned_abs() as usize,
+            clip: std::cell::Cell::new(None),
             art_cache: Default::default(),
             token: 0,
             image: null_mut(),
@@ -190,6 +193,65 @@ impl Renderer {
         GdipFillPath(self.graphics, self.brush, self.path);
         GdipFlush(self.graphics, 1);
     }
+    /// Clips subsequent GDI+ draws to a logical-pixel rectangle; pair with `reset_clip()`.
+    pub unsafe fn set_clip(&self, x: f64, y: f64, w: f64, h: f64) {
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return;
+        }
+        let sc = self.scale as f64;
+        GdipSetClipRect(
+            self.graphics,
+            (x * sc) as f32,
+            (y * sc) as f32,
+            (w.max(0.) * sc) as f32,
+            (h.max(0.) * sc) as f32,
+            0,
+        );
+        let x0 = ((x * sc).floor() as isize).clamp(0, self.target_w as isize) as usize;
+        let y0 = ((y * sc).floor() as isize).clamp(0, self.target_h as isize) as usize;
+        let x1 = (((x + w.max(0.)) * sc).ceil() as isize).clamp(0, self.target_w as isize) as usize;
+        let y1 = (((y + h.max(0.)) * sc).ceil() as isize).clamp(0, self.target_h as isize) as usize;
+        self.clip.set(Some((x0, y0, x1, y1)));
+    }
+    /// Clears any clip set by `set_clip()`.
+    pub unsafe fn reset_clip(&self) {
+        GdipResetClip(self.graphics);
+        self.clip.set(None);
+    }
+    unsafe fn ensure_opaque_rect(&self, x: f64, y: f64, w: f64, h: f64) {
+        if self.target.is_null() || self.target_w == 0 || self.target_h == 0 {
+            return;
+        }
+        let sc = self.scale as f64;
+        let mut x0 = ((x * sc).floor() as isize)
+            .saturating_sub(1)
+            .clamp(0, self.target_w as isize) as usize;
+        let mut y0 = ((y * sc).floor() as isize)
+            .saturating_sub(1)
+            .clamp(0, self.target_h as isize) as usize;
+        let mut x1 = (((x + w) * sc).ceil() as isize)
+            .saturating_add(1)
+            .clamp(0, self.target_w as isize) as usize;
+        let mut y1 = (((y + h) * sc).ceil() as isize)
+            .saturating_add(1)
+            .clamp(0, self.target_h as isize) as usize;
+        if let Some((cx0, cy0, cx1, cy1)) = self.clip.get() {
+            x0 = x0.max(cx0);
+            y0 = y0.max(cy0);
+            x1 = x1.min(cx1);
+            y1 = y1.min(cy1);
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            let row =
+                std::slice::from_raw_parts_mut(self.target.add(py * self.target_w), self.target_w);
+            for px in &mut row[x0..x1] {
+                *px |= 0xff00_0000;
+            }
+        }
+    }
     pub unsafe fn round(&self, x: f64, y: f64, w: f64, h: f64, r: f64, color: u32) {
         if w <= 0. || h <= 0. {
             return;
@@ -226,29 +288,68 @@ impl Renderer {
         GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
         GdipFillPath(self.graphics, self.brush, self.path);
         GdipFlush(self.graphics, 1);
-        if self.target.is_null() || self.target_w == 0 || self.target_h == 0 {
+        self.ensure_opaque_rect(x, y, w, h);
+    }
+    /// Alpha-blended annulus segment keeping touched destination pixels opaque (`0xff` alpha).
+    pub unsafe fn ring_alpha(
+        &self,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        w: f64,
+        start: f64,
+        sweep: f64,
+        color: u32,
+        alpha: f64,
+    ) {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !r.is_finite()
+            || !w.is_finite()
+            || !start.is_finite()
+            || !sweep.is_finite()
+            || !alpha.is_finite()
+            || sweep.abs() < 0.05
+            || w <= 0.
+            || r <= 0.
+        {
             return;
         }
-        let sc = self.scale as f64;
-        let x0 = ((x * sc).floor() as isize)
-            .saturating_sub(1)
-            .clamp(0, self.target_w as isize) as usize;
-        let y0 = ((y * sc).floor() as isize)
-            .saturating_sub(1)
-            .clamp(0, self.target_h as isize) as usize;
-        let x1 = (((x + w) * sc).ceil() as isize)
-            .saturating_add(1)
-            .clamp(0, self.target_w as isize) as usize;
-        let y1 = (((y + h) * sc).ceil() as isize)
-            .saturating_add(1)
-            .clamp(0, self.target_h as isize) as usize;
-        for py in y0..y1 {
-            let row =
-                std::slice::from_raw_parts_mut(self.target.add(py * self.target_w), self.target_w);
-            for px in &mut row[x0..x1] {
-                *px |= 0xff00_0000;
-            }
+        let alpha = alpha.clamp(0., 1.);
+        if alpha <= 0.001 {
+            return;
         }
+        let sc = self.scale;
+        let (scx, scy, ro, ri) = (
+            cx as f32 * sc,
+            cy as f32 * sc,
+            r as f32 * sc,
+            (r - w).max(0.) as f32 * sc,
+        );
+        GdipResetPath(self.path);
+        GdipAddPathArc(
+            self.path,
+            scx - ro,
+            scy - ro,
+            2. * ro,
+            2. * ro,
+            start as f32,
+            sweep as f32,
+        );
+        GdipAddPathArc(
+            self.path,
+            scx - ri,
+            scy - ri,
+            2. * ri,
+            2. * ri,
+            (start + sweep) as f32,
+            -sweep as f32,
+        );
+        GdipClosePathFigure(self.path);
+        GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
+        GdipFillPath(self.graphics, self.brush, self.path);
+        GdipFlush(self.graphics, 1);
+        self.ensure_opaque_rect(cx - r, cy - r, 2. * r, 2. * r);
     }
     /// Filled annulus segment: `sweep` degrees clockwise from `start` (0 = +x, -90 = top).
     pub unsafe fn ring(
@@ -345,6 +446,43 @@ impl Renderer {
         self.rounded(x, y, w, h, radius);
         self.draw(width, color);
     }
+    /// Alpha-blended rounded rectangle outline keeping touched destination pixels opaque (`0xff` alpha).
+    pub unsafe fn stroke_round_alpha(
+        &self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        radius: f64,
+        width: f64,
+        color: u32,
+        alpha: f64,
+    ) {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || !radius.is_finite()
+            || !width.is_finite()
+            || !alpha.is_finite()
+            || w <= 0.
+            || h <= 0.
+            || width <= 0.
+        {
+            return;
+        }
+        let alpha = alpha.clamp(0., 1.);
+        if alpha <= 0.001 {
+            return;
+        }
+        self.rounded(x, y, w, h, radius);
+        GdipSetPenColor(self.pen, argb_alpha(color, alpha));
+        GdipSetPenWidth(self.pen, width as f32 * self.scale);
+        GdipDrawPath(self.graphics, self.pen, self.path);
+        GdipFlush(self.graphics, 1);
+        let pad = width * 0.5 + 1.;
+        self.ensure_opaque_rect(x - pad, y - pad, w + 2. * pad, h + 2. * pad);
+    }
     pub unsafe fn stroke_ellipse(
         &self,
         cx: f64,
@@ -385,6 +523,46 @@ impl Renderer {
         GdipResetPath(self.path);
         GdipAddPathPolygon(self.path, points.as_ptr(), N as i32);
         self.fill(color);
+    }
+    /// Alpha-blended polygon fill keeping touched destination pixels opaque (`0xff` alpha).
+    pub unsafe fn polygon_alpha<const N: usize>(
+        &self,
+        points: [(f64, f64); N],
+        color: u32,
+        alpha: f64,
+    ) {
+        if N == 0 || !alpha.is_finite() {
+            return;
+        }
+        let alpha = alpha.clamp(0., 1.);
+        if alpha <= 0.001 {
+            return;
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for (x, y) in points {
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let pts = points.map(|(x, y)| Point {
+            x: x as f32 * self.scale,
+            y: y as f32 * self.scale,
+        });
+        GdipResetPath(self.path);
+        GdipAddPathPolygon(self.path, pts.as_ptr(), N as i32);
+        GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
+        GdipFillPath(self.graphics, self.brush, self.path);
+        GdipFlush(self.graphics, 1);
+        self.ensure_opaque_rect(min_x, min_y, max_x - min_x, max_y - min_y);
     }
     pub unsafe fn set_artwork(&mut self, pixels: Option<&[u32]>) {
         self.clear_art();
@@ -508,6 +686,9 @@ impl Renderer {
                 null_mut(),
             );
             GdipResetClip(self.graphics);
+            GdipFlush(self.graphics, 1);
+            self.ensure_opaque_rect(x, y, size, size);
+            return true;
         }
         GdipFlush(self.graphics, 1);
         true
@@ -595,6 +776,7 @@ impl Renderer {
             GdipResetClip(self.graphics);
         }
         GdipFlush(self.graphics, 1);
+        self.ensure_opaque_rect(x, y, size, size);
         true
     }
     /// Draws an icon directly from a BGRA pixel slice, clipped to a rounded rectangle or circle.
@@ -683,6 +865,7 @@ impl Renderer {
         }
         GdipDisposeImage(bitmap);
         GdipFlush(self.graphics, 1);
+        self.ensure_opaque_rect(x, y, size, size);
         true
     }
     /// Fills the rounded artwork into its own small premultiplied bitmap at the given sub-pixel phase.
@@ -845,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn round_alpha_blends_over_background_and_preserves_opaque_alpha() {
+    fn round_alpha_ring_polygon_and_clip_preserve_opaque_alpha() {
         let bg = 0xff30_5070u32;
         let mut pixels = vec![bg; 64 * 48];
         unsafe {
@@ -861,9 +1044,27 @@ mod tests {
             assert_eq!(pixels[2 * 64 + 2], bg);
             assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
 
-            // Zero alpha is a no-op; negative/clipped coordinates stay safe and opaque.
+            // Clipped fill must not touch pixels outside the clip rect.
+            pixels.fill(bg);
+            r.set_clip(20., 10., 20., 20.);
+            r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, 0.5);
+            r.ring_alpha(30., 20., 8., 2., 0., 360., 0x00ff_ffff, 0.5);
+            r.stroke_round_alpha(22., 12., 16., 16., 4., 1.5, 0x00ff_ffff, 0.5);
+            r.polygon_alpha([(22., 12.), (38., 12.), (30., 28.)], 0x00ff_ffff, 0.5);
+            r.reset_clip();
+            assert_eq!(pixels[20 * 64 + 5], bg);
+            assert_eq!(pixels[20 * 64 + 55], bg);
+            assert_ne!(pixels[20 * 64 + 30], bg);
+            assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
+
+            // Zero/NaN alpha and negative/out-of-bounds coordinates stay safe and opaque.
             let before = pixels.clone();
             r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, 0.0);
+            r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, f64::NAN);
+            r.ring_alpha(10., 10., 8., 2., 0., 360., 0x00ff_ffff, f64::NAN);
+            r.ring_alpha(10., 10., 8., 2., 0., f64::NAN, 0x00ff_ffff, 0.5);
+            r.stroke_round_alpha(10., 10., 20., 20., 4., 1.5, 0x00ff_ffff, f64::NAN);
+            r.polygon_alpha([(0., 0.), (10., 0.), (5., 10.)], 0x00ff_ffff, f64::NAN);
             assert_eq!(pixels, before);
             r.round_alpha(-10., -10., 30., 30., 6., 0x00ff_ffff, 0.2);
             assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
