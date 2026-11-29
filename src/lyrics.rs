@@ -551,9 +551,17 @@ fn is_dash_noise_tail(lower: &str) -> bool {
     ) {
         return true;
     }
-    if ["live at ", "live from ", "live in ", "live on "]
-        .iter()
-        .any(|p| lower.starts_with(p))
+    if [
+        "live at ",
+        "live from ",
+        "live in ",
+        "live on ",
+        "prod.",
+        "prod ",
+        "produced by ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
     {
         return true;
     }
@@ -711,9 +719,17 @@ fn strip_title_tags(title: &str, strip_tempo: bool) -> String {
                 break;
             };
             let inner = s[start + open.len_utf8()..end].trim().to_ascii_lowercase();
-            let featured = ["feat", "ft.", "with "]
-                .iter()
-                .any(|k| inner.starts_with(k));
+            let featured = [
+                "feat",
+                "ft.",
+                "ft ",
+                "with ",
+                "prod.",
+                "prod ",
+                "produced by ",
+            ]
+            .iter()
+            .any(|k| inner.starts_with(k));
             let tempo = has_tempo_variant(&inner);
             if (strip_tempo && tempo) || (!tempo && (featured || has_noise_keyword(&inner))) {
                 s.replace_range(start..end + close.len_utf8(), "");
@@ -760,12 +776,13 @@ pub fn clean_title(title: &str) -> String {
     }
 }
 
-/// Strips YouTube channel suffixes like " - Topic", " Official", and "VEVO" when an artist stem remains.
+/// Strips YouTube channel suffixes like " - Topic", " Official", and "VEVO", as well as trailing
+/// SoundCloud/social handle parentheticals like " (@handle)", when an artist stem remains.
 pub fn clean_artist(artist: &str) -> String {
     let mut s = artist.trim();
     loop {
         let lower = s.to_ascii_lowercase();
-        let stripped = [" - topic", " - official", " official", " vevo", "vevo"]
+        let stripped_suffix = [" - topic", " - official", " official", " vevo", "vevo"]
             .iter()
             .find_map(|sfx| {
                 if lower.ends_with(sfx) {
@@ -775,7 +792,24 @@ pub fn clean_artist(artist: &str) -> String {
                     None
                 }
             });
-        match stripped {
+        if let Some(next) = stripped_suffix {
+            s = next;
+            continue;
+        }
+        let stripped_handle = [('(', ')'), ('[', ']')]
+            .iter()
+            .find_map(|&(open, close)| {
+                let inner_and_before = s.strip_suffix(close)?;
+                let open_idx = inner_and_before.rfind(open)?;
+                let inner = inner_and_before[open_idx + open.len_utf8()..].trim();
+                if inner.starts_with('@') && inner.len() > 1 {
+                    let stem = s[..open_idx].trim();
+                    (!stem.is_empty()).then_some(stem)
+                } else {
+                    None
+                }
+            });
+        match stripped_handle {
             Some(next) => s = next,
             None => break,
         }
@@ -1644,6 +1678,33 @@ mod tests {
                 .iter()
                 .any(|u| u.contains("track_name=Yellow&artist_name=Coldplay")),
             "must not strip tempo tail into normal-speed lookup: {slowed_urls:?}"
+        );
+    }
+
+    #[test]
+    fn strips_producer_credits_and_artist_handles_for_soundcloud_uploads() {
+        assert_eq!(clean_title("Eye (Prod. Cullen Saintracks)"), "Eye");
+        assert_eq!(clean_title("Eye [prod by Cullen]"), "Eye");
+        assert_eq!(clean_title("Eye (Produced by Cullen)"), "Eye");
+        assert_eq!(clean_title("Eye - Prod. Cullen Saintracks"), "Eye");
+        assert_eq!(clean_title("Eye (ft someone)"), "Eye");
+        // Tempo variants must still be preserved even alongside producer credits.
+        assert_eq!(
+            clean_title("Eye (Prod. Cullen) (Slowed + Reverb)"),
+            "Eye (Slowed + Reverb)"
+        );
+
+        assert_eq!(clean_artist("Jace! (@iayze)"), "Jace!");
+        assert_eq!(clean_artist("Artist [@handle]"), "Artist");
+        assert_eq!(clean_artist("@iayze"), "@iayze");
+        assert_eq!(primary_artist("Jace! (@iayze)"), "Jace!");
+
+        let sc = request("Eye (Prod. Cullen Saintracks)", "Jace! (@iayze)", 118);
+        let urls = lrclib_urls(&sc);
+        assert!(
+            urls.iter()
+                .any(|u| u.contains("track_name=Eye&artist_name=Jace%21")),
+            "expected cleaned SoundCloud URL in {urls:?}"
         );
     }
 }
