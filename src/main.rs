@@ -5109,11 +5109,6 @@ unsafe fn reduced_motion() -> bool {
     let mut enabled = 1i32;
     SystemParametersInfoW(0x1042, 0, (&mut enabled as *mut i32).cast(), 0) != 0 && enabled == 0
 }
-fn fade(color: u32, opacity: f64) -> u32 {
-    let channel =
-        |shift: u32| ((((color >> shift) & 255u32) as f64 * opacity).round() as u32) << shift;
-    channel(0) | channel(8) | channel(16)
-}
 fn blend_color(c1: u32, c2: u32, t: f64) -> u32 {
     let t = t.clamp(0., 1.);
     let r1 = (c1 & 255) as f64;
@@ -5702,8 +5697,25 @@ pub(crate) unsafe fn cached_text_into(
     rect: Rect,
     flags: u32,
 ) {
+    cached_text_alpha_into(
+        dc, pixels, stride, height, text_cache, ticks, text, rect, flags, 1.0,
+    );
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn cached_text_alpha_into(
+    dc: Handle,
+    pixels: *mut u32,
+    stride: usize,
+    height: i32,
+    text_cache: &std::cell::RefCell<TextCache>,
+    ticks: u32,
+    text: &[u16],
+    rect: Rect,
+    flags: u32,
+    opacity: f64,
+) {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if text.is_empty() || w <= 0 || h <= 0 || w > 4096 || h > 2048 {
+    if text.is_empty() || w <= 0 || h <= 0 || w > 4096 || h > 2048 || opacity <= 0.001 {
         return;
     }
     let font = GetCurrentObject(dc, 6);
@@ -5730,12 +5742,12 @@ pub(crate) unsafe fn cached_text_into(
     if GetClipBox(dc, &mut clip) == 0 {
         return;
     }
-    blend_mask_into(pixels, stride, height, mask, w, rect, clip, color);
+    blend_mask_alpha_into(pixels, stride, height, mask, w, rect, clip, color, opacity);
 }
 /// Draws `text` like `DrawTextW(dc, text, rect, flags)` with the DC's current font and text color,
-/// honoring the DC's clip box, but from a cached grayscale mask.
-unsafe fn cached_text(dc: Handle, s: &State, text: &[u16], rect: Rect, flags: u32) {
-    cached_text_into(
+/// honoring the DC's clip box, alpha-blended at `opacity` from a cached grayscale mask.
+unsafe fn cached_text(dc: Handle, s: &State, text: &[u16], rect: Rect, flags: u32, opacity: f64) {
+    cached_text_alpha_into(
         dc,
         s.pixels,
         s.stride,
@@ -5745,11 +5757,12 @@ unsafe fn cached_text(dc: Handle, s: &State, text: &[u16], rect: Rect, flags: u3
         text,
         rect,
         flags,
+        opacity,
     );
 }
-/// Blends a coverage mask (row length `w`, placed at `rect`) into `pixels` in `color`, within `clip`.
+/// Blends a coverage mask (row length `w`, placed at `rect`) into `pixels` in `color` at `opacity`, within `clip`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn blend_mask_into(
+pub(crate) unsafe fn blend_mask_alpha_into(
     pixels: *mut u32,
     stride: usize,
     height: i32,
@@ -5758,7 +5771,15 @@ pub(crate) unsafe fn blend_mask_into(
     rect: Rect,
     clip: Rect,
     color: u32,
+    opacity: f64,
 ) {
+    if !opacity.is_finite() {
+        return;
+    }
+    let alpha = (opacity.clamp(0., 1.) * 255.).round() as u32;
+    if alpha == 0 {
+        return;
+    }
     let (x0, x1) = (
         rect.left.max(clip.left).max(0),
         rect.right.min(clip.right).min(stride as i32),
@@ -5775,9 +5796,15 @@ pub(crate) unsafe fn blend_mask_into(
         let row = std::slice::from_raw_parts_mut(pixels.add(y as usize * stride), x1 as usize);
         let src = &mask[((y - rect.top) * w) as usize..];
         for x in x0..x1 {
-            let c = src[(x - rect.left) as usize] as u32;
+            let mut c = src[(x - rect.left) as usize] as u32;
             if c == 0 {
                 continue;
+            }
+            if alpha < 255 {
+                c = (c * alpha + 127) / 255;
+                if c == 0 {
+                    continue;
+                }
             }
             let d = row[x as usize];
             let mix = |dst: u32, col: u32| (dst * (255 - c) + col * c + 127) / 255;
@@ -5788,9 +5815,17 @@ pub(crate) unsafe fn blend_mask_into(
         }
     }
 }
-/// Blends a coverage mask (row length `w`, placed at `rect`) into the notch frame in `color`, within `clip`.
-unsafe fn blend_mask(s: &State, mask: &[u8], w: i32, rect: Rect, clip: Rect, color: u32) {
-    blend_mask_into(
+/// Blends a coverage mask (row length `w`, placed at `rect`) into the notch frame in `color` at `opacity`, within `clip`.
+unsafe fn blend_mask(
+    s: &State,
+    mask: &[u8],
+    w: i32,
+    rect: Rect,
+    clip: Rect,
+    color: u32,
+    opacity: f64,
+) {
+    blend_mask_alpha_into(
         s.pixels,
         s.stride,
         (DIB_H * s.scale).ceil() as i32,
@@ -5799,6 +5834,7 @@ unsafe fn blend_mask(s: &State, mask: &[u8], w: i32, rect: Rect, clip: Rect, col
         rect,
         clip,
         color,
+        opacity,
     );
 }
 /// White-on-black rendering of one text box; its red channel is the coverage GDI would blend with.
@@ -5889,12 +5925,11 @@ unsafe fn text_align_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    let color = fade(color, opacity);
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
     let rect = Rect {
@@ -5907,7 +5942,7 @@ unsafe fn text_align_opt(
     buffer.clear();
     buffer.extend(label.encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8824 | align);
+    cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 unsafe fn round_opt(
     s: &State,
@@ -5920,14 +5955,18 @@ unsafe fn round_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. || w <= 0. || h <= 0. {
+    if opacity <= 0.001 || w <= 0. || h <= 0. {
         return;
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    let color = fade(color, opacity);
     GdiFlush();
-    s.renderer.as_ref().unwrap().round(x, y, w, h, r, color);
+    let r_ref = s.renderer.as_ref().unwrap();
+    if opacity >= 0.999 {
+        r_ref.round(x, y, w, h, r, color);
+    } else {
+        r_ref.round_alpha(x, y, w, h, r, color, opacity);
+    }
 }
 unsafe fn polygon_opt<const N: usize>(
     s: &State,
@@ -5936,15 +5975,18 @@ unsafe fn polygon_opt<const N: usize>(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
+    let pts = points.map(|(x, y)| (x + dx + extra_dx, y + dy));
     GdiFlush();
-    s.renderer.as_ref().unwrap().polygon(
-        points.map(|(x, y)| (x + dx + extra_dx, y + dy)),
-        fade(color, opacity),
-    );
+    let r_ref = s.renderer.as_ref().unwrap();
+    if opacity >= 0.999 {
+        r_ref.polygon(pts, color);
+    } else {
+        r_ref.polygon_alpha(pts, color, opacity);
+    }
 }
 unsafe fn pill_opt(
     s: &State,
@@ -5978,6 +6020,34 @@ unsafe fn round_alpha_opt(
         .as_ref()
         .unwrap()
         .round_alpha(x + dx + extra_dx, y + dy, w, h, r, color, opacity);
+}
+unsafe fn stroke_round_alpha_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    width: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 || w <= 0. || h <= 0. {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    GdiFlush();
+    s.renderer.as_ref().unwrap().stroke_round_alpha(
+        x + dx + extra_dx,
+        y + dy,
+        w,
+        h,
+        r,
+        width,
+        color,
+        opacity,
+    );
 }
 unsafe fn pill_alpha_opt(
     s: &State,
@@ -6046,13 +6116,12 @@ unsafe fn icon_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    let color = fade(color, opacity);
-    cached_icon(s, index, x, y, color);
+    cached_icon(s, index, x, y, color, opacity);
 }
 /// Icons as cached coverage masks, like `cached_text`: GDI+'s antialiased strokes cost ~60 µs an icon
 /// every frame. Each icon is rendered once per quarter-pixel phase, so moving icons still glide
@@ -6076,7 +6145,7 @@ struct Mask {
     h: i32,
     cov: Vec<u8>,
 }
-unsafe fn cached_icon(s: &State, index: usize, x: f64, y: f64, color: u32) {
+unsafe fn cached_icon(s: &State, index: usize, x: f64, y: f64, color: u32, opacity: f64) {
     let (px, py) = (x * s.scale, y * s.scale);
     let (mut ix, mut iy) = (px.floor(), py.floor());
     let (mut qx, mut qy) = (((px - ix) * 4.).round(), ((py - iy) * 4.).round());
@@ -6176,6 +6245,7 @@ unsafe fn cached_icon(s: &State, index: usize, x: f64, y: f64, color: u32) {
         },
         clip,
         color,
+        opacity,
     );
 }
 unsafe fn transport_opt(
@@ -6189,46 +6259,45 @@ unsafe fn transport_opt(
     extra_dx: f64,
     scale: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     let (cx, cy) = (cx + dx + extra_dx, cy + dy);
-    let color = fade(color, opacity);
     let sc = scale.clamp(0.75, 1.25);
     let p = |x: f64, y: f64| (cx + x * sc, cy + y * sc);
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
+    let poly3 = |pts: [(f64, f64); 3]| {
+        if opacity >= 0.999 {
+            r.polygon(pts, color);
+        } else {
+            r.polygon_alpha(pts, color, opacity);
+        }
+    };
+    let bar = |x: f64, y: f64, w: f64, h: f64, rad: f64| {
+        if opacity >= 0.999 {
+            r.round(x, y, w, h, rad, color);
+        } else {
+            r.round_alpha(x, y, w, h, rad, color, opacity);
+        }
+    };
     match index {
         0 => {
-            r.polygon([p(0., -6.5), p(0., 6.5), p(-10., 0.)], color);
-            r.polygon([p(10., -6.5), p(10., 6.5), p(0., 0.)], color);
+            poly3([p(0., -6.5), p(0., 6.5), p(-10., 0.)]);
+            poly3([p(10., -6.5), p(10., 6.5), p(0., 0.)]);
         }
         1 => {
             if playing {
-                r.round(
-                    cx - 6. * sc,
-                    cy - 8. * sc,
-                    4. * sc,
-                    16. * sc,
-                    1.2 * sc,
-                    color,
-                );
-                r.round(
-                    cx + 2. * sc,
-                    cy - 8. * sc,
-                    4. * sc,
-                    16. * sc,
-                    1.2 * sc,
-                    color,
-                );
+                bar(cx - 6. * sc, cy - 8. * sc, 4. * sc, 16. * sc, 1.2 * sc);
+                bar(cx + 2. * sc, cy - 8. * sc, 4. * sc, 16. * sc, 1.2 * sc);
             } else {
-                r.polygon([p(-5., -8.5), p(-5., 8.5), p(9., 0.)], color);
+                poly3([p(-5., -8.5), p(-5., 8.5), p(9., 0.)]);
             }
         }
         2 => {
-            r.polygon([p(-10., -6.5), p(-10., 6.5), p(0., 0.)], color);
-            r.polygon([p(0., -6.5), p(0., 6.5), p(10., 0.)], color);
+            poly3([p(-10., -6.5), p(-10., 6.5), p(0., 0.)]);
+            poly3([p(0., -6.5), p(0., 6.5), p(10., 0.)]);
         }
         _ => {}
     }
@@ -6243,21 +6312,47 @@ unsafe fn draw_file_icon_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    let color = fade(color, opacity);
-    let bg_color = fade(bg_color, opacity);
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
+    let rr = |rx: f64, ry: f64, rw: f64, rh: f64, rad: f64, col: u32| {
+        if opacity >= 0.999 {
+            r.round(rx, ry, rw, rh, rad, col);
+        } else {
+            r.round_alpha(rx, ry, rw, rh, rad, col, opacity);
+        }
+    };
+    let poly3 = |pts: [(f64, f64); 3], col: u32| {
+        if opacity >= 0.999 {
+            r.polygon(pts, col);
+        } else {
+            r.polygon_alpha(pts, col, opacity);
+        }
+    };
+    let poly4 = |pts: [(f64, f64); 4], col: u32| {
+        if opacity >= 0.999 {
+            r.polygon(pts, col);
+        } else {
+            r.polygon_alpha(pts, col, opacity);
+        }
+    };
+    let poly6 = |pts: [(f64, f64); 6], col: u32| {
+        if opacity >= 0.999 {
+            r.polygon(pts, col);
+        } else {
+            r.polygon_alpha(pts, col, opacity);
+        }
+    };
     match kind {
         FileKind::Folder => {
-            r.round(x, y + 2., 6., 3., 1., color);
-            r.round(x, y + 4., 16., 11., 2., color);
-            r.round(x + 1.5, y + 6., 13., 8., 1., bg_color);
-            r.polygon(
+            rr(x, y + 2., 6., 3., 1., color);
+            rr(x, y + 4., 16., 11., 2., color);
+            rr(x + 1.5, y + 6., 13., 8., 1., bg_color);
+            poly4(
                 [
                     (x + 1., y + 7.5),
                     (x + 15., y + 7.5),
@@ -6268,22 +6363,22 @@ unsafe fn draw_file_icon_opt(
             );
         }
         FileKind::Image => {
-            r.round(x, y + 1., 16., 13., 2., color);
-            r.round(x + 1.5, y + 2.5, 13., 10., 1., bg_color);
-            r.polygon(
+            rr(x, y + 1., 16., 13., 2., color);
+            rr(x + 1.5, y + 2.5, 13., 10., 1., bg_color);
+            poly3(
                 [(x + 3., y + 11.), (x + 7., y + 6.), (x + 11., y + 11.)],
                 color,
             );
-            r.polygon(
+            poly3(
                 [(x + 9., y + 11.), (x + 12., y + 7.5), (x + 14., y + 11.)],
                 color,
             );
-            r.round(x + 10., y + 3.5, 3., 3., 1.5, color);
+            rr(x + 10., y + 3.5, 3., 3., 1.5, color);
         }
         FileKind::Audio => {
-            r.round(x + 5., y + 2., 2., 9., 0.8, color);
-            r.round(x + 12., y, 2., 9., 0.8, color);
-            r.polygon(
+            rr(x + 5., y + 2., 2., 9., 0.8, color);
+            rr(x + 12., y, 2., 9., 0.8, color);
+            poly4(
                 [
                     (x + 5., y + 2.),
                     (x + 14., y),
@@ -6292,11 +6387,11 @@ unsafe fn draw_file_icon_opt(
                 ],
                 color,
             );
-            r.round(x + 2., y + 8., 5., 4., 2., color);
-            r.round(x + 9., y + 6., 5., 4., 2., color);
+            rr(x + 2., y + 8., 5., 4., 2., color);
+            rr(x + 9., y + 6., 5., 4., 2., color);
         }
         FileKind::Code => {
-            r.polygon(
+            poly6(
                 [
                     (x + 4.5, y + 3.),
                     (x + 1.5, y + 7.5),
@@ -6307,7 +6402,7 @@ unsafe fn draw_file_icon_opt(
                 ],
                 color,
             );
-            r.polygon(
+            poly6(
                 [
                     (x + 11.5, y + 3.),
                     (x + 14.5, y + 7.5),
@@ -6318,7 +6413,7 @@ unsafe fn draw_file_icon_opt(
                 ],
                 color,
             );
-            r.polygon(
+            poly4(
                 [
                     (x + 8.5, y + 2.),
                     (x + 10., y + 2.),
@@ -6329,27 +6424,27 @@ unsafe fn draw_file_icon_opt(
             );
         }
         FileKind::Archive => {
-            r.round(x + 1., y + 1., 14., 14., 2., color);
-            r.round(x + 6.5, y + 2., 3., 12., 0.5, bg_color);
-            r.round(x + 6.5, y + 3., 1.5, 1.5, 0.5, color);
-            r.round(x + 8., y + 5., 1.5, 1.5, 0.5, color);
-            r.round(x + 6.5, y + 7., 1.5, 1.5, 0.5, color);
-            r.round(x + 8., y + 9., 1.5, 1.5, 0.5, color);
-            r.round(x + 6., y + 11., 4., 3., 1., color);
+            rr(x + 1., y + 1., 14., 14., 2., color);
+            rr(x + 6.5, y + 2., 3., 12., 0.5, bg_color);
+            rr(x + 6.5, y + 3., 1.5, 1.5, 0.5, color);
+            rr(x + 8., y + 5., 1.5, 1.5, 0.5, color);
+            rr(x + 6.5, y + 7., 1.5, 1.5, 0.5, color);
+            rr(x + 8., y + 9., 1.5, 1.5, 0.5, color);
+            rr(x + 6., y + 11., 4., 3., 1., color);
         }
         FileKind::Document | FileKind::Generic => {
-            r.round(x + 2., y + 1., 12., 14., 1.5, color);
-            r.polygon(
+            rr(x + 2., y + 1., 12., 14., 1.5, color);
+            poly3(
                 [(x + 9., y + 1.), (x + 14., y + 1.), (x + 14., y + 6.)],
                 bg_color,
             );
-            r.polygon(
+            poly3(
                 [(x + 9., y + 1.), (x + 9., y + 6.), (x + 14., y + 6.)],
                 color,
             );
-            r.round(x + 4., y + 6., 4., 1.5, 0.5, bg_color);
-            r.round(x + 4., y + 9., 7., 1.5, 0.5, bg_color);
-            r.round(x + 4., y + 11.5, 5., 1.5, 0.5, bg_color);
+            rr(x + 4., y + 6., 4., 1.5, 0.5, bg_color);
+            rr(x + 4., y + 9., 7., 1.5, 0.5, bg_color);
+            rr(x + 4., y + 11.5, 5., 1.5, 0.5, bg_color);
         }
     }
 }
@@ -6555,7 +6650,7 @@ unsafe fn shelf_tile(
 }
 // Four rounded bars in the artwork's tint, like the Now Playing activity indicator.
 unsafe fn waveform(s: &State, x: f64, cy: f64, max_h: f64, color: u32, opacity: f64, energy: f64) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let t = s.clock.elapsed().as_secs_f64();
@@ -6568,14 +6663,11 @@ unsafe fn waveform(s: &State, x: f64, cy: f64, max_h: f64, color: u32, opacity: 
             0.35 + 0.65 * (0.5 + 0.5 * (t * (3.1 + i as f64 * 0.9) + i as f64 * 1.7).sin())
         };
         let h = (max_h * k * energy).max(3.);
-        r.round(
-            x + i as f64 * 4.5,
-            cy - h / 2.,
-            2.6,
-            h,
-            1.3,
-            fade(color, opacity),
-        );
+        if opacity >= 0.999 {
+            r.round(x + i as f64 * 4.5, cy - h / 2., 2.6, h, 1.3, color);
+        } else {
+            r.round_alpha(x + i as f64 * 4.5, cy - h / 2., 2.6, h, 1.3, color, opacity);
+        }
     }
 }
 // Apple Now Playing: artwork and track text, optional synced lyrics, scrubber, then
@@ -6937,7 +7029,7 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
             }
         } else {
             SelectObject(dc, s.fonts[6]);
-            SetTextColor(dc, fade(WHITE, lo));
+            SetTextColor(dc, WHITE);
             let wide: Vec<u16> = line.encode_utf16().collect();
             let rect = Rect {
                 left: s.px(MEDIA_X + dx),
@@ -6946,7 +7038,7 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
                 bottom: s.px(y + h + oy + 4.),
             };
             GdiFlush();
-            cached_text(dc, s, &wide, rect, 0x10 | 0x800);
+            cached_text(dc, s, &wide, rect, 0x10 | 0x800, lo);
         }
         if is_synced && y + h > top && y < bottom {
             hits.push((y.max(top), (y + h + 6.).min(bottom), i));
@@ -7115,19 +7207,19 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
         s.cal_anim.input_hover.clamp(0., 1.),
     );
     let inner_bg = blend_color(bg, rgb(30, 30, 32), c);
-    round_opt(s, fx, fy, fw, fh, 10., bg, o, dx);
+    round_opt(s, fx, fy, fw, fh, 10., inner_bg, o, dx);
     if c > 0.001 {
         // The focus ring fades in as the composer opens.
-        round_alpha_opt(s, fx, fy, fw, fh, 10., BLUE, o * c, dx);
-        round_opt(
+        stroke_round_alpha_opt(
             s,
-            fx + 1.5,
-            fy + 1.5,
-            fw - 3.,
-            fh - 3.,
-            8.5,
-            inner_bg,
-            o,
+            fx + 0.75,
+            fy + 0.75,
+            fw - 1.5,
+            fh - 1.5,
+            9.25,
+            1.5,
+            BLUE,
+            o * c,
             dx,
         );
     }
@@ -7765,15 +7857,16 @@ unsafe fn shelf_page(dc: Handle, s: &State, dx: f64, o: f64) {
         let is_drop_target = s.active_folder.is_none()
             && (s.drag_target == Some(idx) || s.ole_drag_target == Some(idx));
         if is_drop_target {
-            round_opt(s, card_x, card_y, CARD_W, CARD_H, 14., BLUE, co, dx);
-            round_opt(
+            round_alpha_opt(s, card_x, card_y, CARD_W, CARD_H, 14., BLUE, 0.22 * co, dx);
+            stroke_round_alpha_opt(
                 s,
-                card_x + 2.,
-                card_y + 2.,
-                CARD_W - 4.,
-                CARD_H - 4.,
-                12.,
-                blend_color(0, BLUE, 0.22),
+                card_x + 1.,
+                card_y + 1.,
+                CARD_W - 2.,
+                CARD_H - 2.,
+                13.,
+                2.,
+                BLUE,
                 co,
                 dx,
             );
@@ -7832,20 +7925,26 @@ unsafe fn ring_opt(
     opacity: f64,
     extra_dx: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     let (dx, dy) = s.offset();
     GdiFlush();
-    s.renderer.as_ref().unwrap().ring(
-        cx + dx + extra_dx,
-        cy + dy,
-        r,
-        w,
-        start,
-        sweep,
-        fade(color, opacity),
-    );
+    let r_ref = s.renderer.as_ref().unwrap();
+    if opacity >= 0.999 {
+        r_ref.ring(cx + dx + extra_dx, cy + dy, r, w, start, sweep, color);
+    } else {
+        r_ref.ring_alpha(
+            cx + dx + extra_dx,
+            cy + dy,
+            r,
+            w,
+            start,
+            sweep,
+            color,
+            opacity,
+        );
+    }
 }
 unsafe fn text_width(dc: Handle, s: &State, font: usize, label: &str) -> f64 {
     SelectObject(dc, s.fonts[font]);
@@ -7866,11 +7965,11 @@ unsafe fn collapsed_text(
     align: u32,
     opacity: f64,
 ) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     SelectObject(dc, s.fonts[font]);
-    SetTextColor(dc, fade(color, opacity));
+    SetTextColor(dc, color);
     let rect = Rect {
         left: s.px(x),
         top: 0,
@@ -7881,30 +7980,31 @@ unsafe fn collapsed_text(
     buffer.clear();
     buffer.extend(label.encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8824 | align);
+    cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 /// One lyric line centered in the collapsed notch, offset vertically by `dy`; an empty line shows three dots.
 unsafe fn collapsed_line(dc: Handle, s: &State, text: &str, x: f64, w: f64, dy: f64, opacity: f64) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     if text.is_empty() {
         GdiFlush();
         let r = s.renderer.as_ref().unwrap();
         for k in 0..3 {
-            r.round(
+            r.round_alpha(
                 x + w / 2. - 12. + k as f64 * 9.,
                 COL_H / 2. - 3. + dy,
                 6.,
                 6.,
                 3.,
-                fade(WHITE, opacity * 0.8),
+                WHITE,
+                opacity * 0.8,
             );
         }
         return;
     }
     SelectObject(dc, s.fonts[7]);
-    SetTextColor(dc, fade(WHITE, opacity));
+    SetTextColor(dc, WHITE);
     let rect = Rect {
         left: s.px(x),
         top: s.px(dy),
@@ -7915,7 +8015,7 @@ unsafe fn collapsed_line(dc: Handle, s: &State, text: &str, x: f64, w: f64, dy: 
     buffer.clear();
     buffer.extend(text.encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8825);
+    cached_text(dc, s, &buffer, rect, 0x8825, opacity);
 }
 fn mmss(secs: f64) -> String {
     let t = secs.ceil().max(0.) as i64;
@@ -8068,18 +8168,18 @@ unsafe fn todo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         s.todo_anim.input_hover.clamp(0., 1.),
     );
     let inner_bg = blend_color(bg, rgb(30, 30, 32), ft);
-    round_opt(s, fx, fy, fw, fh, 10., bg, o, dx);
+    round_opt(s, fx, fy, fw, fh, 10., inner_bg, o, dx);
     if ft > 0.001 {
-        round_alpha_opt(s, fx, fy, fw, fh, 10., BLUE, o * ft, dx);
-        round_opt(
+        stroke_round_alpha_opt(
             s,
-            fx + 1.5,
-            fy + 1.5,
-            fw - 3.,
-            fh - 3.,
-            8.5,
-            inner_bg,
-            o,
+            fx + 0.75,
+            fy + 0.75,
+            fw - 1.5,
+            fh - 1.5,
+            9.25,
+            1.5,
+            BLUE,
+            o * ft,
             dx,
         );
     }
@@ -8746,18 +8846,18 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         s.quick_anim.search_hover.clamp(0., 1.),
     );
     let search_inner_bg = blend_color(search_bg, rgb(30, 30, 32), qft);
-    round_opt(s, sx, sy, sw, sh, 10., search_bg, o, dx);
+    round_opt(s, sx, sy, sw, sh, 10., search_inner_bg, o, dx);
     if qft > 0.001 {
-        round_alpha_opt(s, sx, sy, sw, sh, 10., BLUE, o * qft, dx);
-        round_opt(
+        stroke_round_alpha_opt(
             s,
-            sx + 1.5,
-            sy + 1.5,
-            sw - 3.,
-            sh - 3.,
-            8.5,
-            search_inner_bg,
-            o,
+            sx + 0.75,
+            sy + 0.75,
+            sw - 1.5,
+            sh - 1.5,
+            9.25,
+            1.5,
+            BLUE,
+            o * qft,
             dx,
         );
     }
@@ -9151,15 +9251,15 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         round_opt(s, 36., 122. + form_dy, QUICK_W - 72., 28., 8., n_bg, fo, dx);
         round_opt(s, 36., 158. + form_dy, QUICK_W - 72., 28., 8., c_bg, fo, dx);
         let ring_y = 122. + s.quick_anim.form_field_t.clamp(0., 1.) * 36. + form_dy;
-        round_alpha_opt(s, 36., ring_y, QUICK_W - 72., 28., 8., BLUE, fo, dx);
-        round_opt(
+        stroke_round_alpha_opt(
             s,
-            37.5,
-            ring_y + 1.5,
-            QUICK_W - 75.,
-            25.,
-            6.5,
-            rgb(36, 36, 40),
+            36.75,
+            ring_y + 0.75,
+            QUICK_W - 73.5,
+            26.5,
+            7.25,
+            1.5,
+            BLUE,
             fo,
             dx,
         );
@@ -10218,26 +10318,10 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         if ring_o > 0.001 {
             GdiFlush();
             let r = s.renderer.as_ref().unwrap();
-            r.ring(
-                24.,
-                COL_H / 2.,
-                8.,
-                2.2,
-                0.,
-                360.,
-                fade(blend_color(0, color, 0.3), ring_o),
-            );
+            r.ring_alpha(24., COL_H / 2., 8., 2.2, 0., 360., color, 0.3 * ring_o);
             let f = s.pomo.fraction(now);
             if f > 0.001 {
-                r.ring(
-                    24.,
-                    COL_H / 2.,
-                    8.,
-                    2.2,
-                    -90.,
-                    360. * f,
-                    fade(color, ring_o),
-                );
+                r.ring_alpha(24., COL_H / 2., 8., 2.2, -90., 360. * f, color, ring_o);
             }
         }
     }
@@ -10340,14 +10424,19 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     if !r.icon(16., icon_y, NOTICE_ICON, radius, o) {
-        r.round(
-            16.,
-            icon_y,
-            NOTICE_ICON,
-            NOTICE_ICON,
-            10.,
-            fade(rgb(44, 44, 48), o),
-        );
+        if o >= 0.999 {
+            r.round(16., icon_y, NOTICE_ICON, NOTICE_ICON, 10., rgb(44, 44, 48));
+        } else {
+            r.round_alpha(
+                16.,
+                icon_y,
+                NOTICE_ICON,
+                NOTICE_ICON,
+                10.,
+                rgb(44, 44, 48),
+                o,
+            );
+        }
         let initial = notice
             .app
             .chars()
@@ -10427,11 +10516,11 @@ unsafe fn line_text(
     align: u32,
     opacity: f64,
 ) {
-    if opacity <= 0. || w <= 0. {
+    if opacity <= 0.001 || w <= 0. {
         return;
     }
     SelectObject(dc, s.fonts[font]);
-    SetTextColor(dc, fade(color, opacity));
+    SetTextColor(dc, color);
     let rect = Rect {
         left: s.px(x),
         top: s.px(y),
@@ -10442,14 +10531,14 @@ unsafe fn line_text(
     buffer.clear();
     buffer.extend(label.chars().take(400).collect::<String>().encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8824 | align);
+    cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     SelectObject(dc, s.fonts[0]);
-    SetTextColor(dc, fade(WHITE, opacity));
+    SetTextColor(dc, WHITE);
     let mut now = Time::default();
     GetLocalTime(&mut now);
     let hour = if s.settings.clock_24h {
@@ -10468,33 +10557,34 @@ unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
     buffer.clear();
     buffer.extend(time.encode_utf16());
     GdiFlush();
-    cached_text(dc, s, &buffer, rect, 0x8825);
+    cached_text(dc, s, &buffer, rect, 0x8825, opacity);
 }
 unsafe fn artwork(s: &State, x: f64, y: f64, size: f64, radius: f64, opacity: f64) {
-    if opacity <= 0. {
+    if opacity <= 0.001 {
         return;
     }
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     if !r.artwork(x, y, size, radius, opacity) {
-        r.round(x, y, size, size, radius, fade(rgb(36, 36, 40), opacity));
+        if opacity >= 0.999 {
+            r.round(x, y, size, size, radius, rgb(36, 36, 40));
+        } else {
+            r.round_alpha(x, y, size, size, radius, rgb(36, 36, 40), opacity);
+        }
         if size >= 30. {
-            icon_at(
+            cached_icon(
                 s,
                 2,
                 x + size / 2. - 9.,
                 y + size / 2. - 9.,
-                fade(SECONDARY, opacity),
+                SECONDARY,
+                opacity,
             );
         }
     }
 }
 /// SF Symbols-style line icons on an 18 pt grid (origin at x,y): antialiased 1.6 pt strokes with round caps.
 /// 2 music.note, 3 tray.and.arrow.down, 4 the same tray at drop-zone size, 5 calendar, 6 list.bullet, 7 stopwatch.
-unsafe fn icon_at(s: &State, index: usize, x: f64, y: f64, color: u32) {
-    GdiFlush();
-    icon_with(s, s.renderer.as_ref().unwrap(), index, x, y, color);
-}
 unsafe fn icon_with(s: &State, r: &render::Renderer, index: usize, x: f64, y: f64, color: u32) {
     let k = if index == 4 { 1.35 } else { 1. };
     let p = |px: f64, py: f64| (x + px * k, y + py * k);
@@ -14992,5 +15082,38 @@ mod tests {
         assert_eq!(s.notif_anim.press_idx, -1);
         assert_eq!(s.notif_anim.del_idx, -1);
         assert_eq!(s.notif_anim.card_hover.a, 0.);
+    }
+
+    #[test]
+    fn blend_mask_alpha_into_fades_over_non_black_without_darkening() {
+        // Non-black custom theme backdrop (BGR in memory: R=0x40, G=0x70, B=0xa0).
+        let bg = 0xff40_70a0u32;
+        let mut pixels = vec![bg; 4 * 4];
+        let mask = [255u8; 4];
+        let rect = Rect {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 3,
+        };
+        let clip = Rect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        unsafe {
+            blend_mask_alpha_into(pixels.as_mut_ptr(), 4, 4, &mask, 2, rect, clip, WHITE, 0.25);
+        }
+        let px = pixels[1 * 4 + 1];
+        assert_eq!(px >> 24, 0xff);
+        let (r, g, b) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
+        // True alpha blending white at 25% over a colored background must brighten every channel,
+        // never darken it toward black (as scaling RGB by 0.25 would).
+        assert!(r > 0x40 && r < 0xff);
+        assert!(g > 0x70 && g < 0xff);
+        assert!(b > 0xa0 && b < 0xff);
+        // Pixels outside rect remain untouched.
+        assert_eq!(pixels[0], bg);
     }
 }

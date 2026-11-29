@@ -446,6 +446,43 @@ impl Renderer {
         self.rounded(x, y, w, h, radius);
         self.draw(width, color);
     }
+    /// Alpha-blended rounded rectangle outline keeping touched destination pixels opaque (`0xff` alpha).
+    pub unsafe fn stroke_round_alpha(
+        &self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        radius: f64,
+        width: f64,
+        color: u32,
+        alpha: f64,
+    ) {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || !radius.is_finite()
+            || !width.is_finite()
+            || !alpha.is_finite()
+            || w <= 0.
+            || h <= 0.
+            || width <= 0.
+        {
+            return;
+        }
+        let alpha = alpha.clamp(0., 1.);
+        if alpha <= 0.001 {
+            return;
+        }
+        self.rounded(x, y, w, h, radius);
+        GdipSetPenColor(self.pen, argb_alpha(color, alpha));
+        GdipSetPenWidth(self.pen, width as f32 * self.scale);
+        GdipDrawPath(self.graphics, self.pen, self.path);
+        GdipFlush(self.graphics, 1);
+        let pad = width * 0.5 + 1.;
+        self.ensure_opaque_rect(x - pad, y - pad, w + 2. * pad, h + 2. * pad);
+    }
     pub unsafe fn stroke_ellipse(
         &self,
         cx: f64,
@@ -649,6 +686,9 @@ impl Renderer {
                 null_mut(),
             );
             GdipResetClip(self.graphics);
+            GdipFlush(self.graphics, 1);
+            self.ensure_opaque_rect(x, y, size, size);
+            return true;
         }
         GdipFlush(self.graphics, 1);
         true
@@ -736,6 +776,7 @@ impl Renderer {
             GdipResetClip(self.graphics);
         }
         GdipFlush(self.graphics, 1);
+        self.ensure_opaque_rect(x, y, size, size);
         true
     }
     /// Draws an icon directly from a BGRA pixel slice, clipped to a rounded rectangle or circle.
@@ -824,6 +865,7 @@ impl Renderer {
         }
         GdipDisposeImage(bitmap);
         GdipFlush(self.graphics, 1);
+        self.ensure_opaque_rect(x, y, size, size);
         true
     }
     /// Fills the rounded artwork into its own small premultiplied bitmap at the given sub-pixel phase.
@@ -1007,6 +1049,7 @@ mod tests {
             r.set_clip(20., 10., 20., 20.);
             r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, 0.5);
             r.ring_alpha(30., 20., 8., 2., 0., 360., 0x00ff_ffff, 0.5);
+            r.stroke_round_alpha(22., 12., 16., 16., 4., 1.5, 0x00ff_ffff, 0.5);
             r.polygon_alpha([(22., 12.), (38., 12.), (30., 28.)], 0x00ff_ffff, 0.5);
             r.reset_clip();
             assert_eq!(pixels[20 * 64 + 5], bg);
@@ -1020,6 +1063,7 @@ mod tests {
             r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, f64::NAN);
             r.ring_alpha(10., 10., 8., 2., 0., 360., 0x00ff_ffff, f64::NAN);
             r.ring_alpha(10., 10., 8., 2., 0., f64::NAN, 0x00ff_ffff, 0.5);
+            r.stroke_round_alpha(10., 10., 20., 20., 4., 1.5, 0x00ff_ffff, f64::NAN);
             r.polygon_alpha([(0., 0.), (10., 0.), (5., 10.)], 0x00ff_ffff, f64::NAN);
             assert_eq!(pixels, before);
             r.round_alpha(-10., -10., 30., 30., 6., 0x00ff_ffff, 0.2);
