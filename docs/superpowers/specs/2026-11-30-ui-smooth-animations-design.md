@@ -57,8 +57,13 @@ Upgrading all remaining interactive controls with consistent spring physics, a s
 - `Renderer::set_clip(&mut self, x: f64, y: f64, w: f64, h: f64)`: calls `GdipSetClipRect(self.graphics, x*sc, y*sc, w*sc, h*sc, 0)` and stores clamped pixel bounds `(x0, y0, x1, y1)` in `self.clip`.
 - `Renderer::reset_clip(&mut self)`: calls `GdipResetClip(self.graphics)` and clears `self.clip = None`.
   - Note: internal `icon()` / `draw_icon_slice()` / `artwork()` already reset clip after drawing; callers never nest `set_clip` across those calls without re-clipping (Calendar only draws pills/text inside its clipped block).
-- `argb_alpha(color: u32, alpha: f64) -> u32` + `Renderer::round_alpha(&self, x, y, w, h, r, color, alpha)`: finite-checked GDI+ SourceOver rounded fill with `|= 0xff00_0000` over the touched pixel box intersected with `self.clip` and `(0..target_w, 0..target_h)`.
-- In `src/main.rs`, add `round_alpha_opt` and `pill_alpha_opt` matching `round_opt`/`pill_opt` offset math.
+- Shared helper `Renderer::ensure_opaque_rect(&self, x, y, w, h)` sets `|= 0xff00_0000` over the touched pixel box intersected with `self.clip` and `(0..target_w, 0..target_h)` (using saturating index math).
+- `argb_alpha(color: u32, alpha: f64) -> u32` + three lightweight alpha-fill methods reusing `self.brush`/`self.path` and `ensure_opaque_rect`:
+  - `Renderer::round_alpha(&self, x, y, w, h, r, color, alpha)` (signature and placement identical to PR #50 for conflict-free merge).
+  - `Renderer::ring_alpha(&self, cx, cy, r, w, start, sweep, color, alpha)` (builder call: prevents black ring artifacts when To-do checkboxes fade over Frost/Image themes).
+  - `Renderer::polygon_alpha<const N: usize>(&self, points, color, alpha)` (builder call: prevents black fade artifacts on To-do checkmarks and fading `draw_close_button_opt` `×` glyphs over Frost/Image themes).
+- Text (`cached_text_into`) and `shelf_tile` stay on Wisp's existing `fade()` path, matching `quick_page`, `notif_page`, and Calendar `agenda_t` fades without altering the shared text/icon rasterizers.
+- In `src/main.rs`, add `round_alpha_opt`, `pill_alpha_opt`, `ring_alpha_opt`, and `polygon_alpha_opt`, and update `draw_close_button_opt` to use `pill_alpha_opt` + `polygon_alpha_opt` so fading close buttons stay crisp over all background themes.
 
 ### 2. Shared `HoverBox` (`src/main.rs`, `pub(crate)`)
 - Fields: `last: i32`, `x, vx, y, vy, w, vw, h, vh, a, va: f64`.
@@ -83,6 +88,7 @@ Upgrading all remaining interactive controls with consistent spring physics, a s
   - Lyrics (`slot 3`) + `lyrics_btn_t, lyrics_btn_v` (`ω=24, ζ=0.84`): white disc scales `24. + 6. * t` (`pill_alpha_opt`), off-state translucent hover circle, glyph blends `off_base → WHITE → BLACK`, micro-lift `-1.0 * h * (1. - t)`.
   - Speaker (`slot 4`): `28×28` translucent hover circle, `SECONDARY → WHITE` brighten, micro-lift `-1.0 * h`.
 - `vol_th_t, vol_th_v` & `seek_th_t, seek_th_v` (`ω=26, ζ=0.84`): thickness `4.0 + 2.0 * t`, fill color `rgb(230,230,234) → WHITE` (volume) / `WHITE` (scrubber).
+- `follow_hover, follow_hover_v` (`ω=26, ζ=0.86`): smooth hover blend on the floating Lyrics `"Follow"` pill (`hit 9`).
 
 #### `CalAnim`
 - `view_key: (i32, u32)`, `from_month: (i32, u32)`, `month_t, month_v` (`ω=20, ζ=0.86`, starts `1.0`), `month_dir: f64` (`+1.0` next, `-1.0` prev).
@@ -92,7 +98,10 @@ Upgrading all remaining interactive controls with consistent spring physics, a s
   - Extracted helper `draw_calendar_month_grid(...)` draws days `1..=days`, using `pill_alpha_opt` when `month_o < 0.999` so fading pills never darken over custom backgrounds.
 - `nav_hover: [f64; 3]` (`‹`, `›`, `Today`): translucent hover fill, text brighten, `±1.0 pt` horizontal nudge on `‹`/`›`.
 - `day_hover: HoverBox`: gliding `20×20` translucent circle across day cells `5101..=5131` (cleared on month switch so it never slides to a different month's cell).
-- `scroll_pos, scroll_vel` (`ω=22, ζ=0.86`): spring-animated vertical scroll for left agenda list (`cal_scroll`), clipped cleanly inside the agenda list area.
+- **Left-pane agenda controls (builder call for full consistency):**
+  - `scroll_pos, scroll_vel` (`ω=22, ζ=0.86`): spring-animated vertical scroll for left agenda list (`cal_scroll`), clipped cleanly inside the agenda list area.
+  - `row_hover: HoverBox` + `del_hover_t`: gliding translucent hover row (`5200+i`) and smooth delete `×` fade (`5300+i`).
+  - `input_hover` (`5000` `"Add an event"`) and `btn_hover: [f64; 5]` (`5004` `−`, `5005` `+`, `5006` `All day`, `5007` `Cancel`, `5008` `Add`/`Save`): smooth hover color blends.
 
 #### `TodoAnim`
 - `scroll_pos, scroll_vel` (`ω=22, ζ=0.86`): spring-animated vertical scroll (`todo_scroll`), rendering visible range `(floor - 1..=ceil + TODO_ROWS)` clipped to `ROW_Y0..TODO_H` with top/bottom edge fade and continuous scrollbar thumb.
@@ -106,18 +115,18 @@ Upgrading all remaining interactive controls with consistent spring physics, a s
 - `card_hover: HoverBox` + `rem_hover_t` + `drop_hover_t`: gliding translucent hover background behind hovered file card (disabled while dragging), smooth `×` fade, and smooth drop-zone border/fill/icon `-1.5 pt` lift.
 
 #### `QuickAnim`
-- `focus_t, focus_v` + `search_hover` + `clr_hover`: smooth blue focus ring & search icon color blend on `"Search or run..."` and smooth clear `x` hover.
-- `add_hover_t` + `form_btn_hover: [f64; 3]` (`Browse`, `Cancel`, `Save`) + `form_field_t` (`0.0` Name ↔ `1.0` Command, `ω=24, ζ=0.84`): smooth blue focus ring transition between Name and Command inputs!
+- `focus_t, focus_v` + `search_hover` + `clr_hover` + `run_hover` (`6099` run-command pill): smooth blue focus ring & search icon color blend on `"Search or run..."`, smooth clear `x` hover, and smooth run-hint pill hover.
+- `add_hover_t` + `form_btn_hover: [f64; 3]` (`Browse`, `Cancel`, `Save`) + `form_field_hover: [f64; 2]` (`6010`/`6011`) + `form_field_t` (`0.0` Name ↔ `1.0` Command, `ω=24, ζ=0.84`): smooth blue focus ring transition between Name and Command inputs!
 - `card_hover: HoverBox` + `del_hover_t`: translucent hover brighten over hovered Quick Access card (disabled while dragging/settling) + smooth `×` badge fade/red hover blend.
 
 #### `NotifAnim`
 - `card_hover: HoverBox` + `del_hover_t`: smooth translucent hover/press tint on Notification Center cards + smooth `×` hover brighten.
 
 ### 4. Settings Popup Animations (`src/settings_win.rs`)
-- Reuse `crate::HoverBox` + `crate::spring`:
-  - `nav_hover: HoverBox`: gliding translucent sidebar hover behind the gliding blue `nav_y` active pill.
-  - `item_hover: HoverBox`: smooth hover highlight on interactive right-pane rows/buttons (switch rows, Appearance cards/framing/opacity pills, Choose/Reset/Check/Cancel buttons).
-  - `close_hover_t`, `quit_hover_t`: smooth circular close button & `Quit Wisp` hover/press fade.
+- Reuse `crate::HoverBox` + `crate::spring` with **group-scoped hovers (builder call: avoids pills flying across separate cards, mismatched corner radii, or washing out solid-blue buttons, and keeps `SettingsWindow::paint()` clean single-pass)**:
+  - `nav_hover: HoverBox`: gliding translucent sidebar hover (`r = 8`) behind the gliding blue `nav_y` active pill.
+  - `switch_hover: HoverBox`: gliding translucent hover across homogeneous switch rows inside `Notch` / `General` / `Updates` (`r = 8`).
+  - Scalar hover springs (`ω = 26, ζ = 0.86`) for standalone buttons and segmented groups: `close_hover_t`, `quit_hover_t`, `style_hover: [f64; 5]`, `framing_hover: [f64; 3]`, `opacity_hover: [f64; 4]`, `btn_hover: [f64; 4]` (`Choose`, `Reset`, `Updates primary action` [enabled-only blue brighten], `Updates Cancel`).
   - `blur_th_t, blur_th_v` (`ω=26, ζ=0.84`): smooth Blur slider track (`4 → 6 pt`) and knob (`14 → 16 pt`) expansion on hover/drag.
 - All advance inside `SettingsWindow::advance(...)`, keeping `settings_win_moving = true` until settled and snapping immediately on `reduced_motion`.
 
