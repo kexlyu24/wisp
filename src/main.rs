@@ -1565,12 +1565,20 @@ impl State {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
-    /// Index of the lyric line being sung (fractional targets are not used), -1 before the first line.
+    /// Index of the lyric line being sung (or evenly estimated from `play_pos / duration` for plain lyrics), -1 before the first synced line.
     fn lyric_target(&self) -> f64 {
         match &self.lyrics {
             lyrics::Status::Synced(lines) => {
                 let at = self.play_pos + 0.25;
                 lines.partition_point(|l| l.time <= at) as f64 - 1.
+            }
+            lyrics::Status::Plain(lines) => {
+                if lines.len() <= 1 || self.media.duration <= 0 {
+                    0.
+                } else {
+                    (self.play_pos / self.media.duration as f64).clamp(0., 1.)
+                        * (lines.len() - 1) as f64
+                }
             }
             _ => -1.,
         }
@@ -1595,10 +1603,11 @@ impl State {
         self.lyric_manual_until = None;
         self.lyric_manual_target = pos.max(0.);
     }
-    /// Scrolls the expanded synced lyrics viewport manually and arms/refreshes the 6 s auto-follow timer.
+    /// Scrolls the expanded lyrics viewport manually and arms/refreshes the 6 s auto-follow timer.
     fn scroll_lyrics_by(&mut self, wheel_delta: f64, now: std::time::Instant) -> bool {
         let n = match &self.lyrics {
             lyrics::Status::Synced(lines) if lines.len() > 1 => lines.len(),
+            lyrics::Status::Plain(lines) if lines.len() > 1 => lines.len(),
             _ => return false,
         };
         if !wheel_delta.is_finite() || wheel_delta == 0. {
@@ -2553,7 +2562,13 @@ impl State {
         // lyric_scroll always tracks the sung line (for collapsed lyrics & active emphasis);
         // lyric_view_scroll tracks the expanded viewport (manual target while browsing, then back to line_target).
         let line_target = self.lyric_target();
-        let has_scrollable_lyrics = matches!(&self.lyrics, lyrics::Status::Synced(lines) if lines.len() > 1);
+        let has_scrollable_lyrics = matches!(
+            &self.lyrics,
+            lyrics::Status::Synced(lines) if lines.len() > 1
+        ) || matches!(
+            &self.lyrics,
+            lyrics::Status::Plain(lines) if lines.len() > 1
+        );
         if !self.expanded || !self.lyrics_on || !has_scrollable_lyrics {
             self.lyric_manual_until = None;
         } else if let Some(until) = self.lyric_manual_until {
@@ -5248,16 +5263,19 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
             dx,
         )
     };
-    let lines = match &s.lyrics {
+    let (lines, is_synced): (Vec<&str>, bool) = match &s.lyrics {
         lyrics::Status::Unsupported => return message("Lyrics aren't shown for this site"),
         _ if s.lyrics_key.is_empty() => return message("Play a song on Spotify to see lyrics"),
         lyrics::Status::Loading => return message("Loading lyrics…"),
         lyrics::Status::Busy => return message("LRCLIB is busy · Retrying…"),
-        lyrics::Status::Plain => return message("Lyrics for this song aren't time-synced"),
+        lyrics::Status::Plain(lines) if lines.is_empty() => {
+            return message("Lyrics for this song aren't time-synced")
+        }
+        lyrics::Status::Plain(lines) => (lines.iter().map(String::as_str).collect(), false),
         lyrics::Status::Instrumental => return message("Instrumental"),
         lyrics::Status::NotFound => return message("No lyrics found on LRCLIB · Click to retry"),
         lyrics::Status::Failed => return message("Couldn't reach LRCLIB · Click to retry"),
-        lyrics::Status::Synced(lines) => lines,
+        lyrics::Status::Synced(lines) => (lines.iter().map(|l| l.text.as_str()).collect(), true),
     };
     let n = lines.len();
     let width = MEDIA_R - MEDIA_X;
@@ -5266,12 +5284,12 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         if heights.len() != n {
             heights.clear();
             SelectObject(dc, s.fonts[6]);
-            for line in lines {
-                if line.text.is_empty() {
+            for line in &lines {
+                if line.is_empty() {
                     heights.push(22.);
                     continue;
                 }
-                let wide: Vec<u16> = line.text.encode_utf16().collect();
+                let wide: Vec<u16> = line.encode_utf16().collect();
                 let mut rect = Rect {
                     left: 0,
                     top: 0,
@@ -5332,7 +5350,7 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         if lo <= 0.004 {
             continue;
         }
-        if line.text.is_empty() {
+        if line.is_empty() {
             // Instrumental break: three breathing dots.
             for k in 0..3 {
                 let pulse = 0.5 + 0.5 * (t * 3. - k as f64 * 0.6).sin();
@@ -5350,7 +5368,7 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         } else {
             SelectObject(dc, s.fonts[6]);
             SetTextColor(dc, fade(WHITE, lo));
-            let wide: Vec<u16> = line.text.encode_utf16().collect();
+            let wide: Vec<u16> = line.encode_utf16().collect();
             let rect = Rect {
                 left: s.px(MEDIA_X + dx),
                 top: s.px(y + oy),
@@ -5360,7 +5378,7 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
             GdiFlush();
             cached_text(dc, s, &wide, rect, 0x10 | 0x800);
         }
-        if y + h > top && y < bottom {
+        if is_synced && y + h > top && y < bottom {
             hits.push((y.max(top), (y + h + 6.).min(bottom), i));
         }
     }
@@ -12118,7 +12136,8 @@ mod tests {
         let mut s = create_test_state();
         let now = std::time::Instant::now();
         for status in [
-            lyrics::Status::Plain,
+            lyrics::Status::Plain(Vec::new()),
+            lyrics::Status::Plain(vec!["Only one".into()]),
             lyrics::Status::NotFound,
             sample_synced_lyrics(1),
         ] {
@@ -12126,6 +12145,39 @@ mod tests {
             assert!(!s.scroll_lyrics_by(-120., now));
             assert!(s.lyric_manual_until.is_none());
         }
+    }
+
+    #[test]
+    fn plain_lyrics_target_estimates_evenly_handles_zero_duration_and_stays_out_of_collapsed() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.lyrics_on = true;
+        s.lyrics_t = 1.;
+        s.settings.collapsed_lyrics = true;
+        s.media.playing = true;
+        s.media.duration = 200;
+        s.lyrics = lyrics::Status::Plain(
+            (1..=5).map(|i| format!("Plain line {i}")).collect(),
+        );
+
+        s.play_pos = 0.;
+        assert!((s.lyric_target() - 0.).abs() < 1e-6);
+        s.play_pos = 100.;
+        assert!((s.lyric_target() - 2.).abs() < 1e-6);
+        s.play_pos = 250.;
+        assert!((s.lyric_target() - 4.).abs() < 1e-6);
+
+        // Zero duration must not divide by zero.
+        s.media.duration = 0;
+        assert_eq!(s.lyric_target(), 0.);
+
+        // Plain lyrics never appear in the collapsed notch pill.
+        assert!(!s.collapsed_lyrics_active());
+
+        // Plain lyrics with >1 line support manual wheel scrolling + Follow.
+        let now = std::time::Instant::now();
+        assert!(s.scroll_lyrics_by(-120., now));
+        assert!(s.lyric_manual_until.is_some());
     }
 
     #[test]
