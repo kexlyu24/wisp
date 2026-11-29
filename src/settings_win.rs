@@ -3085,4 +3085,47 @@ mod tests {
         assert!(!w.is_visible());
         assert_eq!(w.open_t, 0.);
     }
+
+    #[test]
+    fn settings_hover_and_blur_slider_springs_advance_and_snap() {
+        let mut w = SettingsWindow::new();
+        w.open = true;
+        w.open_t = 1.;
+        w.section = SettingsSection::Notch;
+
+        // Sidebar hover glides from General (1) to Updates (3) and switch_hover glides across rows.
+        w.hover = HIT_NAV_BASE + 1;
+        assert!(w.advance(false, 3, 100, 0, false, 0.016));
+        assert_eq!(w.nav_hover.last, 1);
+        assert!(w.nav_hover.a > 0.);
+        let nav_y1 = w.nav_hover.y;
+        for _ in 0..35 {
+            w.advance(false, 3, 100, 0, false, 0.016);
+        }
+        w.hover = HIT_NAV_BASE + 3;
+        w.advance(false, 3, 100, 0, false, 0.016);
+        assert!(w.nav_hover.y > nav_y1);
+
+        w.hover = HIT_SWITCH_BASE;
+        w.advance(false, 3, 100, 0, false, 0.016);
+        assert!(w.switch_hover.a > 0.);
+
+        // Switching section resets switch_hover; hovering Blur expands blur_th_t.
+        w.set_section(SettingsSection::Appearance);
+        assert_eq!(w.switch_hover.a, 0.);
+        w.hover = HIT_BG_BLUR;
+        w.advance(false, 0, 100, 0, false, 0.016);
+        assert!(w.blur_th_t > 0. && w.blur_th_t < 1.);
+
+        // Reduced motion snaps hover and blur springs immediately.
+        w.advance(false, 0, 100, 0, true, 0.016);
+        assert_eq!(w.blur_th_t, 1.);
+
+        // Closing fully resets hover springs cleanly.
+        w.open = false;
+        w.open_t = 0.001;
+        w.advance(false, 0, 100, 0, false, 0.016);
+        assert_eq!(w.blur_th_t, 0.);
+        assert_eq!(w.nav_hover.a, 0.);
+    }
 }

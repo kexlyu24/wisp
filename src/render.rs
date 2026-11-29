@@ -969,3 +969,58 @@ impl Drop for Renderer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argb_alpha_packs_colorref_and_clamps_alpha() {
+        assert_eq!(argb_alpha(0x0033_2211, 1.0), 0xff11_2233);
+        assert_eq!(argb_alpha(0x00ff_ffff, 0.0), 0x00ff_ffff);
+        assert_eq!(argb_alpha(0x00ff_ffff, 0.5), 0x80ff_ffff);
+        assert_eq!(argb_alpha(0x0010_2030, -0.5), 0x0030_2010);
+        assert_eq!(argb_alpha(0x0010_2030, 1.5), 0xff30_2010);
+    }
+
+    #[test]
+    fn round_alpha_ring_polygon_and_clip_preserve_opaque_alpha() {
+        let bg = 0xff30_5070u32;
+        let mut pixels = vec![bg; 64 * 48];
+        unsafe {
+            let r = Renderer::new(pixels.as_mut_ptr(), 64, 48, 1.0);
+            r.round_alpha(12., 10., 40., 24., 12., 0x00ff_ffff, 0.25);
+
+            let center = pixels[22 * 64 + 32];
+            assert_eq!(center >> 24, 0xff);
+            let (cr, cg, cb) = ((center >> 16) & 0xff, (center >> 8) & 0xff, center & 0xff);
+            assert!(cr > 0x30 && cr < 0xff);
+            assert!(cg > 0x50 && cg < 0xff);
+            assert!(cb > 0x70 && cb < 0xff);
+            assert_eq!(pixels[2 * 64 + 2], bg);
+            assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
+
+            // Clipped fill must not touch pixels outside the clip rect.
+            pixels.fill(bg);
+            r.set_clip(20., 10., 20., 20.);
+            r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, 0.5);
+            r.ring_alpha(30., 20., 8., 2., 0., 360., 0x00ff_ffff, 0.5);
+            r.polygon_alpha([(22., 12.), (38., 12.), (30., 28.)], 0x00ff_ffff, 0.5);
+            r.reset_clip();
+            assert_eq!(pixels[20 * 64 + 5], bg);
+            assert_eq!(pixels[20 * 64 + 55], bg);
+            assert_ne!(pixels[20 * 64 + 30], bg);
+            assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
+
+            // Zero/NaN alpha and negative/out-of-bounds coordinates stay safe and opaque.
+            let before = pixels.clone();
+            r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, 0.0);
+            r.round_alpha(0., 0., 64., 48., 0., 0x00ff_ffff, f64::NAN);
+            r.ring_alpha(10., 10., 8., 2., 0., 360., 0x00ff_ffff, f64::NAN);
+            r.polygon_alpha([(0., 0.), (10., 0.), (5., 10.)], 0x00ff_ffff, f64::NAN);
+            assert_eq!(pixels, before);
+            r.round_alpha(-10., -10., 30., 30., 6., 0x00ff_ffff, 0.2);
+            assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
+        }
+    }
+}

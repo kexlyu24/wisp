@@ -14558,4 +14558,229 @@ mod tests {
             DestroyWindow(hwnd);
         }
     }
+
+    #[test]
+    fn hover_box_snaps_on_fresh_entry_glides_and_fades_cleanly() {
+        let mut hb = HoverBox::default();
+        // Fresh entry snaps position/size and starts fading in.
+        assert!(hb.advance(Some((1, 40., 80., 20., 20.)), None, false, 0.016));
+        assert_eq!((hb.x, hb.y, hb.w, hb.h), (40., 80., 20., 20.));
+        assert_eq!(hb.last, 1);
+        assert!(hb.a > 0. && hb.a < 1.);
+        for _ in 0..40 {
+            hb.advance(Some((1, 40., 80., 20., 20.)), None, false, 0.016);
+        }
+        assert!((hb.a - 1.).abs() < 0.01);
+
+        // Moving to a second target glides x/y/w/h smoothly.
+        hb.advance(Some((2, 100., 120., 40., 24.)), None, false, 0.016);
+        hb.advance(Some((2, 100., 120., 40., 24.)), None, false, 0.016);
+        assert!(hb.x > 40. && hb.x < 100.);
+        assert!(hb.y > 80. && hb.y < 120.);
+        assert!(hb.w > 20. && hb.w < 40.);
+        assert_eq!(hb.last, 2);
+
+        // Leaving fades alpha to 0 while honoring anchor, then clears last.
+        for _ in 0..45 {
+            hb.advance(None, Some((100., 120., 40., 24.)), false, 0.016);
+        }
+        assert_eq!(hb.a, 0.);
+        assert_eq!(hb.last, -1);
+
+        // Reduced motion snaps immediately.
+        hb.advance(Some((3, 12., 18., 30., 22.)), None, true, 0.016);
+        assert_eq!((hb.x, hb.y, hb.w, hb.h, hb.a), (12., 18., 30., 22., 1.));
+        assert!(hb.reset());
+        assert_eq!((hb.a, hb.last), (0., -1));
+    }
+
+    #[test]
+    fn pomo_music_and_calendar_month_animations_transition_cleanly() {
+        // Calendar month mix is directional and non-overlapping at midpoint.
+        let (out_o_start, out_dx_next, in_o_start, in_dx_next) = cal_month_mix(0.1, 1.);
+        let (_, out_dx_prev, _, in_dx_prev) = cal_month_mix(0.1, -1.);
+        assert!(out_o_start > 0.5 && in_o_start == 0.);
+        assert!(out_dx_next < 0. && in_dx_next > 0.);
+        assert!(out_dx_prev > 0. && in_dx_prev < 0.);
+        let (out_o_end, _, in_o_end, in_dx_end) = cal_month_mix(1., 1.);
+        assert_eq!((out_o_end, in_o_end, in_dx_end), (0., 1., 0.));
+
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.progress = 1.;
+
+        // Pomodoro: segmented pill glide, phase color blend, stepper fade on Start, Start->Pause color.
+        s.active_tab = TAB_POMO;
+        s.pomo.select(tasks::Phase::Short);
+        s.hover = 4010;
+        s.advance(0.016);
+        s.advance(0.016);
+        assert!(s.pomo_anim.seg_pos > 0. && s.pomo_anim.seg_pos < 1.);
+        assert!(s.pomo_anim.color_t > 0. && s.pomo_anim.color_t < 1.);
+        assert!(s.pomo_anim.reset_hover > 0.);
+        assert!(s.ui_animating);
+
+        s.pomo.toggle(std::time::Instant::now());
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!((s.pomo_anim.seg_pos - 1.).abs() < 0.01);
+        assert!((s.pomo_anim.color_t - 1.).abs() < 0.01);
+        assert!(s.pomo_anim.step_t < 0.01);
+        assert!((s.pomo_anim.run_t - 1.).abs() < 0.01);
+
+        // Now Playing: transport hover/press, lyrics disc morph, volume/scrubber/Follow springs.
+        s.active_tab = TAB_MUSIC;
+        s.lyrics_on = true;
+        s.hover = 0;
+        s.pressed = 0;
+        s.advance(0.016);
+        s.advance(0.016);
+        assert!(s.music_anim.btn_hover[0] > 0.);
+        assert!(s.music_anim.btn_press[0] > 0.);
+        assert!(s.music_anim.lyrics_btn_t > 0. && s.music_anim.lyrics_btn_t < 1.);
+        s.hover = 7;
+        s.advance(0.016);
+        assert!(s.music_anim.vol_th_t > 0.);
+        s.hover = 8;
+        s.advance(0.016);
+        assert!(s.music_anim.seek_th_t > 0.);
+        s.hover = 9;
+        s.advance(0.016);
+        assert!(s.music_anim.follow_hover > 0.);
+
+        // Calendar: next/prev month directional slide, gliding day hover, and agenda scroll spring.
+        s.active_tab = TAB_CAL;
+        s.hover = 5105;
+        s.advance(0.016);
+        assert!(s.cal_anim.day_hover.a > 0.);
+        let prev_day_x = s.cal_anim.day_hover.x;
+        s.hover = 5106;
+        s.advance(0.016);
+        assert!(s.cal_anim.day_hover.x > prev_day_x);
+
+        s.calendar.next_month();
+        s.advance(0.016);
+        assert_eq!(s.cal_anim.month_dir, 1.);
+        assert_eq!(s.cal_anim.from_month, (2026, 11));
+        assert!(s.cal_anim.month_t > 0. && s.cal_anim.month_t < 1.);
+        assert_eq!(s.cal_anim.day_hover.a, 0.);
+
+        s.calendar.prev_month();
+        s.advance(0.016);
+        assert_eq!(s.cal_anim.month_dir, -1.);
+        assert_eq!(s.cal_anim.from_month, (2026, 12));
+
+        // Reduced motion snaps everything in one tick.
+        s.reduced_motion = true;
+        s.advance(0.016);
+        assert_eq!(s.cal_anim.month_t, 1.);
+        assert_eq!(s.music_anim.lyrics_btn_t, 1.);
+    }
+
+    #[test]
+    fn todo_shelf_quick_and_notif_animations_transition_cleanly() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.progress = 1.;
+
+        // To-do: focus ring, checkbox toggle spring, length resync on add/delete, spring scroll.
+        s.active_tab = TAB_TODO;
+        for i in 0..6 {
+            s.todos.push(tasks::Todo {
+                text: format!("Task {i}"),
+                done: false,
+            });
+        }
+        s.todo_editing = true;
+        s.todo_scroll = 2;
+        s.hover = 2002;
+        s.advance(0.016);
+        assert_eq!(s.todo_anim.checks.len(), 6);
+        assert!(s.todo_anim.focus_t > 0.);
+        assert!(s.todo_anim.scroll_pos > 0. && s.todo_anim.scroll_pos < 2.);
+        assert!(s.todo_anim.row_hover.a > 0.);
+
+        s.todos[0].done = true;
+        s.advance(0.016);
+        assert!(s.todo_anim.checks[0].0 > 0. && s.todo_anim.checks[0].0 < 1.);
+        s.todos.pop();
+        s.advance(0.016);
+        assert_eq!(s.todo_anim.checks.len(), 5);
+
+        // WM_MOUSELEAVE while editing clears hover without collapsing the notch.
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+            procedure(hwnd, 0x2a3, 0, 0);
+            assert!(s.expanded);
+            assert_eq!(s.hover, -1);
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+
+        // File Shelf: drop zone hover when empty, then horizontal scroll & folder transition.
+        s.active_tab = TAB_SHELF;
+        s.add_button_hover = true;
+        s.advance(0.016);
+        assert!(s.shelf_anim.drop_hover > 0.);
+        for i in 0..6 {
+            s.shelf_items
+                .push(create_shelf_item(&format!("C:\\temp\\file_{i}.txt")));
+        }
+        s.shelf_scroll = 100.;
+        s.shelf_hover = 1;
+        s.advance(0.016);
+        assert!(s.shelf_anim.scroll_pos > 0. && s.shelf_anim.scroll_pos < 100.);
+        assert!(s.shelf_anim.card_hover.a > 0.);
+        s.merge_items(1, 0);
+        s.active_folder = Some(0);
+        s.advance(0.016);
+        assert!(s.shelf_anim.folder_t > 0. && s.shelf_anim.folder_t < 1.);
+
+        // Quick Access: focus ring, form field focus glide, and card hover reset on drag.
+        s.active_tab = TAB_QUICK;
+        s.quick_editing = true;
+        s.quick_add_mode = true;
+        s.quick_add_field = 1;
+        s.advance(0.016);
+        assert!(s.quick_anim.focus_t > 0.);
+        assert!(s.quick_anim.form_field_t > 0. && s.quick_anim.form_field_t < 1.);
+        s.quick_add_mode = false;
+        s.hover = 8000;
+        s.advance(0.016);
+        assert!(s.quick_anim.card_hover.a > 0.);
+
+        // Notification Center: card hover and close hover tint.
+        s.active_tab = TAB_NOTIF;
+        s.notif_history.push(notify::Notice {
+            aumid: "App.Test".into(),
+            app: "Test".into(),
+            title: "Hi".into(),
+            body: "Body".into(),
+            icon: None,
+            picture: false,
+            circle: false,
+            arrival: 1,
+        });
+        s.hover = 7000;
+        s.advance(0.016);
+        assert!(s.notif_anim.card_hover.a > 0.);
+        assert!(s.notif_anim.del_hover_t > 0.);
+    }
 }
