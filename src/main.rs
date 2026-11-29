@@ -980,6 +980,8 @@ struct State {
     quick_drag_lift_v: f64,
     quick_motion: Vec<QuickCardMotion>,
     quick_add_mode: bool,
+    quick_add_t: f64,
+    quick_add_tv: f64,
     quick_name_input: String,
     quick_cmd_input: String,
     quick_add_field: usize,
@@ -1285,6 +1287,8 @@ impl State {
             quick_drag_lift_v: 0.,
             quick_motion: Vec::new(),
             quick_add_mode: false,
+            quick_add_t: 0.,
+            quick_add_tv: 0.,
             quick_name_input: String::new(),
             quick_cmd_input: String::new(),
             quick_add_field: 0,
@@ -2662,6 +2666,8 @@ impl State {
                 .for_each(todo_input::Editor::end_interaction);
             self.quick_editing = false;
             self.quick_add_mode = false;
+            self.quick_add_t = 0.;
+            self.quick_add_tv = 0.;
         }
         let timer_target = if self.pomo.active() { 1. } else { 0. };
         let timer_animating = if self.reduced_motion {
@@ -2918,6 +2924,22 @@ impl State {
             dt,
         );
         self.settings_win_moving = settings_animating || settings_win_animating;
+        let quick_add_target = if self.quick_add_mode { 1. } else { 0. };
+        let quick_add_animating = if self.reduced_motion {
+            let moving = self.quick_add_t != quick_add_target || self.quick_add_tv != 0.;
+            self.quick_add_t = quick_add_target;
+            self.quick_add_tv = 0.;
+            moving
+        } else {
+            spring(
+                &mut self.quick_add_t,
+                &mut self.quick_add_tv,
+                quick_add_target,
+                22.,
+                0.86,
+                dt,
+            )
+        };
         let quick_animating = self.advance_quick_motion(dt);
         geom_animating
             || play_animating
@@ -2942,6 +2964,7 @@ impl State {
             || notif_bell_animating
             || notif_badge_animating
             || quick_scroll_animating
+            || quick_add_animating
             || quick_animating
     }
     fn clamp_quick_scroll(&mut self, snap: bool) {
@@ -6925,6 +6948,20 @@ unsafe fn draw_quick_icon(s: &State, command: &str, x: f64, y: f64, opacity: f64
             }
         }
     });
+}
+/// Non-overlapping fade and subtle vertical slide for the Quick Access grid <-> "+ Add" composer transition.
+/// Returns `(grid_opacity, grid_dy, form_opacity, form_dy)` for `t` in `0.0..=1.0`.
+fn quick_add_mix(t: f64) -> (f64, f64, f64, f64) {
+    let t = t.clamp(0., 1.);
+    let ss = |a: f64, b: f64, x: f64| {
+        let k = ((x - a) / (b - a)).clamp(0., 1.);
+        k * k * (3. - 2. * k)
+    };
+    let grid_o = 1. - ss(0., 0.38, t);
+    let grid_dy = 10. * t;
+    let form_o = ss(0.32, 1., t);
+    let form_dy = 12. * (1. - t);
+    (grid_o, grid_dy, form_o, form_dy)
 }
 unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     if o <= 0.001 {
@@ -11489,6 +11526,8 @@ mod tests {
             quick_drag_lift_v: 0.,
             quick_motion: Vec::new(),
             quick_add_mode: false,
+            quick_add_t: 0.,
+            quick_add_tv: 0.,
             quick_name_input: String::new(),
             quick_cmd_input: String::new(),
             quick_add_field: 0,
@@ -12323,5 +12362,38 @@ mod tests {
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn quick_add_spring_animates_snaps_on_reduced_motion_and_resets_on_leave() {
+        let (go0, gdy0, fo0, fdy0) = quick_add_mix(0.);
+        assert!((go0 - 1.).abs() < 1e-6 && gdy0 == 0. && fo0 == 0. && (fdy0 - 12.).abs() < 1e-6);
+        let (go1, gdy1, fo1, fdy1) = quick_add_mix(1.);
+        assert!(go1 == 0. && (gdy1 - 10.).abs() < 1e-6 && (fo1 - 1.).abs() < 1e-6 && fdy1 == 0.);
+        // Mid-crossover avoids double-exposure.
+        let (gom, _, fom, _) = quick_add_mix(0.35);
+        assert!(gom < 0.2 && fom < 0.1);
+
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.active_tab = TAB_QUICK;
+        s.quick_add_mode = true;
+
+        assert!(s.advance(0.016));
+        assert!(s.quick_add_t > 0. && s.quick_add_t < 1.);
+
+        // Reduced motion snaps immediately with zero velocity.
+        s.reduced_motion = true;
+        s.advance(0.016);
+        assert_eq!(s.quick_add_t, 1.);
+        assert_eq!(s.quick_add_tv, 0.);
+
+        // Leaving Quick Access clears quick_add_mode and snaps quick_add_t back to 0.
+        s.reduced_motion = false;
+        s.active_tab = TAB_MUSIC;
+        s.advance(0.016);
+        assert!(!s.quick_add_mode);
+        assert_eq!(s.quick_add_t, 0.);
+        assert_eq!(s.quick_add_tv, 0.);
     }
 }
