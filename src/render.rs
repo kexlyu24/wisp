@@ -197,6 +197,48 @@ impl Renderer {
         self.rounded(x, y, w, h, r);
         self.fill(color);
     }
+    /// Alpha-blended rounded fill that keeps touched destination pixels opaque (`0xff` alpha).
+    pub unsafe fn round_alpha(
+        &self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        r: f64,
+        color: u32,
+        alpha: f64,
+    ) {
+        let alpha = alpha.clamp(0., 1.);
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.
+            || h <= 0.
+            || alpha <= 0.001
+        {
+            return;
+        }
+        self.rounded(x, y, w, h, r);
+        GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
+        GdipFillPath(self.graphics, self.brush, self.path);
+        GdipFlush(self.graphics, 1);
+        if self.target.is_null() || self.target_w == 0 || self.target_h == 0 {
+            return;
+        }
+        let sc = self.scale as f64;
+        let x0 = ((x * sc).floor() as isize - 1).clamp(0, self.target_w as isize) as usize;
+        let y0 = ((y * sc).floor() as isize - 1).clamp(0, self.target_h as isize) as usize;
+        let x1 = (((x + w) * sc).ceil() as isize + 1).clamp(0, self.target_w as isize) as usize;
+        let y1 = (((y + h) * sc).ceil() as isize + 1).clamp(0, self.target_h as isize) as usize;
+        for py in y0..y1 {
+            let row =
+                std::slice::from_raw_parts_mut(self.target.add(py * self.target_w), self.target_w);
+            for px in &mut row[x0..x1] {
+                *px |= 0xff00_0000;
+            }
+        }
+    }
     /// Filled annulus segment: `sweep` degrees clockwise from `start` (0 = +x, -90 = top).
     pub unsafe fn ring(
         &self,
@@ -729,6 +771,11 @@ impl Renderer {
 /// COLORREF (0x00BBGGRR) to opaque GDI+ ARGB.
 fn argb(color: u32) -> u32 {
     0xff000000 | ((color & 255) << 16) | (color & 0xff00) | ((color >> 16) & 255)
+}
+/// COLORREF (0x00BBGGRR) with opacity `alpha` (0..=1) to GDI+ ARGB.
+fn argb_alpha(color: u32, alpha: f64) -> u32 {
+    let a = (alpha.clamp(0., 1.) * 255.).round() as u32;
+    (a << 24) | (argb(color) & 0x00ff_ffff)
 }
 fn accent(pixels: &[u32]) -> Option<u32> {
     let (mut r, mut g, mut b, mut total) = (0., 0., 0., 0.);

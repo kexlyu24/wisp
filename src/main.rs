@@ -756,6 +756,22 @@ const TAB_QUICK: usize = 5;
 const TAB_NOTIF: usize = 6;
 const TAB_COUNT: usize = 7;
 pub(crate) const HEADER_SETTINGS: i32 = 11;
+const HEADER_HOVER_SLOTS: usize = TAB_COUNT + 2;
+const HEADER_HOVER_CLEAR: usize = TAB_COUNT;
+const HEADER_HOVER_GEAR: usize = TAB_COUNT + 1;
+const HEADER_HOVER_PILL_ALPHA: f64 = 0.12;
+const HEADER_HOVER_LIFT: f64 = 1.5;
+fn header_hover_slot(hit: i32) -> Option<usize> {
+    if (0..TAB_COUNT as i32).contains(&hit) {
+        Some(hit as usize)
+    } else if hit == 10 {
+        Some(HEADER_HOVER_CLEAR)
+    } else if hit == HEADER_SETTINGS {
+        Some(HEADER_HOVER_GEAR)
+    } else {
+        None
+    }
+}
 fn page_w(tab: usize) -> f64 {
     [NP_W, CAL_W, TODO_W, POMO_W, EXP_W, QUICK_W, NOTIF_W][tab.min(TAB_COUNT - 1)]
 }
@@ -1141,6 +1157,16 @@ struct State {
     shelf_hover: i32,
     shelf_remove_hover: i32,
     tab_hover: i32,
+    header_hover_last: i32,
+    header_hover_x: f64,
+    header_hover_vx: f64,
+    header_hover_w: f64,
+    header_hover_vw: f64,
+    header_hover_a: f64,
+    header_hover_va: f64,
+    header_item_t: [f64; HEADER_HOVER_SLOTS],
+    header_item_v: [f64; HEADER_HOVER_SLOTS],
+    header_hover_moving: bool,
     add_button_hover: bool,
     active_folder: Option<usize>,
     breadcrumb_hover: bool,
@@ -1459,6 +1485,16 @@ impl State {
             shelf_hover: -1,
             shelf_remove_hover: -1,
             tab_hover: -1,
+            header_hover_last: -1,
+            header_hover_x: 0.,
+            header_hover_vx: 0.,
+            header_hover_w: 0.,
+            header_hover_vw: 0.,
+            header_hover_a: 0.,
+            header_hover_va: 0.,
+            header_item_t: [0.; HEADER_HOVER_SLOTS],
+            header_item_v: [0.; HEADER_HOVER_SLOTS],
+            header_hover_moving: false,
             add_button_hover: false,
             active_folder: None,
             breadcrumb_hover: false,
@@ -1966,6 +2002,141 @@ impl State {
             TAB_NOTIF => !self.notif_history.is_empty(),
             _ => false,
         }
+    }
+    fn header_target_rect(&self, hit: i32) -> Option<(f64, f64)> {
+        if (0..TAB_COUNT as i32).contains(&hit) {
+            Some(self.tab_x(hit as usize))
+        } else if hit == 10 && self.has_clear(self.active_tab) {
+            Some(clear_rect(self.panel_w_now(), self.active_tab))
+        } else if hit == HEADER_SETTINGS {
+            Some(gear_rect(self.panel_w_now()))
+        } else {
+            None
+        }
+    }
+    fn advance_header_hover(&mut self, dt: f64) -> bool {
+        if !self.expanded && self.progress < 0.01 {
+            let had = self.header_hover_a != 0.
+                || self.header_hover_va != 0.
+                || self.header_item_t.iter().any(|&t| t != 0.)
+                || self.header_item_v.iter().any(|&v| v != 0.);
+            self.header_hover_last = -1;
+            self.header_hover_a = 0.;
+            self.header_hover_va = 0.;
+            self.header_hover_vx = 0.;
+            self.header_hover_vw = 0.;
+            self.header_item_t = [0.; HEADER_HOVER_SLOTS];
+            self.header_item_v = [0.; HEADER_HOVER_SLOTS];
+            self.header_hover_moving = false;
+            return had;
+        }
+        let active_hit = if self.header_target_rect(self.tab_hover).is_some() {
+            self.tab_hover
+        } else {
+            -1
+        };
+        let mut moving = false;
+        let alpha_target = if active_hit >= 0 {
+            let (tx, tw) = self.header_target_rect(active_hit).unwrap();
+            let fresh = self.header_hover_a < 0.02 || self.header_hover_w <= 0.;
+            if self.reduced_motion || fresh {
+                moving |= self.header_hover_x != tx
+                    || self.header_hover_w != tw
+                    || self.header_hover_vx != 0.
+                    || self.header_hover_vw != 0.;
+                self.header_hover_x = tx;
+                self.header_hover_vx = 0.;
+                self.header_hover_w = tw;
+                self.header_hover_vw = 0.;
+            } else {
+                moving |= spring(
+                    &mut self.header_hover_x,
+                    &mut self.header_hover_vx,
+                    tx,
+                    28.,
+                    0.86,
+                    dt,
+                );
+                moving |= spring(
+                    &mut self.header_hover_w,
+                    &mut self.header_hover_vw,
+                    tw,
+                    28.,
+                    0.86,
+                    dt,
+                );
+            }
+            self.header_hover_last = active_hit;
+            1.
+        } else {
+            if self.header_hover_a > 0.001 {
+                if let Some((tx, tw)) = self.header_target_rect(self.header_hover_last) {
+                    if self.reduced_motion {
+                        self.header_hover_x = tx;
+                        self.header_hover_vx = 0.;
+                        self.header_hover_w = tw;
+                        self.header_hover_vw = 0.;
+                    } else {
+                        moving |= spring(
+                            &mut self.header_hover_x,
+                            &mut self.header_hover_vx,
+                            tx,
+                            28.,
+                            0.86,
+                            dt,
+                        );
+                        moving |= spring(
+                            &mut self.header_hover_w,
+                            &mut self.header_hover_vw,
+                            tw,
+                            28.,
+                            0.86,
+                            dt,
+                        );
+                    }
+                }
+            }
+            0.
+        };
+        if self.reduced_motion {
+            moving |= self.header_hover_a != alpha_target || self.header_hover_va != 0.;
+            self.header_hover_a = alpha_target;
+            self.header_hover_va = 0.;
+        } else {
+            moving |= spring(
+                &mut self.header_hover_a,
+                &mut self.header_hover_va,
+                alpha_target,
+                24.,
+                1.,
+                dt,
+            );
+        }
+        if active_hit < 0 && self.header_hover_a <= 0.001 && self.header_hover_va == 0. {
+            self.header_hover_last = -1;
+            self.header_hover_vx = 0.;
+            self.header_hover_vw = 0.;
+        }
+        let active_slot = header_hover_slot(active_hit);
+        for k in 0..HEADER_HOVER_SLOTS {
+            let target = if active_slot == Some(k) { 1. } else { 0. };
+            if self.reduced_motion {
+                moving |= self.header_item_t[k] != target || self.header_item_v[k] != 0.;
+                self.header_item_t[k] = target;
+                self.header_item_v[k] = 0.;
+            } else {
+                moving |= spring(
+                    &mut self.header_item_t[k],
+                    &mut self.header_item_v[k],
+                    target,
+                    26.,
+                    0.82,
+                    dt,
+                );
+            }
+        }
+        self.header_hover_moving = moving;
+        moving
     }
     /// Header targets: 0..TAB_COUNT page tabs, 10 Clear, 11 Settings popup toggle, 12 folder breadcrumb, -1 none.
     fn header_hit(&self, x: f64, y: f64) -> i32 {
@@ -3085,6 +3256,7 @@ impl State {
             self.clear_quick_add_inputs();
         }
         let quick_animating = self.advance_quick_motion(dt);
+        let header_hover_animating = self.advance_header_hover(dt);
         geom_animating
             || play_animating
             || tab_animating
@@ -3111,6 +3283,7 @@ impl State {
             || quick_scroll_animating
             || quick_add_animating
             || quick_animating
+            || header_hover_animating
     }
     fn reset_quick_drag_scroll(&mut self) {
         self.quick_drag_scroll_dir = 0;
@@ -4727,6 +4900,27 @@ unsafe fn pill_opt(
     extra_dx: f64,
 ) {
     round_opt(s, x, y, w, h, w.min(h) / 2., color, opacity, extra_dx);
+}
+unsafe fn pill_alpha_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 || w <= 0. || h <= 0. {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    let (x, y) = (x + dx + extra_dx, y + dy);
+    GdiFlush();
+    s.renderer
+        .as_ref()
+        .unwrap()
+        .round_alpha(x, y, w, h, w.min(h) / 2., color, opacity);
 }
 unsafe fn icon_opt(
     s: &State,
@@ -8442,9 +8636,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         let (fx, fw) = s.tab_x(s.tab_from);
         let (tx, tw) = s.tab_x(s.tab_to);
         let t = s.tab_t;
-        if (0..TAB_COUNT as i32).contains(&s.tab_hover) && s.tab_hover as usize != s.active_tab {
-            let (hx, hw) = s.tab_x(s.tab_hover as usize);
-            pill_opt(s, hx, 10., hw, 24., rgb(28, 28, 30), rv, 0.);
+        if s.header_hover_a > 0.001 && s.header_hover_w > 0. {
+            pill_alpha_opt(
+                s,
+                s.header_hover_x,
+                10.,
+                s.header_hover_w,
+                24.,
+                WHITE,
+                HEADER_HOVER_PILL_ALPHA * s.header_hover_a.clamp(0., 1.) * rv,
+                0.,
+            );
         }
         pill_opt(
             s,
@@ -8460,16 +8662,50 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             rv,
             0.,
         );
-        let lit = |i: usize| blend_color(SECONDARY, WHITE, mix[i].0);
-        icon_opt(s, 2, s.tab_x(TAB_MUSIC).0 + 8., 13., lit(TAB_MUSIC), rv, 0.);
-        icon_opt(s, 5, s.tab_x(TAB_CAL).0 + 8., 13., lit(TAB_CAL), rv, 0.);
-        icon_opt(s, 6, s.tab_x(TAB_TODO).0 + 8., 13., lit(TAB_TODO), rv, 0.);
-        icon_opt(s, 7, s.tab_x(TAB_POMO).0 + 8., 12.5, lit(TAB_POMO), rv, 0.);
+        let hover_t = |i: usize| s.header_item_t[i].clamp(0., 1.);
+        let lift = |i: usize| hover_t(i) * HEADER_HOVER_LIFT;
+        let lit = |i: usize| blend_color(SECONDARY, WHITE, mix[i].0.max(hover_t(i) * 0.85));
+        icon_opt(
+            s,
+            2,
+            s.tab_x(TAB_MUSIC).0 + 8.,
+            13. - lift(TAB_MUSIC),
+            lit(TAB_MUSIC),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            5,
+            s.tab_x(TAB_CAL).0 + 8.,
+            13. - lift(TAB_CAL),
+            lit(TAB_CAL),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            6,
+            s.tab_x(TAB_TODO).0 + 8.,
+            13. - lift(TAB_TODO),
+            lit(TAB_TODO),
+            rv,
+            0.,
+        );
+        icon_opt(
+            s,
+            7,
+            s.tab_x(TAB_POMO).0 + 8.,
+            12.5 - lift(TAB_POMO),
+            lit(TAB_POMO),
+            rv,
+            0.,
+        );
         if s.pomo.running {
             pill_opt(
                 s,
                 s.tab_x(TAB_POMO).0 + 25.,
-                25.,
+                25. - lift(TAB_POMO),
                 5.,
                 5.,
                 phase_color(s.pomo.phase),
@@ -8477,11 +8713,12 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 0.,
             );
         }
+        let shelf_lift = lift(TAB_SHELF);
         icon_opt(
             s,
             3,
             s.tab_x(TAB_SHELF).0 + 8.,
-            12.5,
+            12.5 - shelf_lift,
             lit(TAB_SHELF),
             rv,
             0.,
@@ -8490,7 +8727,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         if total_count > 0 {
             let bw = s.shelf_tab_w() - 36.;
             let bx = s.tab_x(TAB_SHELF).0 + 28.;
-            pill_opt(s, bx, 15., bw, 14., rgb(66, 66, 70), rv, 0.);
+            pill_opt(s, bx, 15. - shelf_lift, bw, 14., rgb(66, 66, 70), rv, 0.);
             text_opt(
                 dc,
                 s,
@@ -8498,7 +8735,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 &total_count.to_string(),
                 WHITE,
                 bx,
-                14.,
+                14. - shelf_lift,
                 bw,
                 16.,
                 true,
@@ -8510,17 +8747,18 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             s,
             11,
             s.tab_x(TAB_QUICK).0 + 8.,
-            13.,
+            13. - lift(TAB_QUICK),
             lit(TAB_QUICK),
             rv,
             0.,
         );
+        let notif_lift = lift(TAB_NOTIF);
         let bell_hop = s.notif_bell_bounce * 2.5;
         icon_opt(
             s,
             13,
             s.tab_x(TAB_NOTIF).0 + 8.,
-            13. - bell_hop,
+            13. - bell_hop - notif_lift,
             lit(TAB_NOTIF),
             rv,
             0.,
@@ -8531,7 +8769,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             pill_opt(
                 s,
                 s.tab_x(TAB_NOTIF).0 + 22. + bpos,
-                12. + bpos,
+                12. + bpos - notif_lift,
                 bsize,
                 bsize,
                 RED,
@@ -8540,34 +8778,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             );
         }
         let (gx, gw) = gear_rect(cur_w);
-        let gear_hover = s.tab_hover == HEADER_SETTINGS;
         let gear_open = s.settings_win.is_open();
-        if gear_hover || gear_open {
-            pill_opt(
-                s,
-                gx,
-                10.,
-                gw,
-                24.,
-                if gear_open {
-                    rgb(40, 40, 43)
-                } else {
-                    rgb(28, 28, 30)
-                },
-                rv,
-                0.,
-            );
+        let gear_h = hover_t(HEADER_HOVER_GEAR);
+        if gear_open {
+            pill_opt(s, gx, 10., gw, 24., rgb(40, 40, 43), rv, 0.);
         }
         icon_opt(
             s,
             10,
             gx + 8.,
-            13.,
-            if gear_hover || gear_open {
-                WHITE
-            } else {
-                SECONDARY
-            },
+            13. - gear_h * HEADER_HOVER_LIFT,
+            blend_color(SECONDARY, WHITE, if gear_open { 1. } else { gear_h }),
             rv,
             0.,
         );
@@ -8581,16 +8802,17 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 continue;
             }
             let (cx, cw) = clear_rect(cur_w, tab);
-            let hover = s.tab_hover == 10 && s.active_tab == tab;
-            if hover {
-                pill_opt(s, cx, 10., cw, 24., rgb(40, 40, 43), o, 0.);
-            }
+            let clear_h = if s.active_tab == tab {
+                hover_t(HEADER_HOVER_CLEAR)
+            } else {
+                0.
+            };
             text_opt(
                 dc,
                 s,
                 2,
                 label,
-                if hover { WHITE } else { SECONDARY },
+                blend_color(SECONDARY, WHITE, clear_h),
                 cx,
                 12.,
                 cw,
@@ -9467,6 +9689,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let motion = s.smoke
                     || resized
                     || settings_sw_moving
+                    || s.header_hover_moving
                     || s.tab_t != prev_tab
                     || s.lyrics_t != prev_lt
                     || s.is_dragging
@@ -11980,6 +12203,16 @@ mod tests {
             shelf_hover: -1,
             shelf_remove_hover: -1,
             tab_hover: -1,
+            header_hover_last: -1,
+            header_hover_x: 0.,
+            header_hover_vx: 0.,
+            header_hover_w: 0.,
+            header_hover_vw: 0.,
+            header_hover_a: 0.,
+            header_hover_va: 0.,
+            header_item_t: [0.; HEADER_HOVER_SLOTS],
+            header_item_v: [0.; HEADER_HOVER_SLOTS],
+            header_hover_moving: false,
             add_button_hover: false,
             active_folder: None,
             breadcrumb_hover: false,
