@@ -49,3 +49,12 @@ jobs:
         $result = Get-Content smoke-result.txt -Raw
         Write-Output $result
         if (-not $result.StartsWith('PASS')) { throw "smoke test failed" }
+
+    - name: Upload wisp.exe artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: wisp-exe
+        path: |
+          target/release/wisp.exe
+          assets/fonts/Inter-LICENSE.txt
+        retention-days: 7

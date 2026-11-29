@@ -790,6 +790,13 @@ const ART_SIZE: f64 = 72.;
 const TRANSPORT_X: [f64; 3] = [182., 230., 278.];
 const NP_LYRICS_H: f64 = 300.;
 const LYRIC_ART: f64 = 44.;
+const LYRIC_TOP: f64 = 100.;
+const LYRIC_BOTTOM_PAD: f64 = 84.;
+const LYRIC_FOLLOW_W: f64 = 64.;
+const LYRIC_FOLLOW_H: f64 = 24.;
+const LYRIC_FOLLOW_PAD: f64 = 8.;
+const LYRIC_SCROLL_STEP: f64 = 1.25;
+const LYRIC_MANUAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const DIB_H: f64 = NP_LYRICS_H + 60.;
 // Collapsed lyric line: the notch widens to fit it, up to MAX_LYRIC_W.
 const MAX_LYRIC_W: f64 = 620.;
@@ -1006,6 +1013,12 @@ struct State {
     lyrics_tv: f64,
     lyric_scroll: f64,
     lyric_vel: f64,
+    lyric_view_scroll: f64,
+    lyric_view_vel: f64,
+    lyric_manual_until: Option<std::time::Instant>,
+    lyric_manual_target: f64,
+    lyric_follow_t: f64,
+    lyric_follow_tv: f64,
     lyric_heights: std::cell::RefCell<Vec<f64>>,
     lyric_hits: std::cell::RefCell<Vec<(f64, f64, usize)>>,
     play_pos: f64,
@@ -1310,6 +1323,12 @@ impl State {
             lyrics_tv: 0.,
             lyric_scroll: -1.,
             lyric_vel: 0.,
+            lyric_view_scroll: -1.,
+            lyric_view_vel: 0.,
+            lyric_manual_until: None,
+            lyric_manual_target: 0.,
+            lyric_follow_t: 0.,
+            lyric_follow_tv: 0.,
             lyric_heights: std::cell::RefCell::new(Vec::new()),
             lyric_hits: std::cell::RefCell::new(Vec::new()),
             play_pos: 0.,
@@ -1556,6 +1575,46 @@ impl State {
             _ => -1.,
         }
     }
+    /// Floating "Follow" pill bounds centered at the bottom of the lyrics viewport.
+    fn lyric_follow_rect(&self) -> (f64, f64, f64, f64) {
+        let bottom = self.panel_h - LYRIC_BOTTOM_PAD;
+        let x = (NP_W - LYRIC_FOLLOW_W) * 0.5;
+        let y = (bottom - LYRIC_FOLLOW_H - LYRIC_FOLLOW_PAD).max(LYRIC_TOP);
+        (x, y, LYRIC_FOLLOW_W, LYRIC_FOLLOW_H)
+    }
+    /// Returns the expanded lyrics viewport smoothly to live-following the active sung line.
+    fn reset_lyric_manual(&mut self) {
+        self.lyric_manual_until = None;
+    }
+    /// Snaps both collapsed and expanded lyric scroll positions (e.g. on track change or clear).
+    fn snap_lyric_scroll(&mut self, pos: f64) {
+        self.lyric_scroll = pos;
+        self.lyric_vel = 0.;
+        self.lyric_view_scroll = pos;
+        self.lyric_view_vel = 0.;
+        self.lyric_manual_until = None;
+        self.lyric_manual_target = pos.max(0.);
+    }
+    /// Scrolls the expanded synced lyrics viewport manually and arms/refreshes the 6 s auto-follow timer.
+    fn scroll_lyrics_by(&mut self, wheel_delta: f64, now: std::time::Instant) -> bool {
+        let n = match &self.lyrics {
+            lyrics::Status::Synced(lines) if lines.len() > 1 => lines.len(),
+            _ => return false,
+        };
+        if !wheel_delta.is_finite() || wheel_delta == 0. {
+            return false;
+        }
+        let max_idx = (n - 1) as f64;
+        let base = if self.lyric_manual_until.is_some() {
+            self.lyric_manual_target
+        } else {
+            self.lyric_view_scroll.max(0.)
+        };
+        let step = -(wheel_delta / 120.) * LYRIC_SCROLL_STEP;
+        self.lyric_manual_target = (base + step).clamp(0., max_idx);
+        self.lyric_manual_until = Some(now + LYRIC_MANUAL_TIMEOUT);
+        true
+    }
     /// Asks LRCLIB again for the current track, skipping the disk cache.
     fn retry_lyrics(&mut self) {
         self.lyrics_key.clear();
@@ -1572,8 +1631,7 @@ impl State {
         if playing_something && !self.media.lyrics_allowed {
             if !self.lyrics_key.is_empty() || !matches!(self.lyrics, lyrics::Status::Unsupported) {
                 self.lyrics_key.clear();
-                self.lyric_scroll = -1.;
-                self.lyric_vel = 0.;
+                self.snap_lyric_scroll(-1.);
                 self.lyric_heights.borrow_mut().clear();
                 self.lyric_hits.borrow_mut().clear();
                 self.lyrics = lyrics::Status::Unsupported;
@@ -1583,8 +1641,7 @@ impl State {
         if !playing_something {
             if !self.lyrics_key.is_empty() || !matches!(self.lyrics, lyrics::Status::NotFound) {
                 self.lyrics_key.clear();
-                self.lyric_scroll = -1.;
-                self.lyric_vel = 0.;
+                self.snap_lyric_scroll(-1.);
                 self.lyric_heights.borrow_mut().clear();
                 self.lyric_hits.borrow_mut().clear();
                 self.lyrics = lyrics::Status::NotFound;
@@ -1596,8 +1653,7 @@ impl State {
             return;
         }
         self.lyrics_key = key;
-        self.lyric_scroll = -1.;
-        self.lyric_vel = 0.;
+        self.snap_lyric_scroll(-1.);
         self.lyric_heights.borrow_mut().clear();
         self.lyric_hits.borrow_mut().clear();
         self.lyrics = lyrics::Status::NotFound;
@@ -1623,7 +1679,7 @@ impl State {
                 lyrics::Status::NotFound | lyrics::Status::Failed
             )
     }
-    /// Now Playing targets: 0..=2 transport, 4 retry lyrics, 5 lyrics, 6 mute, 7 volume slider, 8 scrubber, 9000+i lyric line.
+    /// Now Playing targets: 0..=2 transport, 4 retry lyrics, 5 lyrics, 6 mute, 7 volume slider, 8 scrubber, 9 follow lyrics, 9000+i lyric line.
     fn music_hit(&self, x: f64, y: f64) -> i32 {
         let cy = self.panel_h - 26.;
         for (i, &cx) in TRANSPORT_X.iter().enumerate() {
@@ -1651,9 +1707,15 @@ impl State {
         if self.lyrics_t == 1.
             && self.lyrics_retryable()
             && (MEDIA_X..MEDIA_R).contains(&x)
-            && (100. ..self.panel_h - 84.).contains(&y)
+            && (LYRIC_TOP..self.panel_h - LYRIC_BOTTOM_PAD).contains(&y)
         {
             return 4;
+        }
+        if self.lyrics_t == 1. && self.lyric_follow_t > 0.2 {
+            let (fx, fy, fw, fh) = self.lyric_follow_rect();
+            if (fx..fx + fw).contains(&x) && (fy..fy + fh).contains(&y) {
+                return 9;
+            }
         }
         if self.lyrics_t == 1. && (MEDIA_X - 4. ..MEDIA_R).contains(&x) {
             for &(y0, y1, i) in self.lyric_hits.borrow().iter() {
@@ -1683,6 +1745,9 @@ impl State {
             4 => self.retry_lyrics(),
             5 => {
                 self.lyrics_on = !self.lyrics_on;
+                if !self.lyrics_on {
+                    self.reset_lyric_manual();
+                }
                 // Turning lyrics on after a failed lookup asks LRCLIB again.
                 if self.lyrics_on && matches!(self.lyrics, lyrics::Status::Failed) {
                     self.retry_lyrics();
@@ -1699,13 +1764,16 @@ impl State {
                     * self.media.duration as f64;
                 media::seek(t as i64);
                 self.play_pos = t.floor();
+                self.reset_lyric_manual();
             }
+            9 => self.reset_lyric_manual(),
             9000..=99999 => {
                 if let lyrics::Status::Synced(lines) = &self.lyrics {
                     if let Some(line) = lines.get((hit - 9000) as usize) {
                         let t = line.time.ceil();
                         media::seek(t as i64);
                         self.play_pos = t;
+                        self.reset_lyric_manual();
                     }
                 }
             }
@@ -2482,7 +2550,17 @@ impl State {
             }
         }
         // Lyrics glide to the sung line on a soft spring, like Apple Music.
+        // lyric_scroll always tracks the sung line (for collapsed lyrics & active emphasis);
+        // lyric_view_scroll tracks the expanded viewport (manual target while browsing, then back to line_target).
         let line_target = self.lyric_target();
+        let has_scrollable_lyrics = matches!(&self.lyrics, lyrics::Status::Synced(lines) if lines.len() > 1);
+        if !self.expanded || !self.lyrics_on || !has_scrollable_lyrics {
+            self.lyric_manual_until = None;
+        } else if let Some(until) = self.lyric_manual_until {
+            if std::time::Instant::now() >= until {
+                self.lyric_manual_until = None;
+            }
+        }
         let scroll_animating = if self.reduced_motion {
             let moving = self.lyric_scroll != line_target;
             self.lyric_scroll = line_target;
@@ -2495,6 +2573,50 @@ impl State {
                 line_target,
                 11.,
                 0.92,
+                dt,
+            )
+        };
+        let view_target = if self.lyric_manual_until.is_some() {
+            self.lyric_manual_target
+        } else {
+            line_target
+        };
+        let view_scroll_animating = if self.reduced_motion {
+            let moving = self.lyric_view_scroll != view_target || self.lyric_view_vel != 0.;
+            self.lyric_view_scroll = view_target;
+            self.lyric_view_vel = 0.;
+            moving
+        } else {
+            spring(
+                &mut self.lyric_view_scroll,
+                &mut self.lyric_view_vel,
+                view_target,
+                if self.lyric_manual_until.is_some() {
+                    18.
+                } else {
+                    11.
+                },
+                0.92,
+                dt,
+            )
+        };
+        let follow_target = if self.lyric_manual_until.is_some() && self.lyrics_t > 0.5 {
+            1.
+        } else {
+            0.
+        };
+        let follow_animating = if self.reduced_motion {
+            let moving = self.lyric_follow_t != follow_target || self.lyric_follow_tv != 0.;
+            self.lyric_follow_t = follow_target;
+            self.lyric_follow_tv = 0.;
+            moving
+        } else {
+            spring(
+                &mut self.lyric_follow_t,
+                &mut self.lyric_follow_tv,
+                follow_target,
+                22.,
+                0.86,
                 dt,
             )
         };
@@ -2790,6 +2912,8 @@ impl State {
             || height_animating
             || lyrics_animating
             || scroll_animating
+            || view_scroll_animating
+            || follow_animating
             || clyric_animating
             || notice_animating
             || mini_animating
@@ -4911,7 +5035,14 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
     }
     if lt > 0.001 {
         let k = lt.clamp(0., 1.);
-        lyrics_view(dc, s, dx, o * k * k * (3. - 2. * k), 100., h - 84.);
+        lyrics_view(
+            dc,
+            s,
+            dx,
+            o * k * k * (3. - 2. * k),
+            LYRIC_TOP,
+            h - LYRIC_BOTTOM_PAD,
+        );
     }
 
     let seek_y = h - 66.;
@@ -5165,8 +5296,9 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         tops.push(acc);
         acc += h + 12.;
     }
-    let sc = s.lyric_scroll;
-    let base = sc.max(0.);
+    let view_sc = s.lyric_view_scroll;
+    let active_sc = s.lyric_scroll;
+    let base = view_sc.max(0.);
     let i0 = (base.floor() as usize).min(n - 1);
     let frac = base - i0 as f64;
     let next = if i0 + 1 < n { tops[i0 + 1] } else { tops[i0] };
@@ -5187,15 +5319,16 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
     let mut hits = s.lyric_hits.borrow_mut();
     hits.clear();
     let t = s.clock.elapsed().as_secs_f64();
+    let base_alpha = 0.3 + 0.25 * s.lyric_follow_t;
     for (i, line) in lines.iter().enumerate() {
         let y = anchor + tops[i] - off;
         let h = heights[i];
         if y + h < top - 40. || y > bottom + 40. {
             continue;
         }
-        let emphasis = (1. - (i as f64 - sc).abs()).clamp(0., 1.);
+        let emphasis = (1. - (i as f64 - active_sc).abs()).clamp(0., 1.);
         let edge = ss((y + h - top) / 40.) * ss((bottom - y) / 36.);
-        let lo = o * (0.3 + 0.7 * emphasis) * edge;
+        let lo = o * (base_alpha + (1. - base_alpha) * emphasis) * edge;
         if lo <= 0.004 {
             continue;
         }
@@ -5232,6 +5365,29 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         }
     }
     SelectClipRgn(dc, null_mut());
+    if s.lyric_follow_t > 0.01 {
+        let (fx, fy, fw, fh) = s.lyric_follow_rect();
+        let bg = if s.hover == 9 {
+            rgb(58, 58, 62)
+        } else {
+            rgb(40, 40, 44)
+        };
+        pill_opt(s, fx, fy, fw, fh, bg, o * s.lyric_follow_t * 0.92, dx);
+        text_opt(
+            dc,
+            s,
+            2,
+            "Follow",
+            WHITE,
+            fx,
+            fy,
+            fw,
+            fh,
+            true,
+            o * s.lyric_follow_t,
+            dx,
+        );
+    }
 }
 // Interactive Calendar: Selected day & schedule CRUD on left, interactive month grid & navigation on right.
 unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
@@ -8777,6 +8933,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 for reply in replies {
                     if reply.key == s.lyrics_key {
                         s.lyrics = reply.status;
+                        s.reset_lyric_manual();
                         s.lyric_heights.borrow_mut().clear();
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
@@ -8936,6 +9093,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.notice.is_some()
                     || !s.notices.is_empty()
                     || s.alert_until.is_some()
+                    || s.lyric_manual_until.is_some()
                     || (s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading);
                 let pace_target = if motion {
                     PACE_MOTION
@@ -9899,6 +10057,17 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                         return 0;
                     }
+                }
+                // Wheel inside the expanded synced lyrics viewport scrolls lyrics manually.
+                if msg == 0x020a
+                    && s.usable()
+                    && s.active_tab == TAB_MUSIC
+                    && s.lyrics_t == 1.
+                    && (LYRIC_TOP..s.panel_h - LYRIC_BOTTOM_PAD).contains(&y)
+                    && s.scroll_lyrics_by(delta, std::time::Instant::now())
+                {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    return 0;
                 }
                 if msg == 0x020a
                     && s.usable()
@@ -11330,6 +11499,12 @@ mod tests {
             lyrics_tv: 0.,
             lyric_scroll: -1.,
             lyric_vel: 0.,
+            lyric_view_scroll: -1.,
+            lyric_view_vel: 0.,
+            lyric_manual_until: None,
+            lyric_manual_target: 0.,
+            lyric_follow_t: 0.,
+            lyric_follow_tv: 0.,
             lyric_heights: std::cell::RefCell::new(Vec::new()),
             lyric_hits: std::cell::RefCell::new(Vec::new()),
             play_pos: 0.,
@@ -11888,5 +12063,208 @@ mod tests {
         assert!(matches!(s.lyrics, lyrics::Status::NotFound));
         assert!(s.lyrics_key.is_empty());
         assert!(s.lyrics_on);
+    }
+
+    fn sample_synced_lyrics(count: usize) -> lyrics::Status {
+        lyrics::Status::Synced(
+            (0..count)
+                .map(|i| lyrics::Line {
+                    time: (i * 5) as f64,
+                    text: format!("Line {}", i + 1),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn lyric_manual_scroll_clamps_supports_touchpad_deltas_and_isolates_collapsed_scroll() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.lyrics_on = true;
+        s.lyrics_t = 1.;
+        s.panel_h = NP_LYRICS_H;
+        s.play_pos = 5.; // lyric_target() == 1.0
+        s.lyrics = sample_synced_lyrics(5);
+        s.lyric_scroll = 1.;
+        s.lyric_view_scroll = 1.;
+
+        let now = std::time::Instant::now();
+        // Half-notch touchpad delta (-60) advances by 0.625 lines.
+        assert!(s.scroll_lyrics_by(-60., now));
+        assert!(s.lyric_manual_until.is_some());
+        assert!((s.lyric_manual_target - 1.625).abs() < 1e-6);
+
+        // Repeated scroll down clamps at last line index (4.0).
+        for _ in 0..10 {
+            assert!(s.scroll_lyrics_by(-120., now));
+        }
+        assert!((s.lyric_manual_target - 4.).abs() < 1e-6);
+
+        // Advance one frame: view scroll moves toward 4.0 while collapsed lyric_scroll stays at 1.0.
+        s.advance(0.016);
+        assert!(s.lyric_view_scroll > 1.);
+        assert!((s.lyric_scroll - 1.).abs() < 1e-6);
+        assert!(s.lyric_follow_t > 0.);
+
+        // Repeated scroll up clamps at 0.0.
+        for _ in 0..10 {
+            assert!(s.scroll_lyrics_by(120., now));
+        }
+        assert!((s.lyric_manual_target - 0.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lyric_manual_scroll_ignores_single_line_and_non_synced() {
+        let mut s = create_test_state();
+        let now = std::time::Instant::now();
+        for status in [
+            lyrics::Status::Plain,
+            lyrics::Status::NotFound,
+            sample_synced_lyrics(1),
+        ] {
+            s.lyrics = status;
+            assert!(!s.scroll_lyrics_by(-120., now));
+            assert!(s.lyric_manual_until.is_none());
+        }
+    }
+
+    #[test]
+    fn lyric_manual_auto_follows_on_timeout_collapse_toggle_and_reduced_motion() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.lyrics_on = true;
+        s.lyrics_t = 1.;
+        s.panel_h = NP_LYRICS_H;
+        s.play_pos = 5.; // lyric_target() == 1.0
+        s.lyrics = sample_synced_lyrics(5);
+        s.lyric_scroll = 1.;
+        s.lyric_view_scroll = 1.;
+
+        // Expired timeout clears manual mode.
+        s.lyric_manual_target = 3.5;
+        s.lyric_manual_until =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        s.advance(0.016);
+        assert!(s.lyric_manual_until.is_none());
+
+        // Reduced motion snaps view scroll and follow button immediately.
+        let now = std::time::Instant::now();
+        s.reduced_motion = true;
+        assert!(s.scroll_lyrics_by(-240., now));
+        s.advance(0.016);
+        assert!((s.lyric_view_scroll - s.lyric_manual_target).abs() < 1e-6);
+        assert!((s.lyric_follow_t - 1.).abs() < 1e-6);
+        assert_eq!(s.lyric_view_vel, 0.);
+        assert_eq!(s.lyric_follow_tv, 0.);
+
+        // Collapsing clears manual mode and snaps back to lyric_target().
+        s.expanded = false;
+        s.advance(0.016);
+        assert!(s.lyric_manual_until.is_none());
+        assert!((s.lyric_view_scroll - 1.).abs() < 1e-6);
+        assert_eq!(s.lyric_follow_t, 0.);
+
+        // Toggling lyrics off also clears manual mode.
+        s.expanded = true;
+        assert!(s.scroll_lyrics_by(-120., now));
+        s.lyrics_on = false;
+        s.advance(0.016);
+        assert!(s.lyric_manual_until.is_none());
+    }
+
+    #[test]
+    fn lyric_follow_button_hit_takes_priority_over_lyric_lines_and_resets_manual_mode() {
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.lyrics_on = true;
+        s.lyrics_t = 1.;
+        s.panel_h = NP_LYRICS_H;
+        s.lyrics = sample_synced_lyrics(5);
+        let (fx, fy, fw, fh) = s.lyric_follow_rect();
+        s.lyric_hits
+            .borrow_mut()
+            .push((fy - 4., fy + fh + 4., 0));
+        s.lyric_follow_t = 1.;
+        s.lyric_manual_until = Some(std::time::Instant::now() + LYRIC_MANUAL_TIMEOUT);
+
+        // Follow pill wins over underlying lyric line.
+        assert_eq!(s.music_hit(fx + fw * 0.5, fy + fh * 0.5), 9);
+        s.music_click(fx + fw * 0.5, 9);
+        assert!(s.lyric_manual_until.is_none());
+
+        // Once Follow is hidden, the underlying lyric line is clickable again.
+        s.lyric_follow_t = 0.;
+        assert_eq!(s.music_hit(fx + fw * 0.5, fy + fh * 0.5), 9000);
+    }
+
+    #[test]
+    fn lyric_line_click_clears_manual_mode() {
+        let mut s = create_test_state();
+        s.lyrics = sample_synced_lyrics(5);
+        s.lyric_manual_until = Some(std::time::Instant::now() + LYRIC_MANUAL_TIMEOUT);
+        s.music_click(MEDIA_X + 10., 9002);
+        assert!(s.lyric_manual_until.is_none());
+        assert!((s.play_pos - 10.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lyric_wheel_scrolls_inside_viewport_and_switches_tab_in_header() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                NP_W as i32,
+                NP_LYRICS_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+
+            let mut s = create_test_state();
+            s.smoke = true;
+            s.scale = 1.0;
+            s.expanded = true;
+            s.progress = 1.0;
+            s.active_tab = TAB_MUSIC;
+            s.tab_from = TAB_MUSIC;
+            s.tab_to = TAB_MUSIC;
+            s.tab_t = 1.0;
+            s.lyrics_on = true;
+            s.lyrics_t = 1.0;
+            s.panel_w = NP_W;
+            s.panel_h = NP_LYRICS_H;
+            s.lyrics = sample_synced_lyrics(5);
+            s.lyric_scroll = 0.;
+            s.lyric_view_scroll = 0.;
+            assert!(s.usable());
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            let mut r = Rect::default();
+            GetWindowRect(hwnd, &mut r);
+            let wheel_down = ((-120i16 as u16) as usize) << 16;
+
+            // Inside lyrics viewport -> scrolls lyrics, stays on TAB_MUSIC.
+            let y_in_lyrics = ((r.top + (LYRIC_TOP as i32 + 20)) as u16 as isize) << 16;
+            let x_mid = (r.left + 100) as u16 as isize;
+            procedure(hwnd, 0x020A, wheel_down, y_in_lyrics | x_mid);
+            assert_eq!(s.active_tab, TAB_MUSIC);
+            assert!(s.lyric_manual_until.is_some());
+            assert!(s.lyric_manual_target > 0.);
+
+            // In header -> switches tab away from TAB_MUSIC.
+            let y_in_header = ((r.top + 16) as u16 as isize) << 16;
+            procedure(hwnd, 0x020A, wheel_down, y_in_header | x_mid);
+            assert_eq!(s.active_tab, TAB_MUSIC + 1);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
     }
 }
