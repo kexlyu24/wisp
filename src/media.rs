@@ -110,7 +110,7 @@ const NON_MUSIC_SITES: &[&str] = &[
 ];
 
 fn normalize_window_text(s: &str) -> String {
-    s.replace(['\u{200b}', '\u{feff}'], "")
+    s.replace(['\u{200b}', '\u{fe0e}', '\u{fe0f}', '\u{feff}'], "")
         .replace(['\u{2018}', '\u{2019}'], "'")
         .to_lowercase()
         .split_whitespace()
@@ -148,21 +148,39 @@ pub fn strip_browser_suffix(window_title: &str) -> &str {
     trimmed
 }
 
+fn matches_brand_title(base: &str, brand: &str) -> bool {
+    base == brand
+        || base.ends_with(&format!(" - {brand}"))
+        || base.ends_with(&format!(" – {brand}"))
+        || base.ends_with(&format!(" — {brand}"))
+        || base.ends_with(&format!(" | {brand}"))
+        || base.ends_with(&format!(" · {brand}"))
+        || base.ends_with(&format!(" • {brand}"))
+        || base.ends_with(&format!(" on {brand}"))
+}
+
 fn is_allowlisted_brand_title(page_norm: &str) -> bool {
     let base = strip_notification_count(page_norm);
     if is_standalone_player_title(base) {
         return true;
     }
-    ALLOWED_BRANDS.iter().any(|brand| {
-        base == *brand
-            || base.ends_with(&format!(" - {brand}"))
-            || base.ends_with(&format!(" – {brand}"))
-            || base.ends_with(&format!(" — {brand}"))
-            || base.ends_with(&format!(" | {brand}"))
-            || base.ends_with(&format!(" · {brand}"))
-            || base.ends_with(&format!(" • {brand}"))
-            || base.ends_with(&format!(" on {brand}"))
-    })
+    ALLOWED_BRANDS
+        .iter()
+        .any(|brand| matches_brand_title(base, brand))
+}
+
+/// True for dedicated web music platforms (SoundCloud, Spotify, YouTube Music, etc. — excluding
+/// generic YouTube) whose hub/profile/playlist pages can play a track in a persistent bottom bar
+/// without showing that track's title in the page `<title>`.
+fn is_dedicated_music_brand_title(page_norm: &str) -> bool {
+    let base = strip_notification_count(page_norm);
+    if is_standalone_player_title(base) {
+        return true;
+    }
+    ALLOWED_BRANDS
+        .iter()
+        .filter(|&&brand| brand != "youtube")
+        .any(|brand| matches_brand_title(base, brand))
 }
 
 fn is_standalone_player_title(page_norm: &str) -> bool {
@@ -567,13 +585,35 @@ pub fn browser_lyrics_allowed(title: &str, artist: &str, window_titles: &[String
         return false;
     }
 
-    let has_standalone_player = pages.iter().any(|p| is_standalone_player_title(p));
+    let has_music_player = pages
+        .iter()
+        .any(|p| is_standalone_player_title(p) || is_dedicated_music_brand_title(p));
     let has_non_music_site = pages.iter().any(|p| is_non_music_site_title(p));
-    has_standalone_player && !has_non_music_site
+    has_music_player && !has_non_music_site
+}
+
+/// Allows an already-verified browser music session to continue across automatic track changes
+/// while the music tab is in the background, provided no visible window is a social/non-music site
+/// and no non-allowlisted window correlates with the new track.
+fn can_continue_background_music(title: &str, window_titles: &[String]) -> bool {
+    let title_norm = normalize_window_text(title);
+    let pages: Vec<String> = window_titles
+        .iter()
+        .map(|w| normalize_window_text(strip_browser_suffix(w)))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if pages.is_empty() || pages.iter().any(|p| is_non_music_site_title(p)) {
+        return false;
+    }
+    !pages.iter().any(|p| {
+        !is_allowlisted_brand_title(p)
+            && correlates_with_track(strip_platform_for_correlation(p), &title_norm)
+    })
 }
 
 /// Evaluates whether lyrics lookup is allowed for `(app, title, artist)`, keeping a sticky
-/// positive decision per browser track while re-checking disallowed tracks on subsequent polls.
+/// positive decision per browser track (and carrying verified sessions across background track
+/// changes on neutral non-social tabs) while re-checking disallowed tracks on subsequent polls.
 pub fn lyrics_allowed_for(
     app: &str,
     title: &str,
@@ -597,7 +637,13 @@ pub fn lyrics_allowed_for(
     if sticky_key.as_deref() == Some(track_key.as_str()) {
         return true;
     }
-    let allowed = browser_lyrics_allowed(title, artist, &window_titles());
+    let titles = window_titles();
+    let app_prefix = format!("{app}\0");
+    let same_browser_session = sticky_key
+        .as_deref()
+        .is_some_and(|prev| prev.starts_with(&app_prefix));
+    let allowed = browser_lyrics_allowed(title, artist, &titles)
+        || (same_browser_session && can_continue_background_music(title, &titles));
     if allowed {
         *sticky_key = Some(track_key);
     } else {
@@ -1786,6 +1832,87 @@ mod tests {
             "creator",
             &mut sticky,
             || { vec!["Funny Reel | Facebook - Google Chrome".into()] }
+        ));
+        assert!(sticky.is_none());
+    }
+
+    #[test]
+    fn soundcloud_hub_pages_and_background_track_changes_stay_allowed_while_social_still_blocks() {
+        // SoundCloud non-track pages (Home, Likes, Profile, Discover) allow playback from the
+        // persistent bottom player bar when no social/non-music site window is open.
+        for win in [
+            "Home on SoundCloud - Google Chrome",
+            "Your likes on SoundCloud - Google Chrome",
+            "Dead Butterflies | Listen to music on SoundCloud - Google Chrome",
+            "Discover the top streamed music and songs online on SoundCloud - Google Chrome",
+            "▶\u{fe0e} Embers by Dead Butterflies - Google Chrome",
+        ] {
+            assert!(
+                browser_lyrics_allowed("Embers", "Dead Butterflies", &[win.into()]),
+                "expected allow for SoundCloud window '{win}'"
+            );
+        }
+
+        // Still blocked if a non-music/social window is open alongside a non-matching SoundCloud hub.
+        assert!(!browser_lyrics_allowed(
+            "Funny Reel",
+            "@creator",
+            &[
+                "Home on SoundCloud - Google Chrome".into(),
+                "Instagram - Google Chrome".into(),
+            ]
+        ));
+
+        // Verified SoundCloud session carries across automatic track changes on neutral tabs
+        // (e.g. GitHub/Docs or previous SoundCloud track page), but resets on social sites
+        // or correlating non-music pages.
+        let mut sticky = None;
+        assert!(lyrics_allowed_for(
+            "chrome",
+            "bakmie kasih",
+            "Coldy",
+            &mut sticky,
+            || vec!["bakmie kasih by Coldy - Google Chrome".into()]
+        ));
+        // Autoplay to next track while user is viewing GitHub or old SoundCloud track tab.
+        assert!(lyrics_allowed_for(
+            "chrome",
+            "Embers",
+            "Dead Butterflies",
+            &mut sticky,
+            || vec!["feat(quick-access): animate Add - GitHub - Google Chrome".into()]
+        ));
+        assert!(lyrics_allowed_for(
+            "chrome",
+            "Another Song",
+            "Coldy",
+            &mut sticky,
+            || vec!["bakmie kasih by Coldy - Google Chrome".into()]
+        ));
+        // Switching to a correlating non-music blog video resets sticky and blocks.
+        assert!(!lyrics_allowed_for(
+            "chrome",
+            "My Blog Video",
+            "Author",
+            &mut sticky,
+            || vec!["My Blog Video - Personal Blog - Google Chrome".into()]
+        ));
+        assert!(sticky.is_none());
+
+        // Re-verify SoundCloud, then switching to X/Facebook on a new track resets and blocks.
+        assert!(lyrics_allowed_for(
+            "chrome",
+            "bakmie kasih",
+            "Coldy",
+            &mut sticky,
+            || vec!["bakmie kasih by Coldy - Google Chrome".into()]
+        ));
+        assert!(!lyrics_allowed_for(
+            "chrome",
+            "Some X Clip",
+            "@user",
+            &mut sticky,
+            || vec!["Home / X - Google Chrome".into()]
         ));
         assert!(sticky.is_none());
     }
