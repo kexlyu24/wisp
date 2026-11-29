@@ -2096,6 +2096,13 @@ impl State {
         }
         -1
     }
+    fn clear_quick_add_inputs(&mut self) {
+        self.quick_name_input.clear();
+        self.input_editors[2] = todo_input::Editor::with_limit(80);
+        self.quick_cmd_input.clear();
+        self.input_editors[3] = todo_input::Editor::with_limit(80);
+        self.quick_add_field = 0;
+    }
     fn commit_quick_item(&mut self) {
         let cmd = self.quick_cmd_input.trim().to_string();
         let name = self.quick_name_input.trim().to_string();
@@ -2116,12 +2123,10 @@ impl State {
         if !self.smoke {
             tasks::save_quick_items(&self.quick_items);
         }
-        self.quick_name_input.clear();
-        self.input_editors[2] = todo_input::Editor::with_limit(80);
-        self.quick_cmd_input.clear();
-        self.input_editors[3] = todo_input::Editor::with_limit(80);
+        self.input_editors[2..]
+            .iter_mut()
+            .for_each(todo_input::Editor::end_interaction);
         self.quick_add_mode = false;
-        self.quick_add_field = 0;
     }
     unsafe fn quick_click(&mut self, hwnd: Hwnd, hit: i32) {
         self.end_input_drag();
@@ -2142,14 +2147,14 @@ impl State {
             6002 => {
                 self.quick_add_mode = !self.quick_add_mode;
                 self.quick_editing = false;
-                self.quick_name_input.clear();
-                self.input_editors[2] = todo_input::Editor::with_limit(80);
-                self.quick_cmd_input.clear();
-                self.input_editors[3] = todo_input::Editor::with_limit(80);
-                self.quick_add_field = 0;
                 if self.quick_add_mode {
+                    self.clear_quick_add_inputs();
                     SetForegroundWindow(hwnd);
                     SetFocus(hwnd);
+                } else {
+                    self.input_editors[2..]
+                        .iter_mut()
+                        .for_each(todo_input::Editor::end_interaction);
                 }
             }
             6010 => {
@@ -2167,10 +2172,9 @@ impl State {
             }
             6013 => {
                 self.quick_add_mode = false;
-                self.quick_name_input.clear();
-                self.input_editors[2] = todo_input::Editor::with_limit(80);
-                self.quick_cmd_input.clear();
-                self.input_editors[3] = todo_input::Editor::with_limit(80);
+                self.input_editors[2..]
+                    .iter_mut()
+                    .for_each(todo_input::Editor::end_interaction);
             }
             6099 => {
                 let cmd = self.quick_input.trim().to_string();
@@ -2940,6 +2944,14 @@ impl State {
                 dt,
             )
         };
+        if !self.quick_add_mode
+            && self.quick_add_t <= 0.001
+            && (!self.quick_name_input.is_empty()
+                || !self.quick_cmd_input.is_empty()
+                || self.quick_add_field != 0)
+        {
+            self.clear_quick_add_inputs();
+        }
         let quick_animating = self.advance_quick_motion(dt);
         geom_animating
             || play_animating
@@ -7250,7 +7262,17 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 } else {
                     rgb(28, 28, 30)
                 };
-                round_opt(s, cx, draw_y, QUICK_CARD_W, QUICK_CARD_H, 10., bg, card_o, dx);
+                round_opt(
+                    s,
+                    cx,
+                    draw_y,
+                    QUICK_CARD_W,
+                    QUICK_CARD_H,
+                    10.,
+                    bg,
+                    card_o,
+                    dx,
+                );
 
                 draw_quick_icon(
                     s,
@@ -12395,11 +12417,15 @@ mod tests {
         assert!((go0 - 1.).abs() < 1e-6 && gdy0 == 0. && fo0 == 0. && (fdy0 - 12.).abs() < 1e-6);
         let (go1, gdy1, fo1, fdy1) = quick_add_mix(1.);
         assert!(go1 == 0. && (gdy1 - 10.).abs() < 1e-6 && (fo1 - 1.).abs() < 1e-6 && fdy1 == 0.);
+        // Out-of-range spring overshoot clamps cleanly.
+        assert_eq!(quick_add_mix(-0.05), quick_add_mix(0.));
+        assert_eq!(quick_add_mix(1.05), quick_add_mix(1.));
         // Mid-crossover avoids double-exposure.
         let (gom, _, fom, _) = quick_add_mix(0.35);
         assert!(gom < 0.2 && fom < 0.1);
 
         let mut s = create_test_state();
+        s.smoke = true;
         s.expanded = true;
         s.active_tab = TAB_QUICK;
         s.quick_add_mode = true;
@@ -12413,9 +12439,36 @@ mod tests {
         assert_eq!(s.quick_add_t, 1.);
         assert_eq!(s.quick_add_tv, 0.);
 
-        // Leaving Quick Access clears quick_add_mode and snaps quick_add_t back to 0.
+        // Committing keeps typed inputs intact while fading out, then clears once hidden.
         s.reduced_motion = false;
+        s.quick_name_input = "Calc".into();
+        s.quick_cmd_input = "calc".into();
+        s.commit_quick_item();
+        assert!(!s.quick_add_mode);
+        s.advance(0.016);
+        assert!(s.quick_add_t > 0.32);
+        assert_eq!(s.quick_name_input, "Calc");
+        assert_eq!(s.quick_cmd_input, "calc");
+        for _ in 0..80 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.quick_add_t, 0.);
+        assert!(s.quick_name_input.is_empty());
+        assert!(s.quick_cmd_input.is_empty());
+
+        // Leaving Quick Access or collapsing clears quick_add_mode and snaps quick_add_t to 0.
+        s.quick_add_mode = true;
+        s.quick_add_t = 1.;
         s.active_tab = TAB_MUSIC;
+        s.advance(0.016);
+        assert!(!s.quick_add_mode);
+        assert_eq!(s.quick_add_t, 0.);
+        assert_eq!(s.quick_add_tv, 0.);
+
+        s.active_tab = TAB_QUICK;
+        s.quick_add_mode = true;
+        s.quick_add_t = 1.;
+        s.expanded = false;
         s.advance(0.016);
         assert!(!s.quick_add_mode);
         assert_eq!(s.quick_add_t, 0.);
