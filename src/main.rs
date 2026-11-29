@@ -1099,6 +1099,10 @@ struct State {
     agenda_key: (i32, u32, u32),
     cal_scroll: usize,
     pomo: tasks::Pomodoro,
+    pomo_anim: PomoAnim,
+    music_anim: MusicAnim,
+    cal_anim: CalAnim,
+    ui_animating: bool,
     timer_t: f64,
     timer_vel: f64,
     alert_until: Option<std::time::Instant>,
@@ -1413,6 +1417,10 @@ impl State {
             agenda_key: (0, 0, 0),
             cal_scroll: 0,
             pomo: tasks::Pomodoro::new(),
+            pomo_anim: PomoAnim::default(),
+            music_anim: MusicAnim::default(),
+            cal_anim: CalAnim::new(now.year as i32, now.month as u32),
+            ui_animating: false,
             timer_t: 0.,
             timer_vel: 0.,
             alert_until: None,
@@ -3085,6 +3093,10 @@ impl State {
             self.clear_quick_add_inputs();
         }
         let quick_animating = self.advance_quick_motion(dt);
+        let pomo_animating = self.advance_pomo_anim(dt);
+        let music_animating = self.advance_music_anim(dt);
+        let cal_animating = self.advance_cal_anim(dt);
+        self.ui_animating = pomo_animating || music_animating || cal_animating;
         geom_animating
             || play_animating
             || tab_animating
@@ -3111,6 +3123,357 @@ impl State {
             || quick_scroll_animating
             || quick_add_animating
             || quick_animating
+            || self.ui_animating
+    }
+    fn advance_pomo_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_pomo = self.expanded && self.active_tab == TAB_POMO;
+        let phase_idx = tasks::Phase::ALL
+            .iter()
+            .position(|&p| p == self.pomo.phase)
+            .unwrap_or(0);
+        let (can_less, can_more) = self.pomo.can_adjust();
+        let can_step = [can_less, can_more];
+        let mut m = false;
+        m |= spring_to(
+            &mut self.pomo_anim.seg_pos,
+            &mut self.pomo_anim.seg_vel,
+            phase_idx as f64,
+            26.,
+            0.82,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.pomo_anim.color_t,
+            &mut self.pomo_anim.color_v,
+            if phase_idx == 0 { 0. } else { 1. },
+            18.,
+            0.90,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.pomo_anim.step_t,
+            &mut self.pomo_anim.step_v,
+            if self.pomo.active() { 0. } else { 1. },
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.pomo_anim.run_t,
+            &mut self.pomo_anim.run_v,
+            if self.pomo.running { 1. } else { 0. },
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        for i in 0..3 {
+            let target = if on_pomo && phase_idx != i && self.hover == 4000 + i as i32 {
+                1.
+            } else {
+                0.
+            };
+            m |= spring_to(
+                &mut self.pomo_anim.seg_hover[i],
+                &mut self.pomo_anim.seg_hover_v[i],
+                target,
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        for i in 0..2 {
+            let active = on_pomo && !self.pomo.active() && can_step[i];
+            let ht = if active && self.hover == 4020 + i as i32 {
+                1.
+            } else {
+                0.
+            };
+            let pt = if active && self.pressed == 4020 + i as i32 {
+                1.
+            } else {
+                0.
+            };
+            m |= spring_to(
+                &mut self.pomo_anim.step_hover[i],
+                &mut self.pomo_anim.step_hover_v[i],
+                ht,
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+            m |= spring_to(
+                &mut self.pomo_anim.step_press[i],
+                &mut self.pomo_anim.step_press_v[i],
+                pt,
+                28.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        m |= spring_to(
+            &mut self.pomo_anim.reset_hover,
+            &mut self.pomo_anim.reset_hover_v,
+            if on_pomo && (self.hover == 4010 || self.pressed == 4010) {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.pomo_anim.start_hover,
+            &mut self.pomo_anim.start_hover_v,
+            if on_pomo && (self.hover == 4011 || self.pressed == 4011) {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.86,
+            rm,
+            dt,
+        );
+        m
+    }
+    fn advance_music_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_music = self.expanded && self.active_tab == TAB_MUSIC;
+        let hits = [0, 1, 2, 5, 6];
+        let mut m = false;
+        for (i, &code) in hits.iter().enumerate() {
+            let ht = if on_music && self.hover == code {
+                1.
+            } else {
+                0.
+            };
+            let pt = if on_music && self.pressed == code {
+                1.
+            } else {
+                0.
+            };
+            m |= spring_to(
+                &mut self.music_anim.btn_hover[i],
+                &mut self.music_anim.btn_hover_v[i],
+                ht,
+                28.,
+                0.82,
+                rm,
+                dt,
+            );
+            m |= spring_to(
+                &mut self.music_anim.btn_press[i],
+                &mut self.music_anim.btn_press_v[i],
+                pt,
+                30.,
+                0.84,
+                rm,
+                dt,
+            );
+        }
+        m |= spring_to(
+            &mut self.music_anim.lyrics_btn_t,
+            &mut self.music_anim.lyrics_btn_v,
+            if self.lyrics_on { 1. } else { 0. },
+            24.,
+            0.84,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.music_anim.vol_th_t,
+            &mut self.music_anim.vol_th_v,
+            if on_music && (self.hover == 7 || self.vol_drag) {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.84,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.music_anim.seek_th_t,
+            &mut self.music_anim.seek_th_v,
+            if on_music && self.hover == 8 { 1. } else { 0. },
+            26.,
+            0.84,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.music_anim.follow_hover,
+            &mut self.music_anim.follow_hover_v,
+            if on_music && self.hover == 9 { 1. } else { 0. },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m
+    }
+    fn advance_cal_anim(&mut self, dt: f64) -> bool {
+        let rm = self.reduced_motion;
+        let on_cal = self.expanded && self.active_tab == TAB_CAL;
+        let cur = (self.calendar.view_year, self.calendar.view_month);
+        let mut m = false;
+        if cur != self.cal_anim.view_key {
+            let old_ym = self.cal_anim.view_key.0 * 12 + self.cal_anim.view_key.1 as i32;
+            let new_ym = cur.0 * 12 + cur.1 as i32;
+            self.cal_anim.month_dir = if new_ym >= old_ym { 1. } else { -1. };
+            self.cal_anim.from_month = self.cal_anim.view_key;
+            self.cal_anim.view_key = cur;
+            self.cal_anim.month_t = if rm { 1. } else { 0. };
+            self.cal_anim.month_v = 0.;
+            self.cal_anim.day_hover.reset();
+            m = true;
+        }
+        m |= spring_to(
+            &mut self.cal_anim.month_t,
+            &mut self.cal_anim.month_v,
+            1.,
+            20.,
+            0.86,
+            rm,
+            dt,
+        );
+        let nav_codes = [5001, 5002, 5003];
+        for (i, &code) in nav_codes.iter().enumerate() {
+            m |= spring_to(
+                &mut self.cal_anim.nav_hover[i],
+                &mut self.cal_anim.nav_hover_v[i],
+                if on_cal && self.hover == code { 1. } else { 0. },
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        let col = 26.;
+        let gx = CAL_W - 24. - col * 7.;
+        let days = tasks::days_in_month(cur.0, cur.1) as i32;
+        let first = tasks::first_weekday_of_month(cur.0, cur.1) as i32;
+        let day_rect = |day: i32| -> Option<(f64, f64, f64, f64)> {
+            if !(1..=days).contains(&day) {
+                return None;
+            }
+            let cell = first + day - 1;
+            let (c, r) = ((cell % 7) as f64, (cell / 7) as f64);
+            Some((gx + c * col + col / 2. - 10., 84. + r * 22., 20., 20.))
+        };
+        if !self.expanded && self.progress < 0.01 {
+            m |= self.cal_anim.day_hover.reset();
+            m |= self.cal_anim.row_hover.reset();
+        } else {
+            let day_target = if on_cal && (5101..=5131).contains(&self.hover) {
+                let d = self.hover - 5100;
+                day_rect(d).map(|(x, y, w, h)| (d, x, y, w, h))
+            } else {
+                None
+            };
+            let day_anchor = if self.cal_anim.day_hover.last >= 1 {
+                day_rect(self.cal_anim.day_hover.last)
+            } else {
+                None
+            };
+            m |= self
+                .cal_anim
+                .day_hover
+                .advance(day_target, day_anchor, rm, dt);
+        }
+
+        // Left-pane agenda scroll, row hover, input hover, and composer buttons.
+        let (list_y, rows) = self.agenda_rows();
+        let sched_len = self.calendar.selected_schedules().len();
+        let max_scroll = sched_len.saturating_sub(rows);
+        self.cal_scroll = self.cal_scroll.min(max_scroll);
+        m |= spring_to(
+            &mut self.cal_anim.scroll_pos,
+            &mut self.cal_anim.scroll_vel,
+            self.cal_scroll as f64,
+            22.,
+            0.86,
+            rm,
+            dt,
+        );
+        let row_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
+            if idx < 0 || idx as usize >= sched_len {
+                return None;
+            }
+            let ry = list_y + (idx as f64 - self.cal_anim.scroll_pos) * AGENDA_ROW_H;
+            if ry + AGENDA_ROW_H <= list_y || ry >= CAL_H - 6. {
+                return None;
+            }
+            Some((AGENDA_X, ry, AGENDA_W, AGENDA_ROW_H - 2.))
+        };
+        if self.expanded || self.progress >= 0.01 {
+            let hovered_idx = if on_cal && (5200..5400).contains(&self.hover) {
+                Some((self.hover - 5200) % 100)
+            } else {
+                None
+            };
+            let row_target =
+                hovered_idx.and_then(|idx| row_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
+            let row_anchor = row_rect(self.cal_anim.row_hover.last);
+            m |= self
+                .cal_anim
+                .row_hover
+                .advance(row_target, row_anchor, rm, dt);
+        }
+        m |= spring_to(
+            &mut self.cal_anim.del_hover_t,
+            &mut self.cal_anim.del_hover_v,
+            if on_cal && (5300..5400).contains(&self.hover) {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        m |= spring_to(
+            &mut self.cal_anim.input_hover,
+            &mut self.cal_anim.input_hover_v,
+            if on_cal && !self.cal_editing && self.hover == 5000 {
+                1.
+            } else {
+                0.
+            },
+            26.,
+            0.86,
+            rm,
+            dt,
+        );
+        let comp_codes = [5004, 5005, 5006, 5007, 5008];
+        for (i, &code) in comp_codes.iter().enumerate() {
+            m |= spring_to(
+                &mut self.cal_anim.btn_hover[i],
+                &mut self.cal_anim.btn_hover_v[i],
+                if on_cal && self.cal_editing && self.hover == code {
+                    1.
+                } else {
+                    0.
+                },
+                26.,
+                0.86,
+                rm,
+                dt,
+            );
+        }
+        m
     }
     fn reset_quick_drag_scroll(&mut self) {
         self.quick_drag_scroll_dir = 0;
@@ -3998,6 +4361,119 @@ impl HoverBox {
             self.vh = 0.;
         }
         moving
+    }
+}
+/// Spring state for Pomodoro controls (segmented picker, phase color, stepper, Reset/Start).
+struct PomoAnim {
+    seg_pos: f64,
+    seg_vel: f64,
+    seg_hover: [f64; 3],
+    seg_hover_v: [f64; 3],
+    color_t: f64,
+    color_v: f64,
+    step_t: f64,
+    step_v: f64,
+    step_hover: [f64; 2],
+    step_hover_v: [f64; 2],
+    step_press: [f64; 2],
+    step_press_v: [f64; 2],
+    reset_hover: f64,
+    reset_hover_v: f64,
+    start_hover: f64,
+    start_hover_v: f64,
+    run_t: f64,
+    run_v: f64,
+}
+impl Default for PomoAnim {
+    fn default() -> Self {
+        Self {
+            seg_pos: 0.,
+            seg_vel: 0.,
+            seg_hover: [0.; 3],
+            seg_hover_v: [0.; 3],
+            color_t: 0.,
+            color_v: 0.,
+            step_t: 1.,
+            step_v: 0.,
+            step_hover: [0.; 2],
+            step_hover_v: [0.; 2],
+            step_press: [0.; 2],
+            step_press_v: [0.; 2],
+            reset_hover: 0.,
+            reset_hover_v: 0.,
+            start_hover: 0.,
+            start_hover_v: 0.,
+            run_t: 0.,
+            run_v: 0.,
+        }
+    }
+}
+/// Spring state for Now Playing bottom controls (transport, Lyrics toggle, speaker, sliders, Follow).
+#[derive(Default)]
+struct MusicAnim {
+    btn_hover: [f64; 5],
+    btn_hover_v: [f64; 5],
+    btn_press: [f64; 5],
+    btn_press_v: [f64; 5],
+    lyrics_btn_t: f64,
+    lyrics_btn_v: f64,
+    vol_th_t: f64,
+    vol_th_v: f64,
+    seek_th_t: f64,
+    seek_th_v: f64,
+    follow_hover: f64,
+    follow_hover_v: f64,
+}
+/// Non-overlapping directional crossfade for Calendar month transitions (`dir`: +1 next, -1 prev).
+fn cal_month_mix(t: f64, dir: f64) -> (f64, f64, f64, f64) {
+    let t = t.clamp(0., 1.);
+    let out_o = (1. - t / 0.42).clamp(0., 1.);
+    let out_dx = -dir * 22. * t;
+    let in_o = ((t - 0.24) / 0.76).clamp(0., 1.);
+    let in_dx = dir * 22. * (1. - t);
+    (out_o, out_dx, in_o, in_dx)
+}
+/// Spring state for Calendar month slide transitions, right-pane hovers, and left-pane agenda motion.
+struct CalAnim {
+    view_key: (i32, u32),
+    from_month: (i32, u32),
+    month_t: f64,
+    month_v: f64,
+    month_dir: f64,
+    nav_hover: [f64; 3],
+    nav_hover_v: [f64; 3],
+    day_hover: HoverBox,
+    scroll_pos: f64,
+    scroll_vel: f64,
+    row_hover: HoverBox,
+    del_hover_t: f64,
+    del_hover_v: f64,
+    input_hover: f64,
+    input_hover_v: f64,
+    btn_hover: [f64; 5],
+    btn_hover_v: [f64; 5],
+}
+impl CalAnim {
+    fn new(year: i32, month: u32) -> Self {
+        Self {
+            view_key: (year, month),
+            from_month: (year, month),
+            month_t: 1.,
+            month_v: 0.,
+            month_dir: 1.,
+            nav_hover: [0.; 3],
+            nav_hover_v: [0.; 3],
+            day_hover: HoverBox::default(),
+            scroll_pos: 0.,
+            scroll_vel: 0.,
+            row_hover: HoverBox::default(),
+            del_hover_t: 0.,
+            del_hover_v: 0.,
+            input_hover: 0.,
+            input_hover_v: 0.,
+            btn_hover: [0.; 5],
+            btn_hover_v: [0.; 5],
+        }
     }
 }
 unsafe fn reduced_motion() -> bool {
@@ -5082,6 +5558,7 @@ unsafe fn transport_opt(
     color: u32,
     opacity: f64,
     extra_dx: f64,
+    scale: f64,
 ) {
     if opacity <= 0. {
         return;
@@ -5089,33 +5566,40 @@ unsafe fn transport_opt(
     let (dx, dy) = s.offset();
     let (cx, cy) = (cx + dx + extra_dx, cy + dy);
     let color = fade(color, opacity);
+    let sc = scale.clamp(0.75, 1.25);
+    let p = |x: f64, y: f64| (cx + x * sc, cy + y * sc);
     GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     match index {
         0 => {
-            r.polygon([(cx, cy - 6.5), (cx, cy + 6.5), (cx - 10., cy)], color);
-            r.polygon(
-                [(cx + 10., cy - 6.5), (cx + 10., cy + 6.5), (cx, cy)],
-                color,
-            );
+            r.polygon([p(0., -6.5), p(0., 6.5), p(-10., 0.)], color);
+            r.polygon([p(10., -6.5), p(10., 6.5), p(0., 0.)], color);
         }
         1 => {
             if playing {
-                r.round(cx - 6., cy - 8., 4., 16., 1.2, color);
-                r.round(cx + 2., cy - 8., 4., 16., 1.2, color);
-            } else {
-                r.polygon(
-                    [(cx - 5., cy - 8.5), (cx - 5., cy + 8.5), (cx + 9., cy)],
+                r.round(
+                    cx - 6. * sc,
+                    cy - 8. * sc,
+                    4. * sc,
+                    16. * sc,
+                    1.2 * sc,
                     color,
                 );
+                r.round(
+                    cx + 2. * sc,
+                    cy - 8. * sc,
+                    4. * sc,
+                    16. * sc,
+                    1.2 * sc,
+                    color,
+                );
+            } else {
+                r.polygon([p(-5., -8.5), p(-5., 8.5), p(9., 0.)], color);
             }
         }
         2 => {
-            r.polygon(
-                [(cx - 10., cy - 6.5), (cx - 10., cy + 6.5), (cx, cy)],
-                color,
-            );
-            r.polygon([(cx, cy - 6.5), (cx, cy + 6.5), (cx + 10., cy)], color);
+            r.polygon([p(-10., -6.5), p(-10., 6.5), p(0., 0.)], color);
+            r.polygon([p(0., -6.5), p(0., 6.5), p(10., 0.)], color);
         }
         _ => {}
     }
@@ -5539,7 +6023,8 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
     let pos = s.play_pos.clamp(0., dur.max(0.));
     let frac = if dur > 0. { pos / dur } else { 0. };
     let bar_w = MEDIA_R - MEDIA_X;
-    let bar_h = if s.hover == 8 { 6. } else { 4. };
+    let seek_t = s.music_anim.seek_th_t.clamp(0., 1.);
+    let bar_h = 4. + 2. * seek_t;
     pill_opt(
         s,
         MEDIA_X,
@@ -5557,11 +6042,7 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
             seek_y - bar_h / 2.,
             (bar_w * frac).max(bar_h),
             bar_h,
-            if s.hover == 8 {
-                WHITE
-            } else {
-                rgb(230, 230, 234)
-            },
+            blend_color(rgb(230, 230, 234), WHITE, seek_t),
             o,
             dx,
         );
@@ -5602,90 +6083,76 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
     );
 
     for (index, &cx) in TRANSPORT_X.iter().enumerate() {
-        let is_hover = s.hover == index as i32;
-        let is_pressed = s.pressed == index as i32;
-        if is_hover || is_pressed {
-            pill_opt(
-                s,
-                cx - 20.,
-                cy - 20.,
-                40.,
-                40.,
-                if is_pressed {
-                    rgb(48, 48, 52)
-                } else {
-                    rgb(30, 30, 32)
-                },
-                o,
-                dx,
-            );
+        let h = s.music_anim.btn_hover[index].clamp(0., 1.);
+        let p = s.music_anim.btn_press[index].clamp(0., 1.);
+        let bg_a = (0.12 * h + 0.10 * p).min(0.24) * o;
+        if bg_a > 0.001 {
+            pill_alpha_opt(s, cx - 20., cy - 20., 40., 40., WHITE, bg_a, dx);
         }
-        transport_opt(s, cx, cy, index, s.media.playing, WHITE, o, dx);
+        let scale = 1. + 0.06 * h - 0.12 * p;
+        transport_opt(s, cx, cy, index, s.media.playing, WHITE, o, dx, scale);
     }
 
-    // Lyrics toggle: a white disc with a dark glyph when on, as in Apple Music.
-    let hot = s.hover == 5 || s.pressed == 5;
+    // Lyrics toggle: a white disc that morphs in when on, with smooth hover alpha and icon lift.
+    let lyr_h = s.music_anim.btn_hover[3].clamp(0., 1.);
+    let lyr_p = s.music_anim.btn_press[3].clamp(0., 1.);
+    let lyr_on = s.music_anim.lyrics_btn_t.clamp(0., 1.);
     let available = matches!(s.lyrics, lyrics::Status::Synced(_))
         || matches!(&s.lyrics, lyrics::Status::Plain(lines) if !lines.is_empty());
-    let glyph = if s.lyrics_on {
-        pill_opt(
+    let off_hover_a = (0.12 * lyr_h + 0.08 * lyr_p) * (1. - lyr_on) * o;
+    if off_hover_a > 0.001 {
+        pill_alpha_opt(
             s,
             LYRICS_BTN_X - 15.,
             cy - 15.,
             30.,
             30.,
-            if hot { rgb(214, 214, 218) } else { WHITE },
-            o,
+            WHITE,
+            off_hover_a,
             dx,
         );
-        rgb(0, 0, 0)
-    } else {
-        if hot {
-            pill_opt(
-                s,
-                LYRICS_BTN_X - 15.,
-                cy - 15.,
-                30.,
-                30.,
-                rgb(30, 30, 32),
-                o,
-                dx,
-            );
-        }
-        if hot {
-            WHITE
-        } else if available {
-            SECONDARY
-        } else {
-            TERTIARY
-        }
-    };
-    icon_opt(s, 9, LYRICS_BTN_X - 9., cy - 9., glyph, o, dx);
+    }
+    if lyr_on > 0.001 {
+        let disc = 24. + 6. * lyr_on;
+        let disc_col = blend_color(WHITE, rgb(214, 214, 218), lyr_h.max(lyr_p));
+        pill_alpha_opt(
+            s,
+            LYRICS_BTN_X - disc / 2.,
+            cy - disc / 2.,
+            disc,
+            disc,
+            disc_col,
+            lyr_on * o,
+            dx,
+        );
+    }
+    let off_glyph = blend_color(
+        if available { SECONDARY } else { TERTIARY },
+        WHITE,
+        lyr_h.max(lyr_p),
+    );
+    let glyph = blend_color(off_glyph, rgb(0, 0, 0), lyr_on);
+    let lyr_lift = lyr_h * (1. - lyr_on);
+    icon_opt(s, 9, LYRICS_BTN_X - 9., cy - 9. - lyr_lift, glyph, o, dx);
 
     if s.vol_level >= 0. {
-        if s.hover == 6 || s.pressed == 6 {
-            pill_opt(
-                s,
-                SPEAKER_X - 14.,
-                cy - 14.,
-                28.,
-                28.,
-                rgb(30, 30, 32),
-                o,
-                dx,
-            );
+        let spk_h = s.music_anim.btn_hover[4].clamp(0., 1.);
+        let spk_p = s.music_anim.btn_press[4].clamp(0., 1.);
+        let spk_a = (0.12 * spk_h + 0.08 * spk_p).min(0.22) * o;
+        if spk_a > 0.001 {
+            pill_alpha_opt(s, SPEAKER_X - 14., cy - 14., 28., 28., WHITE, spk_a, dx);
         }
         icon_opt(
             s,
             8,
             SPEAKER_X - 9.,
-            cy - 9.,
-            if s.hover == 6 { WHITE } else { SECONDARY },
+            cy - 9. - spk_h,
+            blend_color(SECONDARY, WHITE, spk_h.max(spk_p)),
             o,
             dx,
         );
-        let active = s.hover == 7 || s.vol_drag;
-        let th = if active { 6. } else { 4. };
+        let vol_t = s.music_anim.vol_th_t.clamp(0., 1.);
+        let th = 4. + 2. * vol_t;
         let level = if s.vol_muted { 0. } else { s.vol_level as f64 };
         pill_opt(
             s,
@@ -5704,7 +6171,7 @@ unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u32) {
                 cy - th / 2.,
                 ((VOL_X1 - VOL_X0) * level).max(th),
                 th,
-                if active { WHITE } else { rgb(230, 230, 234) },
+                blend_color(rgb(230, 230, 234), WHITE, vol_t),
                 o,
                 dx,
             );
@@ -5859,12 +6326,12 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
     SelectClipRgn(dc, null_mut());
     if s.lyric_follow_t > 0.01 {
         let (fx, fy, fw, fh) = s.lyric_follow_rect();
-        let bg = if s.hover == 9 {
-            rgb(58, 58, 62)
-        } else {
-            rgb(40, 40, 44)
-        };
-        pill_opt(s, fx, fy, fw, fh, bg, o * s.lyric_follow_t * 0.92, dx);
+        let bg = blend_color(
+            rgb(40, 40, 44),
+            rgb(58, 58, 62),
+            s.music_anim.follow_hover.clamp(0., 1.),
+        );
+        pill_alpha_opt(s, fx, fy, fw, fh, bg, o * s.lyric_follow_t * 0.92, dx);
         text_opt(
             dc,
             s,
@@ -5879,6 +6346,67 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
             o * s.lyric_follow_t,
             dx,
         );
+    }
+}
+unsafe fn draw_calendar_month_grid(
+    dc: Handle,
+    s: &State,
+    now: &Time,
+    year: i32,
+    month: u32,
+    gx: f64,
+    col: f64,
+    dx: f64,
+    o: f64,
+) {
+    if o <= 0.005 {
+        return;
+    }
+    let days = tasks::days_in_month(year, month) as i32;
+    let first = tasks::first_weekday_of_month(year, month) as i32;
+    for day in 1..=days {
+        let cell = first + day - 1;
+        let (c, r) = ((cell % 7) as f64, (cell / 7) as f64);
+        let (x, y) = (gx + c * col, 84. + r * 22.);
+        let is_today =
+            day == now.day as i32 && month == now.month as u32 && year == now.year as i32;
+        let is_selected = day == s.calendar.selected_day as i32
+            && month == s.calendar.selected_month
+            && year == s.calendar.selected_year;
+        let has_event = s.calendar.month_has_schedule(year, month, day as u32);
+
+        if is_today {
+            pill_alpha_opt(s, x + col / 2. - 10., y, 20., 20., RED, o, dx);
+        } else if is_selected {
+            pill_alpha_opt(s, x + col / 2. - 10., y, 20., 20., rgb(54, 54, 62), o, dx);
+        }
+
+        let text_color = if is_today || is_selected {
+            WHITE
+        } else if c >= 5. {
+            TERTIARY
+        } else {
+            SECONDARY
+        };
+        text_opt(
+            dc,
+            s,
+            if is_today || is_selected { 3 } else { 2 },
+            &day.to_string(),
+            text_color,
+            x,
+            y,
+            col,
+            20.,
+            true,
+            o,
+            dx,
+        );
+
+        if has_event {
+            let dot_color = if is_today { WHITE } else { SECONDARY };
+            pill_alpha_opt(s, x + col / 2. - 1.5, y + 16., 3., 3., dot_color, o, dx);
+        }
     }
 }
 // Interactive Calendar: Selected day & schedule CRUD on left, interactive month grid & navigation on right.
@@ -5952,16 +6480,16 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
 
     // The field: "Add an event" until clicked, then the title being typed.
     let (fx, fy, fw, fh) = (AGENDA_X, AGENDA_FIELD_Y, AGENDA_W, AGENDA_FIELD_H);
-    let bg = if s.hover == 5000 && !s.cal_editing {
-        rgb(36, 36, 38)
-    } else {
-        rgb(28, 28, 30)
-    };
+    let bg = blend_color(
+        rgb(28, 28, 30),
+        rgb(38, 38, 42),
+        s.cal_anim.input_hover.clamp(0., 1.),
+    );
     round_opt(s, fx, fy, fw, fh, 10., bg, o, dx);
     if c > 0.001 {
         // The focus ring fades in as the composer opens.
-        round_opt(s, fx, fy, fw, fh, 10., BLUE, o * c, dx);
-        round_opt(
+        round_alpha_opt(s, fx, fy, fw, fh, 10., BLUE, o * c, dx);
+        round_alpha_opt(
             s,
             fx + 1.5,
             fy + 1.5,
@@ -6004,13 +6532,16 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
     if oc > 0.005 {
         let ty = AGENDA_TIME_Y - (1. - c) * 30.;
         text_opt(dc, s, 3, "Time", TERTIARY, fx, ty, 36., 24., false, oc, dx);
-        for (code, x, label) in [(5004, fx + 38., "\u{2212}"), (5005, fx + 118., "+")] {
-            let bg = if s.hover == code {
-                rgb(52, 52, 56)
-            } else {
-                rgb(36, 36, 40)
-            };
-            pill_opt(s, x, ty, 26., 24., bg, oc, dx);
+        for (bi, (x, label)) in [(fx + 38., "\u{2212}"), (fx + 118., "+")]
+            .into_iter()
+            .enumerate()
+        {
+            let bg = blend_color(
+                rgb(36, 36, 40),
+                rgb(54, 54, 58),
+                s.cal_anim.btn_hover[bi].clamp(0., 1.),
+            );
+            pill_alpha_opt(s, x, ty, 26., 24., bg, oc, dx);
             text_opt(dc, s, 1, label, WHITE, x, ty - 1., 26., 24., true, oc, dx);
         }
         let time_label = s
@@ -6032,15 +6563,18 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
             dx,
         );
         let all_day = s.cal_time.is_none();
+        let all_day_h = s.cal_anim.btn_hover[2].clamp(0., 1.);
         let chip_bg = if all_day {
             rgb(64, 64, 70)
-        } else if s.hover == 5006 {
-            rgb(44, 44, 48)
         } else {
-            rgb(28, 28, 32)
+            blend_color(rgb(28, 28, 32), rgb(46, 46, 50), all_day_h)
         };
-        pill_opt(s, fx + 150., ty, 46., 24., chip_bg, oc, dx);
-        let chip_fg = if all_day { WHITE } else { SECONDARY };
+        pill_alpha_opt(s, fx + 150., ty, 46., 24., chip_bg, oc, dx);
+        let chip_fg = if all_day {
+            WHITE
+        } else {
+            blend_color(SECONDARY, WHITE, all_day_h * 0.85)
+        };
         text_opt(
             dc,
             s,
@@ -6057,22 +6591,24 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
 
         let by = AGENDA_BTN_Y - (1. - c) * 30.;
-        let cancel_bg = if s.hover == 5007 {
-            rgb(52, 52, 56)
-        } else {
-            rgb(36, 36, 40)
-        };
-        pill_opt(s, fx, by, 94., 26., cancel_bg, oc, dx);
+        let cancel_bg = blend_color(
+            rgb(36, 36, 40),
+            rgb(54, 54, 58),
+            s.cal_anim.btn_hover[3].clamp(0., 1.),
+        );
+        pill_alpha_opt(s, fx, by, 94., 26., cancel_bg, oc, dx);
         text_opt(dc, s, 1, "Cancel", WHITE, fx, by, 94., 26., true, oc, dx);
         let can_save = !tasks::split_leading_time(&s.cal_input).2.trim().is_empty();
         let save_bg = if !can_save {
             rgb(40, 40, 44)
-        } else if s.hover == 5008 {
-            rgb(232, 232, 237)
         } else {
-            WHITE
+            blend_color(
+                WHITE,
+                rgb(228, 228, 234),
+                s.cal_anim.btn_hover[4].clamp(0., 1.),
+            )
         };
-        pill_opt(s, fx + 102., by, 94., 26., save_bg, oc, dx);
+        pill_alpha_opt(s, fx + 102., by, 94., 26., save_bg, oc, dx);
         let save_label = if s.cal_editing_id.is_some() {
             "Save"
         } else {
@@ -6135,31 +6671,71 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
             );
         }
     } else {
-        for (i, item) in schedules.iter().skip(s.cal_scroll).take(5).enumerate() {
-            let idx = s.cal_scroll + i;
-            let appear = ((p - i as f64 * 0.12) / 0.55).clamp(0., 1.);
-            let ry = list_y + i as f64 * AGENDA_ROW_H + (1. - appear) * 6.;
-            let fits = if i < 2 { 1. } else { 1. - c };
-            let or = o * appear * fits;
-            if or < 0.01 || ry + AGENDA_ROW_H > CAL_H - 6. {
+        let (ox, oy) = s.offset();
+        let clip_top = list_y - 2.;
+        let clip_bot = CAL_H - 6.;
+        let r_ref = s.renderer.as_ref().unwrap();
+        IntersectClipRect(
+            dc,
+            s.px(fx - 2. + dx + ox),
+            s.px(clip_top + oy),
+            s.px(fx + fw + 2. + dx + ox),
+            s.px(clip_bot + oy),
+        );
+        r_ref.set_clip(
+            fx - 2. + dx + ox,
+            clip_top + oy,
+            fw + 4.,
+            (clip_bot - clip_top).max(0.),
+        );
+        if s.cal_anim.row_hover.a > 0.001 && s.cal_anim.row_hover.w > 0. {
+            round_alpha_opt(
+                s,
+                s.cal_anim.row_hover.x,
+                s.cal_anim.row_hover.y,
+                s.cal_anim.row_hover.w,
+                s.cal_anim.row_hover.h,
+                8.,
+                WHITE,
+                0.09 * s.cal_anim.row_hover.a.clamp(0., 1.) * o,
+                dx,
+            );
+        }
+        let sp = s.cal_anim.scroll_pos;
+        let first_idx = (sp.floor() as isize - 1).max(0) as usize;
+        let last_idx = ((sp.ceil() as usize) + rows + 1).min(schedules.len());
+        let vis_bot = list_y + rows as f64 * AGENDA_ROW_H;
+        for idx in first_idx..last_idx {
+            let item = &schedules[idx];
+            let slot = idx as f64 - sp;
+            let appear = ((p - slot.max(0.) * 0.12) / 0.55).clamp(0., 1.);
+            let ry = list_y + slot * AGENDA_ROW_H + (1. - appear) * 6.;
+            let top_fade =
+                ((ry - (list_y - AGENDA_ROW_H * 0.5)) / (AGENDA_ROW_H * 0.5)).clamp(0., 1.);
+            let bot_fade = ((vis_bot - ry) / AGENDA_ROW_H).clamp(0., 1.);
+            let or = o * appear * top_fade * bot_fade;
+            if or < 0.01 || ry + AGENDA_ROW_H <= clip_top || ry >= clip_bot {
                 continue;
             }
-            let row_hover = s.hover == 5200 + idx as i32;
-            let del_hover = s.hover == 5300 + idx as i32;
             let editing_this = s.cal_editing_id == Some(item.id);
-            if row_hover || del_hover || editing_this {
-                round_opt(
+            if editing_this {
+                round_alpha_opt(
                     s,
                     fx,
                     ry,
                     fw,
                     AGENDA_ROW_H - 2.,
                     8.,
-                    rgb(34, 34, 38),
+                    rgb(38, 38, 44),
                     or,
                     dx,
                 );
             }
+            let row_close_a = if s.cal_anim.row_hover.last == idx as i32 {
+                s.cal_anim.row_hover.a.clamp(0., 1.)
+            } else {
+                0.
+            };
             let time = if item.start_time.is_empty() {
                 "All day"
             } else {
@@ -6179,7 +6755,7 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 or,
                 dx,
             );
-            let title_w = if row_hover || del_hover {
+            let title_w = if row_close_a > 0.05 {
                 fw - 84.
             } else {
                 fw - 64.
@@ -6198,10 +6774,19 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 or,
                 dx,
             );
-            if row_hover || del_hover {
-                draw_close_button_opt(s, fx + fw - 12., ry + 13., del_hover, or, dx);
+            if row_close_a > 0.01 {
+                draw_close_button_t(
+                    s,
+                    fx + fw - 12.,
+                    ry + 13.,
+                    s.cal_anim.del_hover_t.clamp(0., 1.),
+                    or * row_close_a,
+                    dx,
+                );
             }
         }
+        r_ref.reset_clip();
+        SelectClipRgn(dc, null_mut());
         let hidden = schedules.len().saturating_sub(s.cal_scroll + rows);
         // Shown once the composer has settled, so it never sits on top of a sliding row.
         if hidden > 0 && (c < 0.02 || c > 0.98) {
@@ -6215,22 +6800,67 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
     round_opt(s, 222., 42., 1., 206., 0.5, rgb(40, 40, 44), o, dx);
 
     // 2. Right pane: Month Grid & Navigation (x: 230. .. 420.)
-    // Header navigation (y: 40. .. 62.)
-    let vm = (s.calendar.view_month as usize).clamp(1, 12);
-    let m_label = format!("{} {}", months[vm - 1], s.calendar.view_year);
-    text_opt(dc, s, 0, &m_label, WHITE, 258., 40., 132., 22., true, o, dx);
+    let (ox, oy) = s.offset();
+    let r_ref = s.renderer.as_ref().unwrap();
+    let (out_o, out_dx, in_o, in_dx) = cal_month_mix(s.cal_anim.month_t, s.cal_anim.month_dir);
 
-    let prev_hover = s.hover == 5001;
-    if prev_hover {
-        round_opt(s, 232., 40., 22., 22., 5., rgb(44, 44, 48), o, dx);
+    // Header navigation (y: 40. .. 62.) — clipped month label transitions directionally.
+    IntersectClipRect(
+        dc,
+        s.px(256. + dx + ox),
+        s.px(38. + oy),
+        s.px(392. + dx + ox),
+        s.px(64. + oy),
+    );
+    if out_o > 0.005 && s.cal_anim.from_month != (s.calendar.view_year, s.calendar.view_month) {
+        let (fy, fm) = s.cal_anim.from_month;
+        let old_label = format!("{} {}", months[(fm as usize).clamp(1, 12) - 1], fy);
+        text_opt(
+            dc,
+            s,
+            0,
+            &old_label,
+            WHITE,
+            258.,
+            40.,
+            132.,
+            22.,
+            true,
+            o * out_o,
+            dx + out_dx,
+        );
+    }
+    if in_o > 0.005 {
+        let vm = (s.calendar.view_month as usize).clamp(1, 12);
+        let m_label = format!("{} {}", months[vm - 1], s.calendar.view_year);
+        text_opt(
+            dc,
+            s,
+            0,
+            &m_label,
+            WHITE,
+            258.,
+            40.,
+            132.,
+            22.,
+            true,
+            o * in_o,
+            dx + in_dx,
+        );
+    }
+    SelectClipRgn(dc, null_mut());
+
+    let prev_h = s.cal_anim.nav_hover[0].clamp(0., 1.);
+    if prev_h > 0.005 {
+        round_alpha_opt(s, 232., 40., 22., 22., 5., WHITE, 0.13 * prev_h * o, dx);
     }
     text_opt(
         dc,
         s,
         0,
         "‹",
-        if prev_hover { WHITE } else { SECONDARY },
-        232.,
+        blend_color(SECONDARY, WHITE, prev_h),
+        232. - prev_h,
         38.,
         22.,
         22.,
@@ -6239,17 +6869,17 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
         dx,
     );
 
-    let next_hover = s.hover == 5002;
-    if next_hover {
-        round_opt(s, 394., 40., 22., 22., 5., rgb(44, 44, 48), o, dx);
+    let next_h = s.cal_anim.nav_hover[1].clamp(0., 1.);
+    if next_h > 0.005 {
+        round_alpha_opt(s, 394., 40., 22., 22., 5., WHITE, 0.13 * next_h * o, dx);
     }
     text_opt(
         dc,
         s,
         0,
         "›",
-        if next_hover { WHITE } else { SECONDARY },
-        394.,
+        blend_color(SECONDARY, WHITE, next_h),
+        394. + next_h,
         38.,
         22.,
         22.,
@@ -6278,74 +6908,66 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
     }
 
-    // Days grid (y: 84. .. 218.)
-    let days = tasks::days_in_month(s.calendar.view_year, s.calendar.view_month) as i32;
-    let first = tasks::first_weekday_of_month(s.calendar.view_year, s.calendar.view_month) as i32;
-    for day in 1..=days {
-        let cell = first + day - 1;
-        let (c, r) = ((cell % 7) as f64, (cell / 7) as f64);
-        let (x, y) = (gx + c * col, 84. + r * 22.);
-        let is_today = day == now.day as i32
-            && s.calendar.view_month == now.month as u32
-            && s.calendar.view_year == now.year as i32;
-        let is_selected = day == s.calendar.selected_day as i32
-            && s.calendar.view_month == s.calendar.selected_month
-            && s.calendar.view_year == s.calendar.selected_year;
-        let has_event =
-            s.calendar
-                .month_has_schedule(s.calendar.view_year, s.calendar.view_month, day as u32);
-        let is_cell_hover = s.hover == 5100 + day;
-
-        if is_today {
-            pill_opt(s, x + col / 2. - 10., y, 20., 20., RED, o, dx);
-        } else if is_selected {
-            pill_opt(s, x + col / 2. - 10., y, 20., 20., rgb(54, 54, 62), o, dx);
-        } else if is_cell_hover {
-            pill_opt(s, x + col / 2. - 10., y, 20., 20., rgb(34, 34, 38), o, dx);
-        }
-
-        let text_color = if is_today || is_selected {
-            WHITE
-        } else if c >= 5. {
-            TERTIARY
-        } else {
-            SECONDARY
-        };
-        text_opt(
+    // Days grid (y: 84. .. 218.) — dual-clipped GDI + GDI+ directional month transition.
+    IntersectClipRect(
+        dc,
+        s.px(226. + dx + ox),
+        s.px(80. + oy),
+        s.px(CAL_W - 14. + dx + ox),
+        s.px(222. + oy),
+    );
+    r_ref.set_clip(226. + dx + ox, 80. + oy, CAL_W - 14. - 226., 222. - 80.);
+    if s.cal_anim.day_hover.a > 0.001 && in_o > 0.005 {
+        pill_alpha_opt(
+            s,
+            s.cal_anim.day_hover.x,
+            s.cal_anim.day_hover.y,
+            20.,
+            20.,
+            WHITE,
+            0.13 * s.cal_anim.day_hover.a.clamp(0., 1.) * o * in_o,
+            dx + in_dx,
+        );
+    }
+    if out_o > 0.005 && s.cal_anim.from_month != (s.calendar.view_year, s.calendar.view_month) {
+        draw_calendar_month_grid(
             dc,
             s,
-            if is_today || is_selected { 3 } else { 2 },
-            &day.to_string(),
-            text_color,
-            x,
-            y,
+            &now,
+            s.cal_anim.from_month.0,
+            s.cal_anim.from_month.1,
+            gx,
             col,
-            20.,
-            true,
-            o,
-            dx,
+            dx + out_dx,
+            o * out_o,
         );
-
-        if has_event {
-            let dot_color = if is_today { WHITE } else { SECONDARY };
-            pill_opt(s, x + col / 2. - 1.5, y + 16., 3., 3., dot_color, o, dx);
-        }
     }
+    if in_o > 0.005 {
+        draw_calendar_month_grid(
+            dc,
+            s,
+            &now,
+            s.calendar.view_year,
+            s.calendar.view_month,
+            gx,
+            col,
+            dx + in_dx,
+            o * in_o,
+        );
+    }
+    r_ref.reset_clip();
+    SelectClipRgn(dc, null_mut());
 
     // "Today" button below calendar grid (y: 224. .. 246.)
-    let is_today_btn_hover = s.hover == 5003;
-    let today_btn_bg = if is_today_btn_hover {
-        rgb(44, 44, 48)
-    } else {
-        rgb(28, 28, 32)
-    };
+    let today_h = s.cal_anim.nav_hover[2].clamp(0., 1.);
+    let today_btn_bg = blend_color(rgb(28, 28, 32), rgb(48, 48, 54), today_h);
     pill_opt(s, 350., 224., 66., 22., today_btn_bg, o, dx);
     text_opt(
         dc,
         s,
         3,
         "Today",
-        if is_today_btn_hover { WHITE } else { SECONDARY },
+        blend_color(SECONDARY, WHITE, today_h),
         350.,
         224.,
         66.,
@@ -8325,7 +8947,7 @@ unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
 unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let now = std::time::Instant::now();
     let p = &s.pomo;
-    let color = phase_color(p.phase);
+    let color = blend_color(ORANGE, GREEN, s.pomo_anim.color_t.clamp(0., 1.));
     let (cx, cy, r, w) = (96., 114., 58., 6.);
     ring_opt(s, cx, cy, r, w, 0., 360., rgb(44, 44, 46), o, dx);
     let frac = p.fraction(now);
@@ -8377,20 +8999,25 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
 
     let sw = 224. / 3.;
     round_opt(s, 192., 46., 224., 28., 8., rgb(28, 28, 30), o, dx);
-    for (i, phase) in tasks::Phase::ALL.iter().enumerate() {
-        let x = 192. + i as f64 * sw;
-        let selected = p.phase == *phase;
-        if selected {
-            round_opt(s, x + 2., 48., sw - 4., 24., 6., rgb(62, 62, 66), o, dx);
-        } else if s.hover == 4000 + i as i32 {
-            round_opt(s, x + 2., 48., sw - 4., 24., 6., rgb(38, 38, 40), o, dx);
+    for i in 0..3 {
+        let h = s.pomo_anim.seg_hover[i].clamp(0., 1.);
+        if h > 0.005 {
+            let x = 192. + i as f64 * sw;
+            round_alpha_opt(s, x + 2., 48., sw - 4., 24., 6., WHITE, 0.09 * h * o, dx);
         }
+    }
+    let seg_x = 192. + s.pomo_anim.seg_pos.clamp(0., 2.) * sw;
+    round_opt(s, seg_x + 2., 48., sw - 4., 24., 6., rgb(62, 62, 66), o, dx);
+    for (i, label) in ["Focus", "Short", "Long"].iter().enumerate() {
+        let x = 192. + i as f64 * sw;
+        let prox = (1. - (s.pomo_anim.seg_pos - i as f64).abs()).clamp(0., 1.);
+        let lit = prox.max(s.pomo_anim.seg_hover[i].clamp(0., 1.) * 0.8);
         text_opt(
             dc,
             s,
             2,
-            ["Focus", "Short", "Long"][i],
-            if selected { WHITE } else { SECONDARY },
+            label,
+            blend_color(SECONDARY, WHITE, lit),
             x,
             46.,
             sw,
@@ -8432,11 +9059,17 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     text_opt(
         dc, s, 2, &status, TERTIARY, 192., 104., 224., 18., false, o, dx,
     );
-    // Between sessions, an iOS-style stepper sets the selected phase's length.
-    if !p.active() {
+    // Between sessions, an iOS-style stepper fades/slides smoothly out on Start and back on Reset.
+    let step_t = s.pomo_anim.step_t.clamp(0., 1.);
+    if step_t > 0.005 {
+        let so = o * step_t;
         let (can_less, can_more) = p.can_adjust();
-        let (sx, sy, half) = (POMO_STEP_X, POMO_STEP_Y, POMO_STEP_W / 2.);
-        round_opt(
+        let (sx, sy, half) = (
+            POMO_STEP_X,
+            POMO_STEP_Y + (1. - step_t) * 6.,
+            POMO_STEP_W / 2.,
+        );
+        round_alpha_opt(
             s,
             sx,
             sy,
@@ -8444,37 +9077,35 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
             POMO_STEP_H,
             8.,
             rgb(28, 28, 30),
-            o,
+            so,
             dx,
         );
         for (i, enabled) in [can_less, can_more].into_iter().enumerate() {
             let hx = sx + i as f64 * half;
-            let (hot, pressed) = (s.hover == 4020 + i as i32, s.pressed == 4020 + i as i32);
-            if enabled && (hot || pressed) {
-                round_opt(
+            let sh = s.pomo_anim.step_hover[i].clamp(0., 1.);
+            let sp = s.pomo_anim.step_press[i].clamp(0., 1.);
+            let ha = (0.10 * sh + 0.12 * sp).min(0.24) * so;
+            if enabled && ha > 0.001 {
+                round_alpha_opt(
                     s,
                     hx + 2.,
                     sy + 2.,
                     half - 4.,
                     POMO_STEP_H - 4.,
                     6.,
-                    if pressed {
-                        rgb(58, 58, 62)
-                    } else {
-                        rgb(44, 44, 46)
-                    },
-                    o,
+                    WHITE,
+                    ha,
                     dx,
                 );
             }
             let color = if enabled { WHITE } else { TERTIARY };
             let (gx, gy) = (hx + half / 2., sy + POMO_STEP_H / 2.);
-            round_opt(s, gx - 5., gy - 0.8, 10., 1.6, 0.8, color, o, dx);
+            round_alpha_opt(s, gx - 5., gy - 0.8, 10., 1.6, 0.8, color, so, dx);
             if i == 1 {
-                round_opt(s, gx - 0.8, gy - 5., 1.6, 10., 0.8, color, o, dx);
+                round_alpha_opt(s, gx - 0.8, gy - 5., 1.6, 10., 0.8, color, so, dx);
             }
         }
-        round_opt(
+        round_alpha_opt(
             s,
             sx + half - 0.5,
             sy + 5.,
@@ -8482,26 +9113,17 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
             POMO_STEP_H - 10.,
             0.,
             rgb(58, 58, 62),
-            o,
+            so,
             dx,
         );
     }
 
-    let reset_hot = s.hover == 4010 || s.pressed == 4010;
-    pill_opt(
-        s,
-        192.,
-        136.,
-        104.,
-        36.,
-        if reset_hot {
-            rgb(62, 62, 64)
-        } else {
-            rgb(48, 48, 50)
-        },
-        o,
-        dx,
+    let reset_bg = blend_color(
+        rgb(48, 48, 50),
+        rgb(66, 66, 70),
+        s.pomo_anim.reset_hover.clamp(0., 1.),
     );
+    pill_opt(s, 192., 136., 104., 36., reset_bg, o, dx);
     text_opt(
         dc,
         s,
@@ -8516,27 +9138,18 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         o,
         dx,
     );
-    let start_hot = s.hover == 4011 || s.pressed == 4011;
-    let (bg, fg, label) = if p.running {
-        (
-            if start_hot {
-                rgb(86, 56, 8)
-            } else {
-                rgb(70, 44, 4)
-            },
-            ORANGE,
-            "Pause",
-        )
+    let run_t = s.pomo_anim.run_t.clamp(0., 1.);
+    let start_h = s.pomo_anim.start_hover.clamp(0., 1.);
+    let green_bg = blend_color(rgb(16, 58, 28), rgb(26, 80, 42), start_h);
+    let orange_bg = blend_color(rgb(70, 44, 4), rgb(90, 60, 10), start_h);
+    let bg = blend_color(green_bg, orange_bg, run_t);
+    let fg = blend_color(GREEN, ORANGE, run_t);
+    let label = if p.running {
+        "Pause"
+    } else if p.active() {
+        "Resume"
     } else {
-        (
-            if start_hot {
-                rgb(24, 74, 38)
-            } else {
-                rgb(16, 58, 28)
-            },
-            GREEN,
-            if p.active() { "Resume" } else { "Start" },
-        )
+        "Start"
     };
     pill_opt(s, 312., 136., 104., 36., bg, o, dx);
     text_opt(dc, s, 1, label, fg, 312., 136., 104., 36., true, o, dx);
@@ -9676,6 +10289,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let motion = s.smoke
                     || resized
                     || settings_sw_moving
+                    || s.ui_animating
                     || s.tab_t != prev_tab
                     || s.lyrics_t != prev_lt
                     || s.is_dragging
@@ -12160,6 +12774,10 @@ mod tests {
             agenda_key: (0, 0, 0),
             cal_scroll: 0,
             pomo: tasks::Pomodoro::new(),
+            pomo_anim: PomoAnim::default(),
+            music_anim: MusicAnim::default(),
+            cal_anim: CalAnim::new(2026, 11),
+            ui_animating: false,
             timer_t: 0.,
             timer_vel: 0.,
             alert_until: None,
