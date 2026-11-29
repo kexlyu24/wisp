@@ -21,7 +21,7 @@ pub enum Status {
     Busy,
     Synced(Vec<Line>),
     /// LRCLIB only has unsynced text for this track.
-    Plain,
+    Plain(Vec<String>),
     Instrumental,
     NotFound,
     Failed,
@@ -138,7 +138,7 @@ pub fn start() -> (Sender<Request>, Receiver<Reply>) {
 fn fetch(client: &HttpClient, req: &Request) -> Status {
     let status = lrclib(client, req);
     match status {
-        Status::NotFound | Status::Plain | Status::Failed => netease(client, req).unwrap_or(status),
+        Status::NotFound | Status::Plain(_) | Status::Failed => netease(client, req).unwrap_or(status),
         _ => status,
     }
 }
@@ -215,19 +215,26 @@ fn lrclib_urls(req: &Request) -> Vec<String> {
 fn lrclib(client: &HttpClient, req: &Request) -> Status {
     let urls = lrclib_urls(req);
 
-    let (mut plain, mut unreachable) = (false, 0);
+    let (mut plain, mut unreachable): (Option<Vec<String>>, usize) = (None, 0);
     for url in urls {
         match classify(http_get(client, &url)) {
             Some(status @ (Status::Synced(_) | Status::Instrumental)) => return status,
-            Some(Status::Plain) => plain = true,
+            Some(Status::Plain(lines)) if plain.is_none() && !lines.is_empty() => {
+                plain = Some(lines);
+            }
             Some(_) => {}
             // Twice busy means the whole API is overloaded; looser searches would be busy too.
-            None if unreachable == 1 => return if plain { Status::Plain } else { Status::Failed },
+            None if unreachable == 1 => {
+                return match plain {
+                    Some(lines) => Status::Plain(lines),
+                    None => Status::Failed,
+                };
+            }
             None => unreachable += 1,
         }
     }
-    if plain {
-        Status::Plain
+    if let Some(lines) = plain {
+        Status::Plain(lines)
     } else if unreachable > 0 {
         Status::Failed
     } else {
@@ -885,7 +892,17 @@ fn encode_cache(status: &Status, now: u64) -> Option<String> {
             }
             out
         }
-        Status::Plain => "#plain\n".into(),
+        Status::Plain(lines) => {
+            if lines.is_empty() {
+                return None;
+            }
+            let mut out = String::from("#plain\n");
+            for line in lines {
+                out += line;
+                out.push('\n');
+            }
+            out
+        }
         Status::Instrumental => "#instrumental\n".into(),
         Status::NotFound => format!("#notfound {}\n", now),
         Status::Loading | Status::Busy | Status::Failed | Status::Unsupported => return None,
@@ -897,7 +914,10 @@ fn decode_cache(src: &str, now: u64) -> Option<Status> {
     match head.trim() {
         "#synced" => Some(Status::Synced(parse_lrc(body)))
             .filter(|s| matches!(s, Status::Synced(l) if !l.is_empty())),
-        "#plain" => Some(Status::Plain),
+        "#plain" => {
+            let lines = parse_plain(body);
+            (!lines.is_empty()).then_some(Status::Plain(lines))
+        }
         "#instrumental" => Some(Status::Instrumental),
         h => {
             let at: u64 = h.strip_prefix("#notfound ")?.parse().ok()?;
@@ -969,13 +989,22 @@ pub fn parse_record(json: &str) -> Status {
     if json.contains("\"instrumental\":true") {
         return Status::Instrumental;
     }
-    if json_strings(json, "plainLyrics")
-        .iter()
-        .any(|t| !t.trim().is_empty())
-    {
-        return Status::Plain;
+    for text in json_strings(json, "plainLyrics") {
+        let lines = parse_plain(&text);
+        if !lines.is_empty() {
+            return Status::Plain(lines);
+        }
     }
     Status::NotFound
+}
+
+/// Splits unsynced plain lyrics into trimmed non-empty lines.
+pub fn parse_plain(src: &str) -> Vec<String> {
+    src.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// `[mm:ss.xx]text` lines; a line may carry several timestamps. Metadata tags are skipped.
@@ -1112,10 +1141,34 @@ mod tests {
             Status::Instrumental
         ));
         assert!(matches!(
-            parse_record(r#"{"plainLyrics":"words","syncedLyrics":null}"#),
-            Status::Plain
+            parse_record(r#"{"plainLyrics":"words\nmore words","syncedLyrics":null}"#),
+            Status::Plain(ref l) if l == &["words", "more words"]
         ));
         assert!(matches!(parse_record("[]"), Status::NotFound));
+    }
+
+    #[test]
+    fn parse_plain_trims_and_skips_blank_lines() {
+        assert_eq!(
+            parse_plain("  Line 1 \r\n\n\n  Line 2  \r\n   "),
+            vec!["Line 1", "Line 2"]
+        );
+        assert!(parse_plain("   \n\r\n\t ").is_empty());
+    }
+
+    #[test]
+    fn plain_cache_round_trip_and_legacy_empty_miss() {
+        // Legacy `#plain\n` cache files without lyrics text must be treated as a cache miss.
+        assert!(decode_cache("#plain\n", 1000).is_none());
+        assert!(decode_cache("#plain", 1000).is_none());
+        assert!(encode_cache(&Status::Plain(Vec::new()), 1000).is_none());
+
+        let plain = Status::Plain(vec!["First line".into(), "Second line".into()]);
+        let encoded = encode_cache(&plain, 1000).unwrap();
+        assert!(matches!(
+            decode_cache(&encoded, 1000),
+            Some(Status::Plain(ref l)) if l == &["First line", "Second line"]
+        ));
     }
 
     #[test]
