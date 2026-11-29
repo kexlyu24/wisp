@@ -13435,4 +13435,119 @@ mod tests {
             DestroyWindow(hwnd);
         }
     }
+
+    #[test]
+    fn header_hover_pill_glides_morphs_width_and_reacts_per_item() {
+        for tab in 0..TAB_COUNT {
+            assert_eq!(header_hover_slot(tab as i32), Some(tab));
+        }
+        assert_eq!(header_hover_slot(10), Some(HEADER_HOVER_CLEAR));
+        assert_eq!(header_hover_slot(HEADER_SETTINGS), Some(HEADER_HOVER_GEAR));
+        assert_eq!(header_hover_slot(-1), None);
+        assert_eq!(header_hover_slot(12), None);
+
+        let mut s = create_test_state();
+        s.expanded = true;
+        s.progress = 1.0;
+        s.active_tab = TAB_MUSIC;
+        s.tab_from = TAB_MUSIC;
+        s.tab_to = TAB_MUSIC;
+        s.tab_t = 1.0;
+        s.panel_w = NP_W;
+        s.shelf_items.push(create_shelf_item("C:\\temp\\a.txt"));
+
+        // Fresh entry snaps x/w immediately to target and fades alpha + per-item hover in.
+        let (cal_x, cal_w) = s.tab_x(TAB_CAL);
+        s.tab_hover = TAB_CAL as i32;
+        s.advance(0.016);
+        assert!((s.header_hover_x - cal_x).abs() < 1e-6);
+        assert!((s.header_hover_w - cal_w).abs() < 1e-6);
+        assert!(s.header_hover_a > 0. && s.header_hover_a < 1.);
+        assert!(s.header_item_t[TAB_CAL] > 0.);
+        assert!(s.header_hover_moving);
+
+        for _ in 0..40 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_a - 1.).abs() < 0.01);
+        assert!((s.header_item_t[TAB_CAL] - 1.).abs() < 0.01);
+        assert!(!s.header_hover_moving);
+
+        // Sweeping to Shelf (wider due to item count badge) glides x and morphs width smoothly.
+        let (shelf_x, shelf_w) = s.tab_x(TAB_SHELF);
+        assert!(shelf_w > cal_w);
+        s.tab_hover = TAB_SHELF as i32;
+        s.advance(0.016);
+        s.advance(0.016);
+        assert!(s.header_hover_x > cal_x && s.header_hover_x < shelf_x);
+        assert!(s.header_hover_w > cal_w && s.header_hover_w < shelf_w);
+        assert!(s.header_item_t[TAB_CAL] < 1.);
+        assert!(s.header_item_t[TAB_SHELF] > 0.);
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_x - shelf_x).abs() < 0.05);
+        assert!((s.header_hover_w - shelf_w).abs() < 0.05);
+        assert!(s.header_item_t[TAB_CAL] < 0.01);
+        assert!((s.header_item_t[TAB_SHELF] - 1.).abs() < 0.01);
+
+        // Gliding to Gear and Clear (and handling Clear disappearing while hovered).
+        s.tab_hover = HEADER_SETTINGS;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        let (gx, gw) = gear_rect(s.panel_w_now());
+        assert!((s.header_hover_x - gx).abs() < 0.05);
+        assert!((s.header_hover_w - gw).abs() < 0.05);
+        assert!((s.header_item_t[HEADER_HOVER_GEAR] - 1.).abs() < 0.01);
+
+        s.active_tab = TAB_SHELF;
+        s.tab_from = TAB_SHELF;
+        s.tab_to = TAB_SHELF;
+        s.panel_w = EXP_W;
+        s.tab_hover = 10;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        let (cx, cw) = clear_rect(EXP_W, TAB_SHELF);
+        assert!((s.header_hover_x - cx).abs() < 0.05);
+        assert!((s.header_hover_w - cw).abs() < 0.05);
+        assert!((s.header_item_t[HEADER_HOVER_CLEAR] - 1.).abs() < 0.01);
+
+        // Removing the last shelf item hides Clear; hover pill fades out cleanly in place.
+        s.shelf_items.clear();
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!(s.header_hover_a < 0.01);
+        assert!(s.header_item_t[HEADER_HOVER_CLEAR] < 0.01);
+        assert_eq!(s.header_hover_last, -1);
+
+        // Leaving header fades out cleanly; collapsing notch immediately resets hover state.
+        s.tab_hover = TAB_QUICK as i32;
+        for _ in 0..10 {
+            s.advance(0.016);
+        }
+        assert!(s.header_hover_a > 0.2);
+        s.expanded = false;
+        s.progress = 0.;
+        s.advance(0.016);
+        assert_eq!(s.header_hover_a, 0.);
+        assert_eq!(s.header_hover_last, -1);
+        assert!(s.header_item_t.iter().all(|&t| t == 0.));
+        assert!(!s.header_hover_moving);
+
+        // Reduced motion snaps all hover springs in a single tick.
+        s.expanded = true;
+        s.progress = 1.;
+        s.reduced_motion = true;
+        s.tab_hover = TAB_NOTIF as i32;
+        s.advance(0.016);
+        let (nx, nw) = s.tab_x(TAB_NOTIF);
+        assert_eq!(s.header_hover_x, nx);
+        assert_eq!(s.header_hover_w, nw);
+        assert_eq!(s.header_hover_a, 1.);
+        assert_eq!(s.header_item_t[TAB_NOTIF], 1.);
+        assert_eq!(s.header_hover_va, 0.);
+    }
 }
