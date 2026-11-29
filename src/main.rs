@@ -772,6 +772,9 @@ fn header_hover_slot(hit: i32) -> Option<usize> {
         None
     }
 }
+fn is_right_aligned_header_hit(hit: i32) -> bool {
+    hit == TAB_NOTIF as i32 || hit == 10 || hit == HEADER_SETTINGS
+}
 fn page_w(tab: usize) -> f64 {
     [NP_W, CAL_W, TODO_W, POMO_W, EXP_W, QUICK_W, NOTIF_W][tab.min(TAB_COUNT - 1)]
 }
@@ -1158,6 +1161,8 @@ struct State {
     shelf_remove_hover: i32,
     tab_hover: i32,
     header_hover_last: i32,
+    header_hover_clear_tab: usize,
+    header_hover_panel_w: f64,
     header_hover_x: f64,
     header_hover_vx: f64,
     header_hover_w: f64,
@@ -1486,6 +1491,8 @@ impl State {
             shelf_remove_hover: -1,
             tab_hover: -1,
             header_hover_last: -1,
+            header_hover_clear_tab: usize::MAX,
+            header_hover_panel_w: 0.,
             header_hover_x: 0.,
             header_hover_vx: 0.,
             header_hover_w: 0.,
@@ -2015,12 +2022,15 @@ impl State {
         }
     }
     fn advance_header_hover(&mut self, dt: f64) -> bool {
+        let cur_w = self.panel_w_now();
         if !self.expanded && self.progress < 0.01 {
             let had = self.header_hover_a != 0.
                 || self.header_hover_va != 0.
                 || self.header_item_t.iter().any(|&t| t != 0.)
                 || self.header_item_v.iter().any(|&v| v != 0.);
             self.header_hover_last = -1;
+            self.header_hover_clear_tab = usize::MAX;
+            self.header_hover_panel_w = cur_w;
             self.header_hover_a = 0.;
             self.header_hover_va = 0.;
             self.header_hover_vx = 0.;
@@ -2035,6 +2045,18 @@ impl State {
         } else {
             -1
         };
+        let anchor = if active_hit >= 0 {
+            active_hit
+        } else {
+            self.header_hover_last
+        };
+        if self.header_hover_a > 0.001
+            && self.header_hover_panel_w > 0.
+            && is_right_aligned_header_hit(anchor)
+        {
+            self.header_hover_x += cur_w - self.header_hover_panel_w;
+        }
+        self.header_hover_panel_w = cur_w;
         let mut moving = false;
         let alpha_target = if active_hit >= 0 {
             let (tx, tw) = self.header_target_rect(active_hit).unwrap();
@@ -2067,6 +2089,9 @@ impl State {
                 );
             }
             self.header_hover_last = active_hit;
+            if active_hit == 10 {
+                self.header_hover_clear_tab = self.active_tab;
+            }
             1.
         } else {
             if self.header_hover_a > 0.001 {
@@ -2134,6 +2159,12 @@ impl State {
                     dt,
                 );
             }
+        }
+        if active_hit != 10
+            && self.header_item_t[HEADER_HOVER_CLEAR] <= 0.001
+            && self.header_item_v[HEADER_HOVER_CLEAR] == 0.
+        {
+            self.header_hover_clear_tab = usize::MAX;
         }
         self.header_hover_moving = moving;
         moving
@@ -8802,7 +8833,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 continue;
             }
             let (cx, cw) = clear_rect(cur_w, tab);
-            let clear_h = if s.active_tab == tab {
+            let clear_h = if s.header_hover_clear_tab == tab {
                 hover_t(HEADER_HOVER_CLEAR)
             } else {
                 0.
@@ -10232,6 +10263,28 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     }
                     return 0;
                 }
+                let dragging = s.vol_drag
+                    || s.is_dragging
+                    || s.drag_source.is_some()
+                    || s.quick_drag.is_some()
+                    || s.dragging_input().is_some();
+                if !dragging {
+                    let had_hover = s.hover != -1
+                        || s.shelf_hover != -1
+                        || s.shelf_remove_hover != -1
+                        || s.tab_hover != -1
+                        || s.add_button_hover
+                        || s.breadcrumb_hover;
+                    s.hover = -1;
+                    s.shelf_hover = -1;
+                    s.shelf_remove_hover = -1;
+                    s.tab_hover = -1;
+                    s.add_button_hover = false;
+                    s.breadcrumb_hover = false;
+                    if had_hover {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
                 if !s.smoke
                     && !s.menu_active
                     && !s.modal_dialog_open
@@ -10240,19 +10293,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     && !s.cal_editing
                     && !s.quick_editing
                     && !s.quick_add_mode
-                    && !s.vol_drag
-                    && !s.is_dragging
-                    && s.drag_source.is_none()
-                    && s.quick_drag.is_none()
+                    && !dragging
                 {
                     s.expanded = false;
-                    s.hover = -1;
                     s.pressed = -1;
-                    s.shelf_hover = -1;
-                    s.shelf_remove_hover = -1;
-                    s.tab_hover = -1;
-                    s.add_button_hover = false;
-                    s.breadcrumb_hover = false;
                     s.drag_source = None;
                     s.drag_target = None;
                     s.is_dragging = false;
@@ -12204,6 +12248,8 @@ mod tests {
             shelf_remove_hover: -1,
             tab_hover: -1,
             header_hover_last: -1,
+            header_hover_clear_tab: usize::MAX,
+            header_hover_panel_w: 0.,
             header_hover_x: 0.,
             header_hover_vx: 0.,
             header_hover_w: 0.,
@@ -13549,5 +13595,53 @@ mod tests {
         assert_eq!(s.header_hover_a, 1.);
         assert_eq!(s.header_item_t[TAB_NOTIF], 1.);
         assert_eq!(s.header_hover_va, 0.);
+
+        // Right-aligned hover pill rides with panel_w_now() shrink instead of lagging outside right edge.
+        s.reduced_motion = false;
+        s.active_tab = TAB_SHELF;
+        s.tab_from = TAB_SHELF;
+        s.tab_to = TAB_SHELF;
+        s.panel_w = EXP_W;
+        s.tab_hover = HEADER_SETTINGS;
+        for _ in 0..45 {
+            s.advance(0.016);
+        }
+        assert!((s.header_hover_x - gear_rect(s.panel_w_now()).0).abs() < 0.05);
+        s.active_tab = TAB_NOTIF;
+        s.tab_hover = -1;
+        for _ in 0..5 {
+            s.advance(0.016);
+            let cur_gear_x = gear_rect(s.panel_w_now()).0;
+            assert!((s.header_hover_x - cur_gear_x).abs() < 0.5);
+        }
+
+        // WM_MOUSELEAVE while editing clears tab_hover without collapsing the notch.
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            s.expanded = true;
+            s.todo_editing = true;
+            s.tab_hover = TAB_CAL as i32;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+            procedure(hwnd, 0x2a3, 0, 0);
+            assert!(s.expanded);
+            assert_eq!(s.tab_hover, -1);
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
     }
 }

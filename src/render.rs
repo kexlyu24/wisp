@@ -208,15 +208,18 @@ impl Renderer {
         color: u32,
         alpha: f64,
     ) {
-        let alpha = alpha.clamp(0., 1.);
         if !x.is_finite()
             || !y.is_finite()
             || !w.is_finite()
             || !h.is_finite()
+            || !alpha.is_finite()
             || w <= 0.
             || h <= 0.
-            || alpha <= 0.001
         {
+            return;
+        }
+        let alpha = alpha.clamp(0., 1.);
+        if alpha <= 0.001 {
             return;
         }
         self.rounded(x, y, w, h, r);
@@ -227,10 +230,18 @@ impl Renderer {
             return;
         }
         let sc = self.scale as f64;
-        let x0 = ((x * sc).floor() as isize - 1).clamp(0, self.target_w as isize) as usize;
-        let y0 = ((y * sc).floor() as isize - 1).clamp(0, self.target_h as isize) as usize;
-        let x1 = (((x + w) * sc).ceil() as isize + 1).clamp(0, self.target_w as isize) as usize;
-        let y1 = (((y + h) * sc).ceil() as isize + 1).clamp(0, self.target_h as isize) as usize;
+        let x0 = ((x * sc).floor() as isize)
+            .saturating_sub(1)
+            .clamp(0, self.target_w as isize) as usize;
+        let y0 = ((y * sc).floor() as isize)
+            .saturating_sub(1)
+            .clamp(0, self.target_h as isize) as usize;
+        let x1 = (((x + w) * sc).ceil() as isize)
+            .saturating_add(1)
+            .clamp(0, self.target_w as isize) as usize;
+        let y1 = (((y + h) * sc).ceil() as isize)
+            .saturating_add(1)
+            .clamp(0, self.target_h as isize) as usize;
         for py in y0..y1 {
             let row =
                 std::slice::from_raw_parts_mut(self.target.add(py * self.target_w), self.target_w);
