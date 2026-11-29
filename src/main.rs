@@ -13516,4 +13516,264 @@ mod tests {
             DestroyWindow(hwnd);
         }
     }
+
+    #[test]
+    fn fullscreen_mode_classifies_exclusive_borderless_maximized_and_secondary_monitors() {
+        const WS_CAPTION: u32 = 0x00C0_0000;
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let base = |rect: Rect, style: u32, ex_style: u32, quns: u32| ForegroundInfo {
+            quns,
+            is_own: false,
+            is_desktop_or_shell: false,
+            visible_and_unminimized: true,
+            rect,
+            screen_w: 1920,
+            screen_h: 1080,
+            style,
+            ex_style,
+        };
+
+        // Normal desktop window.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 100,
+                    top: 100,
+                    right: 1100,
+                    bottom: 800,
+                },
+                WS_CAPTION,
+                0,
+                5,
+            )),
+            FullscreenMode::None
+        );
+        // Normal maximized window with taskbar visible.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                },
+                WS_CAPTION,
+                0,
+                5,
+            )),
+            FullscreenMode::None
+        );
+        // Maximized app covering full monitor with auto-hide taskbar still has WS_CAPTION.
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, WS_CAPTION, 0, 5)),
+            FullscreenMode::None
+        );
+        // Exclusive Direct3D fullscreen (16:9 native).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 3)),
+            FullscreenMode::Exclusive
+        );
+        // Exclusive Direct3D fullscreen at 4:3 stretched resolution (e.g. Valorant 1280x960).
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1280,
+                    bottom: 960,
+                },
+                0,
+                0,
+                3,
+            )),
+            FullscreenMode::Exclusive
+        );
+        // DXGI / FSO borderless topmost fullscreen (QUNS_BUSY = 2, !WS_CAPTION, WS_EX_TOPMOST).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, WS_EX_TOPMOST, 2)),
+            FullscreenMode::Exclusive
+        );
+        // Windowed Fullscreen game (borderless, non-topmost).
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 5)),
+            FullscreenMode::Borderless
+        );
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, 0, 0, 2)),
+            FullscreenMode::Borderless
+        );
+        // Presentation mode covering primary display.
+        assert_eq!(
+            classify_fullscreen_mode(&base(full, WS_CAPTION, 0, 4)),
+            FullscreenMode::Borderless
+        );
+        // Fullscreen game on secondary monitor (right or left of primary) stays None.
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: 1920,
+                    top: 0,
+                    right: 3840,
+                    bottom: 1080,
+                },
+                0,
+                WS_EX_TOPMOST,
+                3,
+            )),
+            FullscreenMode::None
+        );
+        assert_eq!(
+            classify_fullscreen_mode(&base(
+                Rect {
+                    left: -1920,
+                    top: 0,
+                    right: 0,
+                    bottom: 1080,
+                },
+                0,
+                0,
+                3,
+            )),
+            FullscreenMode::None
+        );
+        // Desktop / shell classes, own window, minimized/cloaked, and degenerate rects stay None.
+        assert!(is_desktop_or_shell_class("Progman"));
+        assert!(is_desktop_or_shell_class("WorkerW"));
+        assert!(is_desktop_or_shell_class("Shell_TrayWnd"));
+        assert!(is_desktop_or_shell_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_desktop_or_shell_class("UnrealWindow"));
+
+        let mut shell = base(full, 0, WS_EX_TOPMOST, 3);
+        shell.is_desktop_or_shell = true;
+        assert_eq!(classify_fullscreen_mode(&shell), FullscreenMode::None);
+
+        let mut own = base(full, 0, WS_EX_TOPMOST, 3);
+        own.is_own = true;
+        assert_eq!(classify_fullscreen_mode(&own), FullscreenMode::None);
+
+        let mut hidden = base(full, 0, WS_EX_TOPMOST, 3);
+        hidden.visible_and_unminimized = false;
+        assert_eq!(classify_fullscreen_mode(&hidden), FullscreenMode::None);
+
+        assert_eq!(
+            classify_fullscreen_mode(&base(Rect::default(), 0, 0, 3)),
+            FullscreenMode::None
+        );
+    }
+
+    #[test]
+    fn mouse_activate_never_steals_focus_and_fullscreen_mode_transitions_cleanly() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0x0800_0000 | 0x80,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                COL_W as i32,
+                COL_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, 4);
+
+            let mut s = create_test_state();
+            s.smoke = false;
+            s.settings.open_on_hover = true;
+            s.settings.notifications = true;
+            s.expanded = true;
+            s.progress = 1.0;
+            s.covered = true;
+            s.quick_add_mode = true;
+            s.todo_editing = true;
+            s.hover = 3;
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            // WM_MOUSEACTIVATE (0x0021) must always return MA_NOACTIVATE (3).
+            assert_eq!(procedure(hwnd, 0x0021, 0, 0), 3);
+
+            // None -> Borderless: collapses UI, clears covered, enables WS_EX_TRANSPARENT, stays visible.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
+            assert_eq!(s.fullscreen_mode, FullscreenMode::Borderless);
+            assert!(!s.expanded);
+            assert!(!s.covered);
+            assert!(!s.quick_add_mode);
+            assert!(!s.todo_editing);
+            assert_eq!(s.hover, -1);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            // Hover and OLE drag-enter must not expand while in Borderless HUD mode.
+            procedure(hwnd, 0x200, 0, (10 << 16) | 10);
+            assert!(!s.expanded);
+            procedure(hwnd, 0x8004, 0, 0);
+            assert!(!s.expanded);
+
+            // Borderless -> Exclusive: hides window, snaps progress/mini/notice, skips WM_PAINT body.
+            let sample_notice = notify::Notice {
+                aumid: "App.Test".into(),
+                app: "TestApp".into(),
+                title: "Ping".into(),
+                body: "Hello".into(),
+                icon: None,
+                picture: false,
+                circle: false,
+                arrival: 1,
+            };
+            s.notice = Some(sample_notice.clone());
+            s.notices.push_back(sample_notice.clone());
+            s.mini_t = 0.5;
+            s.progress = 0.8;
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Exclusive);
+            assert_eq!(s.fullscreen_mode, FullscreenMode::Exclusive);
+            assert_eq!(s.progress, 0.);
+            assert_eq!(s.mini_t, 0.);
+            assert!(s.notice.is_none());
+            assert!(s.notices.is_empty());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            // WM_PAINT must validate without invoking paint() (renderer is None in test state).
+            assert_eq!(procedure(hwnd, 0x0f, 0, 0), 0);
+
+            // Incoming notifications during Exclusive still log to Notification Center history, no popup.
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.notify_rx = Some(rx);
+            tx.send(sample_notice).unwrap();
+            s.update_notices(hwnd, std::time::Instant::now());
+            assert_eq!(s.notif_history.len(), 1);
+            assert!(s.notif_unread);
+            assert!(s.notice.is_none());
+            assert!(s.notices.is_empty());
+
+            // Exclusive -> Borderless: restores visibility with WS_EX_TRANSPARENT active.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+
+            // Borderless -> None: strips WS_EX_TRANSPARENT immediately, remains visible.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            // None -> Exclusive -> None: hides and restores cleanly without click-through stuck.
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::Exclusive);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+    }
 }
