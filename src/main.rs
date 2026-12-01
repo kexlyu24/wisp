@@ -239,8 +239,15 @@ extern "system" {
     fn LoadLibraryW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn GetLocalTime(time: *mut Time);
-    fn GetCurrentProcess() -> *mut c_void;
-    fn SetProcessWorkingSetSize(process: *mut c_void, min: usize, max: usize) -> i32;
+    fn CreateEventW(
+        security: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> Handle;
+    fn SetEvent(handle: Handle) -> i32;
+    fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn CloseHandle(handle: Handle) -> i32;
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -1064,9 +1071,11 @@ struct State {
     renderer: Option<render::Renderer>,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pace: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    wake: std::sync::Arc<WakeEvent>,
     menu_active: bool,
     pub(crate) modal_dialog_open: bool,
     last_minute: u16,
+    last_caret_phase: i64,
     shelf_items: Vec<ShelfItem>,
     active_tab: usize,
     tab_from: usize,
@@ -1156,6 +1165,8 @@ struct State {
     vol_level: f32,
     vol_muted: bool,
     vol_drag: bool,
+    vol_checked: Option<std::time::Instant>,
+    vol_refreshed: Option<std::time::Instant>,
     clyric_t: f64,
     clyric_tv: f64,
     lyric_w: f64,
@@ -1192,6 +1203,7 @@ struct State {
     drag_target: Option<usize>,
     ole_drag_target: Option<usize>,
     notify_rx: Option<std::sync::mpsc::Receiver<notify::Notice>>,
+    notify_stop: Option<notify::StopHandle>,
     notices: std::collections::VecDeque<notify::Notice>,
     notice: Option<notify::Notice>,
     notice_until: Option<std::time::Instant>,
@@ -1240,7 +1252,6 @@ struct State {
     cover_w: f64,
     fullscreen_mode: FullscreenMode,
     fullscreen_checked: Option<std::time::Instant>,
-    deep_idle_ticks: u32,
 }
 impl State {
     unsafe fn new(hwnd: Hwnd, smoke: bool, drop_target: *mut DropTarget) -> Self {
@@ -1337,19 +1348,21 @@ impl State {
                 }
             }
         }
-        let (notif_history, max_order) = if smoke {
+        let (notif_history, max_order) = if smoke || !loaded_settings.notifications {
             (Vec::new(), 0)
         } else {
             notify::load_recent_with_order(30)
         };
-        let notify_rx = if smoke {
-            None
+        let (notify_rx, notify_stop) = if smoke || !loaded_settings.notifications {
+            (None, None)
         } else {
-            Some(notify::start(if max_order > 0 {
-                Some(max_order)
-            } else {
-                None
-            }))
+            let (rx, stop) = notify::start(if max_order > 0 { Some(max_order) } else { None });
+            (Some(rx), Some(stop))
+        };
+        let receiver = if smoke {
+            std::sync::mpsc::channel().1
+        } else {
+            media::start()
         };
         Self {
             expanded: false,
@@ -1371,7 +1384,7 @@ impl State {
                 artist: "Play music on Spotify".into(),
                 ..Default::default()
             },
-            receiver: media::start(),
+            receiver,
             hover: -1,
             pressed: -1,
             clock: std::time::Instant::now(),
@@ -1387,9 +1400,11 @@ impl State {
             renderer,
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             pace: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PACE_MOTION)),
+            wake: std::sync::Arc::new(WakeEvent::new()),
             menu_active: false,
             modal_dialog_open: false,
             last_minute: now.minute,
+            last_caret_phase: -1,
             shelf_items,
             active_tab: 0,
             tab_from: TAB_MUSIC,
@@ -1492,6 +1507,8 @@ impl State {
             vol_level,
             vol_muted,
             vol_drag: false,
+            vol_checked: None,
+            vol_refreshed: None,
             clyric_t: 0.,
             clyric_tv: 0.,
             lyric_w: COL_W,
@@ -1532,6 +1549,7 @@ impl State {
             drag_target: None,
             ole_drag_target: None,
             notify_rx,
+            notify_stop,
             notices: std::collections::VecDeque::new(),
             notice: None,
             notice_until: None,
@@ -1566,7 +1584,6 @@ impl State {
             cover_w: 0.,
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
-            deep_idle_ticks: 0,
             settings: loaded_settings,
             main_hwnd: hwnd,
             settings_win: settings_win::SettingsWindow::new(),
@@ -4577,9 +4594,15 @@ impl State {
             self.settings.save();
         }
         if !self.settings.notifications {
+            self.notify_stop = None;
+            self.notify_rx = None;
             self.notices.clear();
             self.notice_until = None;
             self.notif_history.clear();
+        } else if !self.smoke && self.notify_rx.is_none() {
+            let (rx, stop) = notify::start(None);
+            self.notify_rx = Some(rx);
+            self.notify_stop = Some(stop);
         }
         if !hwnd.is_null() {
             InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -5036,6 +5059,11 @@ impl State {
             }
         }
     }
+    pub(crate) fn wake_motion(&self) {
+        self.pace
+            .store(PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+        self.wake.signal();
+    }
     unsafe fn layout(&self, hwnd: Hwnd) {
         if self.fullscreen_mode == FullscreenMode::Exclusive {
             return;
@@ -5063,6 +5091,8 @@ impl Drop for State {
         }
         self.running
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.wake.signal();
+        self.notify_stop = None;
         self.renderer.take();
         unsafe {
             for font in self.fonts {
@@ -11203,8 +11233,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
         }
         // Input (keyboard, mouse, mouse leave, OLE drag) wakes the frame thread from its idle pace at once.
         if (0x100..=0x20e).contains(&msg) || msg == 0x2a3 || (0x8004..=0x8007).contains(&msg) {
-            s.pace
-                .store(PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+            s.wake_motion();
         }
         match msg {
             0x0021 => return 3,
@@ -11259,26 +11288,34 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.layout(hwnd);
                 }
                 let updater_changed = s.updater.poll();
-                if updater_changed && s.fullscreen_mode != FullscreenMode::Exclusive {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
                 s.ticks += 1;
                 while let Ok(mut media) = s.receiver.try_recv() {
                     if !s.smoke {
                         let new_track =
                             media.title != s.media.title || media.artist != s.media.artist;
+                        let artwork_changed;
                         if media.title == s.media.title
                             && media.artist == s.media.artist
                             && media.album == s.media.album
                             && media.artwork.is_none()
                         {
                             media.artwork = s.media.artwork.take();
+                            artwork_changed = false;
                         } else {
                             s.renderer
                                 .as_mut()
                                 .unwrap()
                                 .set_artwork(media.artwork.as_deref());
+                            artwork_changed = true;
                         }
+                        let visual_changed = artwork_changed
+                            || new_track
+                            || media.album != s.media.album
+                            || media.playing != s.media.playing
+                            || media.app != s.media.app
+                            || media.lyrics_allowed != s.media.lyrics_allowed
+                            || media.duration != s.media.duration
+                            || (media.pos_secs - s.media.pos_secs).abs() > 0.05;
                         s.media = media;
                         // Ease toward each fresh sample instead of jumping, unless it is a new track or a seek.
                         // Some players repeat a stale position while playing; those repeats are ignored so
@@ -11296,7 +11333,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             }
                         }
                         s.request_lyrics();
-                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        if visual_changed && s.fullscreen_mode != FullscreenMode::Exclusive {
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                         }
                     }
@@ -11316,31 +11353,45 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         }
                     }
                 }
-                if !s.smoke
-                    && s.expanded
-                    && s.active_tab == TAB_MUSIC
-                    && !s.vol_drag
-                    && s.ticks % 20 == 0
-                {
-                    // The player's audio session appears once it starts playing, so look again every ~2 s or immediately when missing.
-                    if s.ticks % 120 == 0
-                        || s.volume.app() != s.media.app
-                        || (s.volume.is_supported() && s.vol_level < 0. && !s.media.app.is_empty())
-                    {
-                        let app = s.media.app.clone();
-                        s.volume.refresh(&app);
-                    }
-                    let (level, muted) = s.volume.get().unwrap_or((-1., false));
-                    if level != s.vol_level || muted != s.vol_muted {
-                        s.vol_level = level;
-                        s.vol_muted = muted;
-                        if s.fullscreen_mode != FullscreenMode::Exclusive {
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                if !s.smoke && s.expanded && s.active_tab == TAB_MUSIC && !s.vol_drag {
+                    let check_due = s.vol_checked.map_or(true, |t| {
+                        now.duration_since(t) >= std::time::Duration::from_millis(350)
+                    });
+                    if check_due {
+                        s.vol_checked = Some(now);
+                        // Re-check audio sessions every ~2 s (or immediately on player change),
+                        // independent of monitor refresh rate.
+                        let refresh_due = s.vol_refreshed.map_or(true, |t| {
+                            now.duration_since(t) >= std::time::Duration::from_secs(2)
+                        });
+                        let app_changed = s.volume.app() != s.media.app;
+                        if app_changed
+                            || refresh_due
+                            || (s.volume.is_supported()
+                                && s.vol_level < 0.
+                                && !s.media.app.is_empty()
+                                && s.vol_refreshed.map_or(true, |t| {
+                                    now.duration_since(t) >= std::time::Duration::from_secs(1)
+                                }))
+                        {
+                            s.vol_refreshed = Some(now);
+                            let app = s.media.app.clone();
+                            s.volume.refresh(&app);
+                        }
+                        let (level, muted) = s.volume.get().unwrap_or((-1., false));
+                        if level != s.vol_level || muted != s.vol_muted {
+                            s.vol_level = level;
+                            s.vol_muted = muted;
+                            if s.fullscreen_mode != FullscreenMode::Exclusive {
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
                         }
                     }
                 } else if (!s.expanded || s.active_tab != TAB_MUSIC) && !s.volume.app().is_empty() {
                     s.volume.disconnect();
                     s.vol_level = -1.;
+                    s.vol_checked = None;
+                    s.vol_refreshed = None;
                 }
                 if s.collapsed_lyrics_active() {
                     let key = (s.lyric_target() as i64, s.timer_t > 0.5);
@@ -11414,11 +11465,18 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
-                if (s.todo_editing || s.cal_editing || s.quick_editing || s.quick_add_mode)
-                    && s.ticks % 15 == 0
-                    && s.fullscreen_mode != FullscreenMode::Exclusive
-                {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                let editing_any =
+                    s.todo_editing || s.cal_editing || s.quick_editing || s.quick_add_mode;
+                if editing_any {
+                    let phase = (now.duration_since(s.clock).as_millis() / 500) as i64;
+                    if phase != s.last_caret_phase {
+                        s.last_caret_phase = phase;
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                } else {
+                    s.last_caret_phase = -1;
                 }
                 s.update_notices(hwnd, now);
                 s.update_cover(hwnd, now);
@@ -11434,6 +11492,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let prev_mini = s.mini_t;
                 let prev_tab = s.tab_t;
                 let prev_lt = s.lyrics_t;
+                let prev_ls = s.lyric_scroll;
+                let prev_lvs = s.lyric_view_scroll;
+                let prev_lft = s.lyric_follow_t;
                 let was_settings_visible = s.settings_win.is_visible();
                 let animating = s.advance(dt);
                 let settings_sw_moving = s.settings_win_moving;
@@ -11459,9 +11520,12 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     settings_win::SettingsWindow::paint(s);
                 }
                 // How fast the frame thread runs next (see the thread in main): vsync-locked while the notch
-                // itself moves, a cheaper timer at the display rate while only the waveform or a lyric line
-                // moves (or the panel is open), and ~10 ticks a second when nothing does.
+                // or lyrics/UI springs move, ~30 Hz while a visible waveform or download bar updates,
+                // and 10 Hz (woken immediately on input via `WakeEvent`) when visually steady.
                 let exclusive_hidden = s.fullscreen_mode == FullscreenMode::Exclusive;
+                let lyrics_moving = s.lyric_scroll != prev_ls
+                    || s.lyric_view_scroll != prev_lvs
+                    || s.lyric_follow_t != prev_lft;
                 let motion = if exclusive_hidden {
                     settings_sw_moving
                 } else {
@@ -11470,6 +11534,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || settings_sw_moving
                         || s.header_hover_moving
                         || s.ui_animating
+                        || lyrics_moving
                         || s.tab_t != prev_tab
                         || s.lyrics_t != prev_lt
                         || s.is_dragging
@@ -11477,18 +11542,20 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.quick_drag.is_some_and(|d| d.active)
                         || s.quick_settling.is_some()
                 };
+                let visual_ambient = ambient_visual_active(
+                    s.expanded,
+                    s.active_tab,
+                    s.media.playing,
+                    s.reduced_motion,
+                    s.collapsed_fade(),
+                    s.timer_t,
+                );
+                let downloading_visible =
+                    s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading;
                 let ambient = if exclusive_hidden {
-                    s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading
+                    downloading_visible
                 } else {
-                    animating
-                        || s.expanded
-                        || s.media.playing
-                        || s.notice.is_some()
-                        || !s.notices.is_empty()
-                        || s.alert_until.is_some()
-                        || s.lyric_manual_until.is_some()
-                        || (s.settings_win.is_open()
-                            && s.updater.phase == updater::Phase::Downloading)
+                    animating || visual_ambient || downloading_visible
                 };
                 let pace_target = if motion {
                     PACE_MOTION
@@ -11499,16 +11566,6 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 };
                 s.pace
                     .store(pace_target, std::sync::atomic::Ordering::Relaxed);
-                if pace_target == PACE_IDLE {
-                    s.deep_idle_ticks = s.deep_idle_ticks.saturating_add(1);
-                    if s.deep_idle_ticks == 30 {
-                        unsafe {
-                            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-                        }
-                    }
-                } else {
-                    s.deep_idle_ticks = 0;
-                }
                 if !s.usable() {
                     s.hover = -1;
                     s.pressed = -1;
@@ -11526,21 +11583,20 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.is_dragging = false;
                     ReleaseCapture();
                 }
-                let mut now_time = Time::default();
-                GetLocalTime(&mut now_time);
-                let minute_changed = now_time.minute != s.last_minute;
-                if minute_changed {
-                    s.last_minute = now_time.minute;
-                }
+                let minute_changed = if !s.expanded && !s.media.playing {
+                    let mut now_time = Time::default();
+                    GetLocalTime(&mut now_time);
+                    if now_time.minute != s.last_minute {
+                        s.last_minute = now_time.minute;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 if s.fullscreen_mode != FullscreenMode::Exclusive
-                    && ((!s.expanded
-                        && (s.media.playing || s.play_progress > 0.)
-                        && !s.reduced_motion)
-                        || (s.expanded
-                            && s.active_tab == TAB_MUSIC
-                            && (s.media.playing || s.lyrics_on)
-                            && !s.reduced_motion)
-                        || (!s.expanded && !s.media.playing && minute_changed))
+                    && (visual_ambient || (!s.expanded && !s.media.playing && minute_changed))
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -13031,7 +13087,68 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
 /// Frame-thread pace, chosen by the UI thread at the end of each tick.
 const PACE_IDLE: u8 = 0;
 const PACE_AMBIENT: u8 = 1;
-pub(crate) const PACE_MOTION: u8 = 2;
+const PACE_MOTION: u8 = 2;
+/// Ambient animation cadence (~30 Hz) for steady waveform / scrubber / download bar updates.
+const AMBIENT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// True when a continuous ambient visual (playing waveform or Music scrubber) is currently visible
+/// and needs steady `PACE_AMBIENT` repaints even after all springs have settled.
+fn ambient_visual_active(
+    expanded: bool,
+    active_tab: usize,
+    media_playing: bool,
+    reduced_motion: bool,
+    collapsed_fade: f64,
+    timer_t: f64,
+) -> bool {
+    if !media_playing || reduced_motion {
+        return false;
+    }
+    if expanded {
+        active_tab == TAB_MUSIC
+    } else {
+        collapsed_fade > 0.001 && timer_t < 0.999
+    }
+}
+
+/// Auto-reset Win32 event used to wake the frame thread immediately on UI input without locks.
+struct WakeEvent(Handle);
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+impl WakeEvent {
+    unsafe fn new() -> Self {
+        Self(CreateEventW(null_mut(), 0, 0, std::ptr::null()))
+    }
+    #[cfg(test)]
+    fn null() -> Self {
+        Self(null_mut())
+    }
+    fn signal(&self) {
+        if !self.0.is_null() {
+            unsafe {
+                SetEvent(self.0);
+            }
+        }
+    }
+    fn wait(&self, ms: u32) {
+        if !self.0.is_null() {
+            unsafe {
+                WaitForSingleObject(self.0, ms);
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        }
+    }
+}
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
 #[link(name = "user32")]
 extern "system" {
     fn GetDC(hwnd: Hwnd) -> Handle;
@@ -13525,6 +13642,7 @@ fn main() {
         diagnostics::info("app", "Native window initialized successfully");
         let running = state.running.clone();
         let pace = state.pace.clone();
+        let wake = state.wake.clone();
         let window = hwnd as usize;
         std::thread::spawn(move || {
             let library = LoadLibraryW(wide("dwmapi.dll").as_ptr());
@@ -13549,21 +13667,23 @@ fn main() {
                         let waited = flush() >= 0;
                         let elapsed = last.elapsed();
                         if !waited || elapsed < std::time::Duration::from_millis(4) {
-                            std::thread::sleep(frame.saturating_sub(elapsed));
+                            let rem = frame.saturating_sub(elapsed);
+                            if !rem.is_zero() {
+                                wake.wait(rem.as_millis().max(1) as u32);
+                            }
                         }
                     }
                     PACE_AMBIENT => {
-                        // Waveform and lyric glide: the display rate from a high-resolution timer. DwmFlush
-                        // costs noticeable CPU on some drivers, and these small motions do not need vsync lock.
-                        std::thread::sleep(frame.saturating_sub(last.elapsed()));
+                        // Steady ambient motion (~30 Hz): avoids 144-240 Hz full repaints while waking
+                        // immediately on user input via `wake`.
+                        let rem = AMBIENT_INTERVAL.saturating_sub(last.elapsed());
+                        if !rem.is_zero() {
+                            wake.wait(rem.as_millis().max(1) as u32);
+                        }
                     }
                     _ => {
-                        // Idle: ~10 ticks a second, checking every 50 ms so input wakes it straight away without CPU waste.
-                        while last.elapsed() < std::time::Duration::from_millis(100)
-                            && pace.load(std::sync::atomic::Ordering::Relaxed) == PACE_IDLE
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
+                        // Idle: 10 Hz tick, woken in <1 ms on input via `wake`.
+                        wake.wait(100);
                     }
                 }
                 last = std::time::Instant::now();
@@ -14066,9 +14186,11 @@ mod tests {
             renderer: None,
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pace: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PACE_MOTION)),
+            wake: std::sync::Arc::new(WakeEvent::null()),
             menu_active: false,
             modal_dialog_open: false,
             last_minute: 0,
+            last_caret_phase: -1,
             shelf_items: Vec::new(),
             active_tab: TAB_SHELF,
             tab_from: TAB_SHELF,
@@ -14154,6 +14276,8 @@ mod tests {
             vol_level: -1.,
             vol_muted: false,
             vol_drag: false,
+            vol_checked: None,
+            vol_refreshed: None,
             clyric_t: 0.,
             clyric_tv: 0.,
             lyric_w: COL_W,
@@ -14190,6 +14314,7 @@ mod tests {
             drag_target: None,
             ole_drag_target: None,
             notify_rx: None,
+            notify_stop: None,
             notices: std::collections::VecDeque::new(),
             notice: None,
             notice_until: None,
@@ -14224,7 +14349,6 @@ mod tests {
             cover_w: 0.,
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
-            deep_idle_ticks: 0,
             settings: settings::Settings::default(),
             main_hwnd: null_mut(),
             settings_win: settings_win::SettingsWindow::new(),
@@ -16120,5 +16244,30 @@ mod tests {
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn ambient_visual_active_gates_paused_hidden_and_inactive_tabs() {
+        // Playing music on the active Music page animates the waveform/scrubber.
+        assert!(ambient_visual_active(true, TAB_MUSIC, true, false, 0., 0.));
+        // Paused music never triggers ambient repaints, even on the Music page.
+        assert!(!ambient_visual_active(
+            true, TAB_MUSIC, false, false, 1., 0.
+        ));
+        // Expanded non-Music tabs do not show the waveform, so they drop to PACE_IDLE once settled.
+        for tab in [TAB_CAL, TAB_TODO, TAB_POMO, TAB_SHELF, TAB_QUICK, TAB_NOTIF] {
+            assert!(!ambient_visual_active(true, tab, true, false, 1., 0.));
+        }
+        // Collapsed playing notch only needs ambient repaints while the waveform is visible.
+        assert!(ambient_visual_active(false, TAB_MUSIC, true, false, 1., 0.));
+        assert!(!ambient_visual_active(
+            false, TAB_MUSIC, true, false, 0., 0.
+        ));
+        assert!(!ambient_visual_active(
+            false, TAB_MUSIC, true, false, 1., 1.
+        ));
+        // Reduced motion disables continuous ambient repaints in all states.
+        assert!(!ambient_visual_active(true, TAB_MUSIC, true, true, 1., 0.));
+        assert!(!ambient_visual_active(false, TAB_MUSIC, true, true, 1., 0.));
     }
 }

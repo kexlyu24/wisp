@@ -5,7 +5,11 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, Sender},
+    Arc,
+};
 use std::time::Duration;
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::SIZE;
@@ -13,7 +17,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAPINFO, BITMAPINFOHEADER,
     DIB_RGB_COLORS,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::Shell::{
     FOLDERID_AppsFolder, IShellItem, IShellItemImageFactory, SHCreateItemInKnownFolder,
     KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
@@ -22,6 +28,7 @@ type Handle = *mut c_void;
 
 /// Icons are handed over as `ICON_PX`² premultiplied BGRA pixels.
 pub const ICON_PX: usize = 96;
+const APPS_CACHE_CAP: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct Notice {
@@ -30,7 +37,7 @@ pub struct Notice {
     pub app: String,
     pub title: String,
     pub body: String,
-    pub icon: Option<Vec<u32>>,
+    pub icon: Option<Arc<[u32]>>,
     /// The icon is a picture (an avatar or logo override) rather than the app's own icon.
     pub picture: bool,
     /// The sender asked for a circular crop (`hint-crop="circle"`).
@@ -60,6 +67,8 @@ sqlite! {
     fn sqlite3_prepare_v2(db: Handle, sql: *const u8, bytes: i32, stmt: *mut Handle, tail: *mut *const u8) -> i32;
     fn sqlite3_bind_int64(stmt: Handle, index: i32, value: i64) -> i32;
     fn sqlite3_step(stmt: Handle) -> i32;
+    fn sqlite3_reset(stmt: Handle) -> i32;
+    fn sqlite3_clear_bindings(stmt: Handle) -> i32;
     fn sqlite3_column_int64(stmt: Handle, column: i32) -> i64;
     fn sqlite3_column_blob(stmt: Handle, column: i32) -> *const u8;
     fn sqlite3_column_text(stmt: Handle, column: i32) -> *const u8;
@@ -69,6 +78,57 @@ sqlite! {
 }
 const ROW: i32 = 100;
 const DONE: i32 = 101;
+const POLL_SQL: &str =
+    "select n.[Order], coalesce(h.PrimaryId, ''), n.Payload, n.ArrivalTime from Notification n \
+    left join NotificationHandler h on h.RecordId = n.HandlerId \
+    where n.[Order] > ?1 and n.Type = 'toast' collate nocase order by n.[Order]";
+
+struct ComGuard(bool);
+impl ComGuard {
+    unsafe fn enter() -> Self {
+        Self(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok())
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct Stmt(Handle);
+impl Drop for Stmt {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                sqlite3_finalize(self.0);
+            }
+        }
+    }
+}
+impl Stmt {
+    /// Executes the prepared statement with `?1` bound to `arg`, calling `row` for each result row.
+    /// Always resets the statement on return so SQLite releases any WAL read lock immediately.
+    unsafe fn query(&self, arg: i64, mut row: impl FnMut(Handle)) -> bool {
+        let _ = sqlite3_reset(self.0);
+        let _ = sqlite3_clear_bindings(self.0);
+        if sqlite3_bind_int64(self.0, 1, arg) != Some(0) {
+            return false;
+        }
+        let mut status;
+        while {
+            status = sqlite3_step(self.0);
+            status == Some(ROW)
+        } {
+            row(self.0);
+        }
+        let _ = sqlite3_reset(self.0);
+        status == Some(DONE)
+    }
+}
 
 struct Db(Handle);
 impl Drop for Db {
@@ -88,32 +148,32 @@ impl Db {
         let name = format!("{path}\0");
         let mut db = null_mut();
         // SQLITE_OPEN_READONLY: Windows owns the file; we only ever read it.
-        if sqlite3_open_v2(name.as_ptr(), &mut db, 1, std::ptr::null())? != 0 || db.is_null() {
+        if sqlite3_open_v2(name.as_ptr(), &mut db, 1, std::ptr::null()) != Some(0) || db.is_null() {
+            if !db.is_null() {
+                let _ = sqlite3_close_v2(db);
+            }
             return None;
         }
         sqlite3_busy_timeout(db, 1000);
         Some(Self(db))
     }
-    /// Runs `sql` with `?1` bound to `arg`, calling `row` for each result row.
-    /// Returns true only if the query completes normally (reaches SQLITE_DONE).
-    unsafe fn query(&self, sql: &str, arg: i64, mut row: impl FnMut(Handle)) -> bool {
+    unsafe fn prepare(&self, sql: &str) -> Option<Stmt> {
         let sql = format!("{sql}\0");
         let mut stmt = null_mut();
         if sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut stmt, null_mut()) != Some(0)
             || stmt.is_null()
         {
+            return None;
+        }
+        Some(Stmt(stmt))
+    }
+    /// Runs `sql` with `?1` bound to `arg`, calling `row` for each result row.
+    /// Returns true only if the query completes normally (reaches SQLITE_DONE).
+    unsafe fn query(&self, sql: &str, arg: i64, row: impl FnMut(Handle)) -> bool {
+        let Some(stmt) = self.prepare(sql) else {
             return false;
-        }
-        sqlite3_bind_int64(stmt, 1, arg);
-        let mut status;
-        while {
-            status = sqlite3_step(stmt);
-            status == Some(ROW)
-        } {
-            row(stmt);
-        }
-        sqlite3_finalize(stmt);
-        status == Some(DONE)
+        };
+        stmt.query(arg, row)
     }
 }
 
@@ -131,12 +191,90 @@ unsafe fn column_bytes(stmt: Handle, column: i32, blob: bool) -> Vec<u8> {
     std::slice::from_raw_parts(ptr, len as usize).to_vec()
 }
 
+/// Dropping `StopHandle` wakes the notification worker immediately and terminates it cleanly.
+pub struct StopHandle(Arc<StopSignal>);
+impl Drop for StopHandle {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+struct StopSignal {
+    stopped: AtomicBool,
+    event: Handle,
+}
+unsafe impl Send for StopSignal {}
+unsafe impl Sync for StopSignal {}
+impl StopSignal {
+    unsafe fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            event: CreateEventW(null_mut(), 1, 0, std::ptr::null()),
+        }
+    }
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if !self.event.is_null() {
+            unsafe {
+                SetEvent(self.event);
+            }
+        }
+    }
+    fn wait_ms(&self, ms: u32) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
+        if !self.event.is_null() {
+            unsafe {
+                WaitForSingleObject(self.event, ms);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(ms as u64));
+        }
+        self.is_stopped()
+    }
+}
+impl Drop for StopSignal {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            unsafe {
+                CloseHandle(self.event);
+            }
+        }
+    }
+}
+
+struct ChangeHandle(Handle);
+impl ChangeHandle {
+    fn is_valid(&self) -> bool {
+        !self.0.is_null() && self.0 as isize != -1
+    }
+    fn close(&mut self) {
+        if self.is_valid() {
+            unsafe {
+                FindCloseChangeNotification(self.0);
+            }
+        }
+        self.0 = null_mut();
+    }
+}
+impl Drop for ChangeHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Worker that reports each new toast once. Notifications already in the database at start-up
 /// are skipped. If `initial_last` is provided, it starts tracking from that Order baseline.
-pub fn start(initial_last: Option<i64>) -> Receiver<Notice> {
+pub fn start(initial_last: Option<i64>) -> (Receiver<Notice>, StopHandle) {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || unsafe { run(tx, initial_last) });
-    rx
+    let signal = Arc::new(unsafe { StopSignal::new() });
+    let worker_signal = signal.clone();
+    std::thread::spawn(move || unsafe { run(tx, initial_last, worker_signal) });
+    (rx, StopHandle(signal))
 }
 
 #[link(name = "kernel32")]
@@ -148,27 +286,48 @@ extern "system" {
     ) -> *mut std::ffi::c_void;
     fn FindNextChangeNotification(handle: *mut std::ffi::c_void) -> i32;
     fn FindCloseChangeNotification(handle: *mut std::ffi::c_void) -> i32;
+    fn CreateEventW(
+        security: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> Handle;
+    fn SetEvent(handle: Handle) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
     fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+    fn WaitForMultipleObjects(count: u32, handles: *const Handle, wait_all: i32, ms: u32) -> u32;
 }
 
 const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
 const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
 const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const SAFETY_POLL_MS: u32 = 15_000;
+const FALLBACK_POLL_MS: u32 = 2_000;
 
-unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>) {
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>, stop: Arc<StopSignal>) {
+    let _com = ComGuard::enter();
     let mut db = loop {
+        if stop.is_stopped() {
+            return;
+        }
         if let Some(db) = Db::open() {
             break db;
         }
-        std::thread::sleep(Duration::from_millis(1000));
+        if stop.wait_ms(1000) {
+            return;
+        }
     };
     let mut last = match initial_last {
         Some(l) => l,
         None => {
             let mut l = 0i64;
+            let mut backoff_ms = 200u32;
             loop {
+                if stop.is_stopped() {
+                    return;
+                }
                 let mut initialized = false;
                 if db.query(
                     "select max([Order]) from Notification where ?1=?1",
@@ -181,11 +340,18 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>) {
                 {
                     break l;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                if stop.wait_ms(backoff_ms) {
+                    return;
+                }
+                backoff_ms = (backoff_ms * 2).min(2000);
+                if let Some(new_db) = Db::open() {
+                    db = new_db;
+                }
             }
         }
     };
-    let mut apps: HashMap<String, (String, Option<Vec<u32>>)> = HashMap::new();
+    let mut poll_stmt = db.prepare(POLL_SQL);
+    let mut apps: HashMap<String, (String, Option<Arc<[u32]>>)> = HashMap::new();
 
     let notif_dir = std::env::var("LOCALAPPDATA").ok().map(|d| {
         let p = d + r"\Microsoft\Windows\Notifications";
@@ -193,48 +359,79 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>) {
             .chain(std::iter::once(0))
             .collect::<Vec<u16>>()
     });
-    let change_handle = notif_dir
-        .as_ref()
-        .map(|p| {
-            FindFirstChangeNotificationW(
-                p.as_ptr(),
-                1,
-                FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_SIZE,
-            )
-        })
-        .unwrap_or(std::ptr::null_mut());
-    let mut valid_handle = !change_handle.is_null() && change_handle as isize != -1;
+    let mut change = ChangeHandle(
+        notif_dir
+            .as_ref()
+            .map(|p| {
+                FindFirstChangeNotificationW(
+                    p.as_ptr(),
+                    1,
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE
+                        | FILE_NOTIFY_CHANGE_SIZE,
+                )
+            })
+            .unwrap_or(null_mut()),
+    );
 
     let mut consecutive_errors = 0;
     loop {
-        if valid_handle {
-            let res = WaitForSingleObject(change_handle, 500);
+        if stop.is_stopped() {
+            return;
+        }
+        if change.is_valid() && !stop.event.is_null() {
+            let handles = [stop.event, change.0];
+            let res = WaitForMultipleObjects(2, handles.as_ptr(), 0, SAFETY_POLL_MS);
             if res == WAIT_OBJECT_0 {
-                FindNextChangeNotification(change_handle);
-            } else if res != 0x102 {
-                valid_handle = false;
+                return;
+            } else if res == WAIT_OBJECT_0 + 1 {
+                if FindNextChangeNotification(change.0) == 0 {
+                    change.close();
+                } else {
+                    // Coalesce rapid -wal/-shm notification bursts before querying SQLite.
+                    while WaitForSingleObject(change.0, 0) == WAIT_OBJECT_0 {
+                        if FindNextChangeNotification(change.0) == 0 {
+                            change.close();
+                            break;
+                        }
+                    }
+                }
+            } else if res != WAIT_TIMEOUT {
+                change.close();
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(500));
+        } else if change.is_valid() {
+            let res = WaitForSingleObject(change.0, SAFETY_POLL_MS);
+            if stop.is_stopped() {
+                return;
+            }
+            if res == WAIT_OBJECT_0 {
+                if FindNextChangeNotification(change.0) == 0 {
+                    change.close();
+                }
+            } else if res != WAIT_TIMEOUT {
+                change.close();
+            }
+        } else if stop.wait_ms(FALLBACK_POLL_MS) {
+            return;
         }
 
+        if stop.is_stopped() {
+            return;
+        }
+        if poll_stmt.is_none() {
+            poll_stmt = db.prepare(POLL_SQL);
+        }
         let mut rows = Vec::new();
-        let ok = db.query(
-            "select n.[Order], coalesce(h.PrimaryId, ''), n.Payload, n.ArrivalTime from Notification n \
-             left join NotificationHandler h on h.RecordId = n.HandlerId \
-             where n.[Order] > ?1 and lower(n.Type) = 'toast' order by n.[Order]",
-            last,
-            |stmt| {
+        let ok = poll_stmt.as_ref().is_some_and(|stmt| {
+            stmt.query(last, |stmt| {
                 rows.push((
                     sqlite3_column_int64(stmt, 0).unwrap_or(0),
                     String::from_utf8_lossy(&column_bytes(stmt, 1, false)).into_owned(),
                     String::from_utf8_lossy(&column_bytes(stmt, 2, true)).into_owned(),
                     sqlite3_column_int64(stmt, 3).unwrap_or(0),
                 ))
-            },
-        );
+            })
+        });
         if !ok {
             consecutive_errors += 1;
             if consecutive_errors >= 5 {
@@ -242,8 +439,10 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>) {
                     "notifications",
                     "Notification database queries failed repeatedly; reopening database",
                 );
+                poll_stmt = None;
                 if let Some(new_db) = Db::open() {
                     db = new_db;
+                    poll_stmt = db.prepare(POLL_SQL);
                     consecutive_errors = 0;
                 }
             }
@@ -256,10 +455,16 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>) {
             let Some(toast) = parse_toast(&payload) else {
                 continue;
             };
-            let (app, app_icon) = apps
+            if apps.len() >= APPS_CACHE_CAP && !apps.contains_key(&aumid) {
+                apps.clear();
+            }
+            let (app, cached_icon) = apps
                 .entry(aumid.clone())
-                .or_insert_with(|| app_info(&aumid))
-                .clone();
+                .or_insert_with(|| app_info(&aumid));
+            let app = app.clone();
+            let picture = toast.image.as_deref().and_then(load_picture);
+            let is_picture = picture.is_some();
+            let icon = picture.or_else(|| cached_icon.clone());
             let title = if toast.title.is_empty() {
                 if !app.is_empty() {
                     app.clone()
@@ -269,21 +474,17 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>) {
             } else {
                 toast.title
             };
-            let picture = toast.image.as_deref().and_then(load_picture);
             let notice = Notice {
                 app,
                 title,
                 body: toast.body,
-                picture: picture.is_some(),
-                icon: picture.or(app_icon),
+                picture: is_picture,
+                icon,
                 circle: toast.circle,
                 aumid,
                 arrival,
             };
             if tx.send(notice).is_err() {
-                if valid_handle {
-                    FindCloseChangeNotification(change_handle);
-                }
                 return;
             }
         }
@@ -294,7 +495,7 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>) {
 /// returning the notices and the highest [Order] encountered.
 pub fn load_recent_with_order(limit: usize) -> (Vec<Notice>, i64) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard::enter();
         let Some(db) = Db::open() else {
             return (Vec::new(), 0);
         };
@@ -303,7 +504,7 @@ pub fn load_recent_with_order(limit: usize) -> (Vec<Notice>, i64) {
         db.query(
             "select n.[Order], coalesce(h.PrimaryId, ''), n.Payload, n.ArrivalTime from Notification n \
              left join NotificationHandler h on h.RecordId = n.HandlerId \
-             where lower(n.Type) = 'toast' order by n.[Order] desc limit ?1",
+             where n.Type = 'toast' collate nocase order by n.[Order] desc limit ?1",
             limit as i64,
             |stmt| {
                 let order = sqlite3_column_int64(stmt, 0).unwrap_or(0);
@@ -315,16 +516,19 @@ pub fn load_recent_with_order(limit: usize) -> (Vec<Notice>, i64) {
                 ));
             },
         );
-        let mut apps: HashMap<String, (String, Option<Vec<u32>>)> = HashMap::new();
+        let mut apps: HashMap<String, (String, Option<Arc<[u32]>>)> = HashMap::new();
         let mut notices = Vec::with_capacity(rows.len());
         for (aumid, payload, arrival) in rows {
             let Some(toast) = parse_toast(&payload) else {
                 continue;
             };
-            let (app, app_icon) = apps
+            let (app, cached_icon) = apps
                 .entry(aumid.clone())
-                .or_insert_with(|| app_info(&aumid))
-                .clone();
+                .or_insert_with(|| app_info(&aumid));
+            let app = app.clone();
+            let picture = toast.image.as_deref().and_then(load_picture);
+            let is_picture = picture.is_some();
+            let icon = picture.or_else(|| cached_icon.clone());
             let title = if toast.title.is_empty() {
                 if !app.is_empty() {
                     app.clone()
@@ -334,13 +538,12 @@ pub fn load_recent_with_order(limit: usize) -> (Vec<Notice>, i64) {
             } else {
                 toast.title
             };
-            let picture = toast.image.as_deref().and_then(load_picture);
             notices.push(Notice {
                 app,
                 title,
                 body: toast.body,
-                picture: picture.is_some(),
-                icon: picture.or(app_icon),
+                picture: is_picture,
+                icon,
                 circle: toast.circle,
                 aumid,
                 arrival,
@@ -573,7 +776,7 @@ fn unescape_xml(s: &str) -> String {
 }
 
 /// A logo-override picture from disk, square-cropped, as premultiplied BGRA.
-fn load_picture(path: &str) -> Option<Vec<u32>> {
+fn load_picture(path: &str) -> Option<Arc<[u32]>> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() > 8_000_000 {
         return None;
@@ -586,19 +789,19 @@ fn load_picture(path: &str) -> Option<Vec<u32>> {
             image::imageops::FilterType::Triangle,
         )
         .to_rgba8();
-    Some(
-        img.pixels()
-            .map(|p| {
-                let a = p[3] as u32;
-                let pm = |c: u8| c as u32 * a / 255;
-                (a << 24) | (pm(p[0]) << 16) | (pm(p[1]) << 8) | pm(p[2])
-            })
-            .collect(),
-    )
+    let pixels: Vec<u32> = img
+        .pixels()
+        .map(|p| {
+            let a = p[3] as u32;
+            let pm = |c: u8| c as u32 * a / 255;
+            (a << 24) | (pm(p[0]) << 16) | (pm(p[1]) << 8) | pm(p[2])
+        })
+        .collect();
+    Some(pixels.into())
 }
 
 /// The app's display name and icon from the shell's Apps folder (what Start shows).
-unsafe fn app_info(aumid: &str) -> (String, Option<Vec<u32>>) {
+unsafe fn app_info(aumid: &str) -> (String, Option<Arc<[u32]>>) {
     let fallback = aumid.rsplit(['!', '.']).next().unwrap_or(aumid).to_string();
     let Ok(item) = SHCreateItemInKnownFolder::<_, IShellItem>(
         &FOLDERID_AppsFolder,
@@ -639,8 +842,60 @@ unsafe fn app_info(aumid: &str) -> (String, Option<Vec<u32>>) {
     (name, icon)
 }
 
+/// Normalizes a 32-bit BGRA bitmap into `ICON_PX`² premultiplied BGRA pixels.
+/// Skips `RgbaImage` allocation and resizing when the bitmap is already `ICON_PX` × `ICON_PX`.
+fn finalize_bitmap_pixels(mut raw: Vec<u32>, w: usize, h: usize) -> Vec<u32> {
+    // Some shell bitmaps carry straight alpha, some premultiplied; any channel above alpha means straight.
+    let straight = raw.iter().any(|&p| {
+        let a = p >> 24;
+        (p >> 16 & 255) > a || (p >> 8 & 255) > a || (p & 255) > a
+    });
+    let all_clear = raw.iter().all(|&p| p >> 24 == 0);
+    if w == ICON_PX && h == ICON_PX {
+        if all_clear {
+            for p in &mut raw {
+                *p |= 0xff00_0000;
+            }
+        } else if straight {
+            for p in &mut raw {
+                let a = *p >> 24;
+                let r = ((*p >> 16) & 255) * a / 255;
+                let g = ((*p >> 8) & 255) * a / 255;
+                let b = (*p & 255) * a / 255;
+                *p = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return raw;
+    }
+    let rgba = image::RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+        let p = raw[(y * w as u32 + x) as usize];
+        let a = if all_clear { 255 } else { (p >> 24) as u8 };
+        let un = |c: u32| {
+            if straight || a == 0 || all_clear {
+                c as u8
+            } else {
+                (c * 255 / a as u32).min(255) as u8
+            }
+        };
+        image::Rgba([un(p >> 16 & 255), un(p >> 8 & 255), un(p & 255), a])
+    });
+    let img = image::imageops::resize(
+        &rgba,
+        ICON_PX as u32,
+        ICON_PX as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    img.pixels()
+        .map(|p| {
+            let a = p[3] as u32;
+            let pm = |c: u8| c as u32 * a / 255;
+            (a << 24) | (pm(p[0]) << 16) | (pm(p[1]) << 8) | pm(p[2])
+        })
+        .collect()
+}
+
 /// Reads a shell bitmap as ICON_PX² premultiplied BGRA (scaled down if the shell gave a bigger one).
-unsafe fn bitmap_pixels(bitmap: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<Vec<u32>> {
+unsafe fn bitmap_pixels(bitmap: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<Arc<[u32]>> {
     let dc = CreateCompatibleDC(None);
     let mut info = BITMAPINFO::default();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -670,39 +925,7 @@ unsafe fn bitmap_pixels(bitmap: windows::Win32::Graphics::Gdi::HBITMAP) -> Optio
     if lines == 0 {
         return None;
     }
-    // Some shell bitmaps carry straight alpha, some premultiplied; any channel above alpha means straight.
-    let straight = raw.iter().any(|&p| {
-        let a = p >> 24;
-        (p >> 16 & 255) > a || (p >> 8 & 255) > a || (p & 255) > a
-    });
-    let all_clear = raw.iter().all(|&p| p >> 24 == 0);
-    let rgba = image::RgbaImage::from_fn(w as u32, h as u32, |x, y| {
-        let p = raw[(y * w as u32 + x) as usize];
-        let a = if all_clear { 255 } else { (p >> 24) as u8 };
-        let un = |c: u32| {
-            if straight || a == 0 || all_clear {
-                c as u8
-            } else {
-                (c * 255 / a as u32).min(255) as u8
-            }
-        };
-        image::Rgba([un(p >> 16 & 255), un(p >> 8 & 255), un(p & 255), a])
-    });
-    let img = image::imageops::resize(
-        &rgba,
-        ICON_PX as u32,
-        ICON_PX as u32,
-        image::imageops::FilterType::Triangle,
-    );
-    Some(
-        img.pixels()
-            .map(|p| {
-                let a = p[3] as u32;
-                let pm = |c: u8| c as u32 * a / 255;
-                (a << 24) | (pm(p[0]) << 16) | (pm(p[1]) << 8) | pm(p[2])
-            })
-            .collect(),
-    )
+    Some(finalize_bitmap_pixels(raw, w as usize, h as usize).into())
 }
 
 #[cfg(test)]
@@ -807,7 +1030,7 @@ mod live {
     #[test]
     #[ignore]
     fn test_start_receives_toast() {
-        let rx = start(None);
+        let (rx, _stop) = start(None);
         // Give worker thread a moment to initialize and query max order
         std::thread::sleep(Duration::from_millis(500));
         let title_rand = format!(
@@ -946,5 +1169,54 @@ mod leak {
                 start.elapsed().as_secs_f64() * 1000. / 3000.
             );
         }
+    }
+
+    #[test]
+    fn finalize_bitmap_pixels_fast_paths_exact_icon_size() {
+        let len = ICON_PX * ICON_PX;
+        // Already premultiplied 96x96 passes straight through unchanged.
+        let premul = vec![0x8040_2010u32; len];
+        assert_eq!(
+            finalize_bitmap_pixels(premul.clone(), ICON_PX, ICON_PX),
+            premul
+        );
+
+        // All-zero alpha 96x96 becomes opaque in place.
+        let clear = vec![0x0012_3456u32; len];
+        let opaque = finalize_bitmap_pixels(clear, ICON_PX, ICON_PX);
+        assert!(opaque.iter().all(|&p| p == 0xff12_3456));
+
+        // Straight alpha 96x96 premultiplies RGB channels in place.
+        let straight = vec![0x80ff_0080u32; len];
+        let out = finalize_bitmap_pixels(straight, ICON_PX, ICON_PX);
+        let expected_r = (255u32 * 0x80) / 255;
+        let expected_b = (0x80u32 * 0x80) / 255;
+        assert_eq!(out[0], (0x80 << 24) | (expected_r << 16) | expected_b);
+
+        // Oversized bitmaps resize down to ICON_PX x ICON_PX.
+        let big = vec![0xff20_4060u32; 128 * 128];
+        let resized = finalize_bitmap_pixels(big, 128, 128);
+        assert_eq!(resized.len(), len);
+        assert_eq!(resized[0] >> 24, 0xff);
+    }
+
+    #[test]
+    fn notice_icon_shares_arc_buffer_on_clone() {
+        let pixels: Arc<[u32]> = vec![0xff01_0203u32; ICON_PX * ICON_PX].into();
+        let n = Notice {
+            aumid: "App.Test".into(),
+            app: "Test".into(),
+            title: "Hi".into(),
+            body: "Body".into(),
+            icon: Some(pixels),
+            picture: false,
+            circle: false,
+            arrival: 1,
+        };
+        let cloned = n.clone();
+        assert!(Arc::ptr_eq(
+            n.icon.as_ref().unwrap(),
+            cloned.icon.as_ref().unwrap()
+        ));
     }
 }

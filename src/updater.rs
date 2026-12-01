@@ -16,6 +16,31 @@ mod tests {
         }
     }
     #[test]
+    fn updater_poll_clears_rx_after_terminal_events_and_disconnect() {
+        let mut u = Updater::default();
+        let (tx, rx) = mpsc::channel();
+        u.rx = Some(rx);
+        u.phase = Phase::Downloading;
+
+        tx.send(Event::Progress(512, 1024)).unwrap();
+        assert!(u.poll());
+        assert_eq!(u.progress, (512, 1024));
+        assert!(u.rx.is_some());
+        assert!(!u.poll());
+
+        tx.send(Event::Checked(None)).unwrap();
+        assert!(u.poll());
+        assert!(u.phase == Phase::Idle);
+        assert!(u.rx.is_none());
+        assert!(!u.poll());
+
+        let (tx2, rx2) = mpsc::channel();
+        u.rx = Some(rx2);
+        drop(tx2);
+        assert!(!u.poll());
+        assert!(u.rx.is_none());
+    }
+    #[test]
     fn updater_versions_compare_numerically_and_reject_prerelease() {
         assert!(version("v0.10.0").unwrap() > version("0.2.9").unwrap());
         for bad in ["1.2", "1.2.3-beta", "1.2.3/evil", "01.2.3", "1.2.3.4"] {
@@ -313,45 +338,61 @@ impl Updater {
         self.status = "Cancelling...".into();
     }
     pub fn poll(&mut self) -> bool {
-        let events: Vec<_> = self
-            .rx
-            .as_ref()
-            .map(|r| r.try_iter().collect())
-            .unwrap_or_default();
-        let changed = !events.is_empty();
-        for event in events {
-            match event {
-                Event::Checked(Some(r)) => {
-                    crate::diagnostics::info("updater", "New stable release available");
-                    self.status = format!("Version {} available", r.tag);
-                    self.release = Some(r);
-                    self.phase = Phase::Available;
+        let Some(rx) = self.rx.as_ref() else {
+            return false;
+        };
+        let mut changed = false;
+        let mut clear_rx = false;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    changed = true;
+                    match event {
+                        Event::Checked(Some(r)) => {
+                            crate::diagnostics::info("updater", "New stable release available");
+                            self.status = format!("Version {} available", r.tag);
+                            self.release = Some(r);
+                            self.phase = Phase::Available;
+                            clear_rx = true;
+                        }
+                        Event::Checked(None) => {
+                            crate::diagnostics::info("updater", "Installed version is up to date");
+                            self.phase = Phase::Idle;
+                            self.release = None;
+                            self.status = "You're up to date".into();
+                            clear_rx = true;
+                        }
+                        Event::Progress(n, total) => self.progress = (n, total),
+                        Event::Ready(p) => {
+                            crate::diagnostics::info(
+                                "updater",
+                                "Update size and SHA-256 verified; ready to install",
+                            );
+                            self.phase = Phase::Ready;
+                            self.staged = Some(p);
+                            self.status = "Ready to install".into();
+                            clear_rx = true;
+                        }
+                        Event::Failed(e) => {
+                            crate::diagnostics::error(
+                                "updater",
+                                "Update operation failed; details are shown in Updates UI",
+                            );
+                            self.phase = Phase::Error;
+                            self.status = e;
+                            clear_rx = true;
+                        }
+                    }
                 }
-                Event::Checked(None) => {
-                    crate::diagnostics::info("updater", "Installed version is up to date");
-                    self.phase = Phase::Idle;
-                    self.release = None;
-                    self.status = "You're up to date".into();
-                }
-                Event::Progress(n, total) => self.progress = (n, total),
-                Event::Ready(p) => {
-                    crate::diagnostics::info(
-                        "updater",
-                        "Update size and SHA-256 verified; ready to install",
-                    );
-                    self.phase = Phase::Ready;
-                    self.staged = Some(p);
-                    self.status = "Ready to install".into();
-                }
-                Event::Failed(e) => {
-                    crate::diagnostics::error(
-                        "updater",
-                        "Update operation failed; details are shown in Updates UI",
-                    );
-                    self.phase = Phase::Error;
-                    self.status = e;
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    clear_rx = true;
+                    break;
                 }
             }
+        }
+        if clear_rx {
+            self.rx = None;
         }
         changed
     }
@@ -429,8 +470,15 @@ fn check_release(cancel: &AtomicBool) -> Result<Option<Release>> {
 fn download_release(r: &Release, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> Result<PathBuf> {
     let bytes = get(&r.manifest_url, 16384, cancel, |_, _| {})?;
     let m = manifest(&bytes, &r.tag)?;
+    let mut last_emit: Option<std::time::Instant> = None;
     let exe = get(&r.url, m.size, cancel, |n, _| {
-        let _ = tx.send(Event::Progress(n, m.size));
+        let now = std::time::Instant::now();
+        if n >= m.size
+            || last_emit.map_or(true, |t| now.duration_since(t) >= Duration::from_millis(50))
+        {
+            last_emit = Some(now);
+            let _ = tx.send(Event::Progress(n, m.size));
+        }
     })?;
     validate_payload(&exe, &m)?;
     if cancel.load(Ordering::Relaxed) {
@@ -605,7 +653,7 @@ pub(crate) fn get(
                 "Update server returned HTTP {status}. Try again later."
             ));
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity((limit as usize).min(4 * 1024 * 1024));
         let start = std::time::Instant::now();
         let mut buffer = [0u8; 65536];
         loop {

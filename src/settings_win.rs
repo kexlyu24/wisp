@@ -16,8 +16,7 @@ use crate::{
     Paint, Point, PostMessageW, Rect, RegisterClassExW, ReleaseCapture, SelectObject, SendMessageW,
     SetBkMode, SetCapture, SetForegroundWindow, SetTextColor, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, Size, State, SystemParametersInfoW, TrackMouseEvent, UpdateLayeredWindow,
-    WindowClass, BLUE, GREEN, PACE_MOTION, SECONDARY, SETTING_ROWS, TERTIARY, WHITE,
-    WM_SETTINGS_IMPORT_BG,
+    WindowClass, BLUE, GREEN, SECONDARY, SETTING_ROWS, TERTIARY, WHITE, WM_SETTINGS_IMPORT_BG,
 };
 
 #[repr(C)]
@@ -715,7 +714,7 @@ impl SettingsWindow {
         Self::paint(state);
         ShowWindow(win_hwnd, 5);
         SetForegroundWindow(win_hwnd);
-        state.pace.store(PACE_MOTION, Ordering::Relaxed);
+        state.wake_motion();
         if !state.main_hwnd.is_null() {
             InvalidateRect(state.main_hwnd, std::ptr::null(), 0);
         }
@@ -738,7 +737,7 @@ impl SettingsWindow {
             state.settings_win.hide();
         } else {
             state.settings_win.begin_hide();
-            state.pace.store(PACE_MOTION, Ordering::Relaxed);
+            state.wake_motion();
         }
     }
 
@@ -938,7 +937,7 @@ impl SettingsWindow {
             }
             _ => {}
         }
-        state.pace.store(PACE_MOTION, Ordering::Relaxed);
+        state.wake_motion();
         if state.settings_win.is_open() && !state.settings_win.hwnd.is_null() {
             Self::paint(state);
         }
@@ -2146,8 +2145,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             let hit = hit_test(SettingsWindow::hit_context(s), x, y);
             if s.settings_win.hover != hit {
                 s.settings_win.hover = hit;
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 SettingsWindow::paint(s);
             }
             0
@@ -2163,8 +2161,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 changed = true;
             }
             if changed {
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 SettingsWindow::paint(s);
             }
             0
@@ -2187,8 +2184,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 SetCapture(hwnd);
                 s.settings.bg_blur = blur_from_x(x);
                 s.apply_settings();
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
@@ -2198,8 +2194,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             s.settings_win.pressed = hit;
             if hit != HIT_NONE {
                 SetCapture(hwnd);
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
             }
             SettingsWindow::paint(s);
             0
@@ -2210,8 +2205,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                     s.settings_win.blur_drag = false;
                     s.settings_win.pressed = HIT_NONE;
                     ReleaseCapture();
-                    s.pace
-                        .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                    s.wake_motion();
                     if s.settings_win.is_open() {
                         SettingsWindow::paint(s);
                     }
@@ -2236,8 +2230,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if !s.smoke {
                     s.settings.save();
                 }
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
@@ -2251,8 +2244,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 ReleaseCapture();
             }
             if pressed != HIT_NONE || prev_hover != hit {
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
             }
             if hit != HIT_NONE && hit == pressed {
                 SettingsWindow::handle_click(s, hit);
@@ -2274,8 +2266,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if !s.smoke {
                     s.settings.save();
                 }
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
@@ -2283,8 +2274,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             } else if s.settings_win.pressed != HIT_NONE || s.settings_win.hover != HIT_NONE {
                 s.settings_win.pressed = HIT_NONE;
                 s.settings_win.hover = HIT_NONE;
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 if s.settings_win.is_open() {
                     SettingsWindow::paint(s);
                 }
