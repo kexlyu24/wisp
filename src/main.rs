@@ -1176,6 +1176,7 @@ struct State {
     last_sample: f64,
     dragging_out: bool,
     shelf_saved: String,
+    shelf_load_rx: Option<std::sync::mpsc::Receiver<(Vec<ShelfItem>, String)>>,
     tray: Option<tray::Tray>,
     shelf_scroll: f64,
     shelf_hover: i32,
@@ -1203,6 +1204,7 @@ struct State {
     drag_target: Option<usize>,
     ole_drag_target: Option<usize>,
     notify_rx: Option<std::sync::mpsc::Receiver<notify::Notice>>,
+    notify_history_rx: Option<std::sync::mpsc::Receiver<Vec<notify::Notice>>>,
     notify_stop: Option<notify::StopHandle>,
     notices: std::collections::VecDeque<notify::Notice>,
     notice: Option<notify::Notice>,
@@ -1233,7 +1235,12 @@ struct State {
     web_drop_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     web_drop_status: String,
     shelf_alert: Option<String>,
+    quick_icons: QuickIconCache,
+    bg_custom_exists: bool,
+    bg_custom_base: Option<(usize, usize, Vec<u32>)>,
     bg_custom_pixels: Option<(usize, usize, Vec<u32>)>,
+    bg_custom_worker: Option<CustomBgWorker>,
+    bg_custom_gen: u64,
     /// Frosted glass: the blurred, tinted capture of what is behind the panel (DIB-sized, opaque),
     /// made on a short-lived thread so the ~20 ms capture and blur never stall a frame.
     backdrop: std::sync::Arc<std::sync::Mutex<Option<Vec<u32>>>>,
@@ -1250,6 +1257,9 @@ struct State {
     cover_checked: std::time::Instant,
     cover_switched: std::time::Instant,
     cover_w: f64,
+    cover_worker: Option<CoverWorker>,
+    cover_in_flight: bool,
+    cover_gen: u64,
     fullscreen_mode: FullscreenMode,
     fullscreen_checked: Option<std::time::Instant>,
 }
@@ -1322,48 +1332,90 @@ impl State {
             (Some(tx), Some(rx))
         };
         let volume = volume::Volume::none();
-        let shelf_items = if smoke { Vec::new() } else { load_shelf() };
-        let shelf_saved = serialize_shelf(&shelf_items);
         let (vol_level, vol_muted) = volume.get().unwrap_or((-1., false));
         let loaded_settings = if smoke {
             settings::Settings::default()
         } else {
             settings::Settings::load()
         };
-        let mut bg_custom_pixels = None;
-        if !smoke {
-            if let Some(bg_path) = tasks::data_path("background.png") {
-                if bg_path.exists() {
-                    if let Some(path_str) = bg_path.to_str() {
-                        let h = (DIB_H * scale).ceil() as usize;
-                        bg_custom_pixels = prepare_custom_bg(
-                            path_str,
-                            stride,
-                            h,
-                            loaded_settings.bg_blur,
-                            loaded_settings.bg_pos,
-                            loaded_settings.bg_opacity,
-                        );
-                    }
-                }
-            }
-        }
-        let (notif_history, max_order) = if smoke || !loaded_settings.notifications {
-            (Vec::new(), 0)
+        let bg_custom_exists =
+            !smoke && tasks::data_path("background.png").is_some_and(|bg_path| bg_path.exists());
+        let (notify_rx, notify_history_rx, notify_stop) = if smoke || !loaded_settings.notifications
+        {
+            (None, None, None)
         } else {
-            notify::load_recent_with_order(30)
-        };
-        let (notify_rx, notify_stop) = if smoke || !loaded_settings.notifications {
-            (None, None)
-        } else {
-            let (rx, stop) = notify::start(if max_order > 0 { Some(max_order) } else { None });
-            (Some(rx), Some(stop))
+            let (rx, hist_rx, stop) = notify::start_with_history(30);
+            (Some(rx), Some(hist_rx), Some(stop))
         };
         let receiver = if smoke {
             std::sync::mpsc::channel().1
         } else {
             media::start()
         };
+        let wake = std::sync::Arc::new(WakeEvent::new());
+        let shelf_load_rx = if smoke {
+            None
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake_shelf = wake.clone();
+            std::thread::Builder::new()
+                .name("wisp-shelf-load".into())
+                .spawn(move || {
+                    let items = load_shelf();
+                    let saved = serialize_shelf(&items);
+                    let _ = tx.send((items, saved));
+                    wake_shelf.signal();
+                })
+                .ok();
+            Some(rx)
+        };
+        let cover_worker = if smoke {
+            None
+        } else {
+            Some(CoverWorker::start(wake.clone()))
+        };
+        let quick_icons = if smoke {
+            QuickIconCache::disabled()
+        } else {
+            QuickIconCache::start(wake.clone())
+        };
+        let bg_custom_worker = if smoke {
+            None
+        } else {
+            Some(CustomBgWorker::start(wake.clone()))
+        };
+        let mut bg_custom_gen = 0u64;
+        if !smoke && bg_custom_exists && loaded_settings.bg_style == 4 {
+            if let (Some(worker), Some(bg_path)) =
+                (&bg_custom_worker, tasks::data_path("background.png"))
+            {
+                if let Some(path_str) = bg_path.to_str() {
+                    bg_custom_gen = 1;
+                    let h = (DIB_H * scale).ceil() as usize;
+                    let _ = worker.tx.send(CustomBgJob {
+                        path: path_str.to_string(),
+                        copy_to: None,
+                        target_w: stride,
+                        target_h: h,
+                        blur: loaded_settings.bg_blur,
+                        pos: loaded_settings.bg_pos,
+                        generation: bg_custom_gen,
+                        set_style_image: false,
+                    });
+                }
+            }
+        }
+        let quick_items = if smoke {
+            tasks::default_quick_items()
+        } else {
+            tasks::load_quick_items()
+        };
+        if !smoke {
+            let icon_px = (30. * scale).round().max(1.) as usize;
+            for item in quick_items.iter().take(6) {
+                quick_icons.prefetch(&item.command, icon_px);
+            }
+        }
         Self {
             expanded: false,
             progress: 0.,
@@ -1400,12 +1452,12 @@ impl State {
             renderer,
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             pace: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PACE_MOTION)),
-            wake: std::sync::Arc::new(WakeEvent::new()),
+            wake,
             menu_active: false,
             modal_dialog_open: false,
             last_minute: now.minute,
             last_caret_phase: -1,
-            shelf_items,
+            shelf_items: Vec::new(),
             active_tab: 0,
             tab_from: TAB_MUSIC,
             tab_to: TAB_MUSIC,
@@ -1424,11 +1476,7 @@ impl State {
             input_editors: [100, 80, 80, QUICK_CMD_LIMIT].map(todo_input::Editor::with_limit),
             todo_editing: false,
             todo_scroll: 0,
-            quick_items: if smoke {
-                tasks::default_quick_items()
-            } else {
-                tasks::load_quick_items()
-            },
+            quick_items,
             quick_input: String::new(),
             quick_editing: false,
             quick_scroll: 0,
@@ -1517,7 +1565,8 @@ impl State {
             clyric_key: (-2, false),
             last_sample: -1.,
             dragging_out: false,
-            shelf_saved,
+            shelf_saved: String::new(),
+            shelf_load_rx,
             tray: if smoke {
                 None
             } else {
@@ -1549,6 +1598,7 @@ impl State {
             drag_target: None,
             ole_drag_target: None,
             notify_rx,
+            notify_history_rx,
             notify_stop,
             notices: std::collections::VecDeque::new(),
             notice: None,
@@ -1556,7 +1606,7 @@ impl State {
             notice_t: 0.,
             notice_v: 0.,
             notice_hover: false,
-            notif_history,
+            notif_history: Vec::new(),
             notif_scroll: 0,
             notif_scroll_pos: 0.,
             notif_scroll_vel: 0.,
@@ -1582,6 +1632,9 @@ impl State {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            cover_worker,
+            cover_in_flight: false,
+            cover_gen: 0,
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
             settings: loaded_settings,
@@ -1592,7 +1645,12 @@ impl State {
             web_drop_rx: None,
             web_drop_status: String::new(),
             shelf_alert: None,
-            bg_custom_pixels,
+            quick_icons,
+            bg_custom_exists,
+            bg_custom_base: None,
+            bg_custom_pixels: None,
+            bg_custom_worker,
+            bg_custom_gen,
             backdrop: Default::default(),
             backdrop_busy: Default::default(),
             backdrop_at: None,
@@ -1769,19 +1827,63 @@ impl State {
         let next = detect_fullscreen_mode(hwnd, self.settings_win.hwnd());
         self.apply_fullscreen_mode(hwnd, next);
     }
-    /// Checks a few times a second whether the closed notch would cover another window (say, a maximized
-    /// browser's tabs). A change must be seen twice in a row, so windows passing by don't make it flicker.
+    /// Checks a few times a second on a persistent worker thread whether the closed notch would
+    /// cover another window (say, a maximized browser's tabs). A change must be seen twice in a
+    /// row, so windows passing by don't make it flicker.
     unsafe fn update_cover(&mut self, hwnd: Hwnd, now: std::time::Instant) {
         if self.smoke
             || !self.settings.minimal_when_covering
             || self.fullscreen_mode != FullscreenMode::None
         {
             self.covered = false;
+            self.cover_in_flight = false;
+            self.cover_gen = self.cover_gen.wrapping_add(1);
+            if let Some(w) = &self.cover_worker {
+                while w.rx.try_recv().is_ok() {}
+            }
             return;
         }
-        if now.duration_since(self.cover_checked) < std::time::Duration::from_millis(250) {
+        // Apply any completed background observation first (discarding stale generations).
+        let mut completed = None;
+        if let Some(w) = &self.cover_worker {
+            while let Ok(res) = w.rx.try_recv() {
+                if res.generation == self.cover_gen {
+                    self.cover_in_flight = false;
+                    completed = Some(res.covers);
+                }
+            }
+        }
+        if let Some(covers) = completed {
+            if !self.expanded && self.notice.is_none() {
+                let since = now.duration_since(self.cover_switched).as_secs_f64();
+                let next = cover_step(
+                    self.covered,
+                    &mut self.cover_pending,
+                    &mut self.cover_count,
+                    since,
+                    covers,
+                );
+                if next != self.covered {
+                    self.covered = next;
+                    self.cover_switched = now;
+                    if next {
+                        self.cover_w = self.col_base_w();
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+        }
+        if self.expanded || self.notice.is_some() {
             return;
         }
+        if self.cover_in_flight
+            || now.duration_since(self.cover_checked) < std::time::Duration::from_millis(250)
+        {
+            return;
+        }
+        let Some(worker) = &self.cover_worker else {
+            return;
+        };
         self.cover_checked = now;
         // While shrunk, check the widest the notch has been since (lyric lines change its width), so a
         // shorter line can't make the notch pop back out.
@@ -1804,63 +1906,50 @@ impl State {
         // or tab strip is one flat color, while tabs, text or icons reaching the notch are not. While the
         // notch is normal only thin strips just beside it are visible; once it is a sliver, the area under
         // it shows too, so it grows back only when that whole area is clear again.
-        if self.expanded || self.notice.is_some() {
-            return;
+        let (gap, strip, bottom) = (self.px(2.), self.px(14.), footprint.bottom);
+        let mut areas = Vec::with_capacity(5);
+        areas.push(Rect {
+            left: footprint.left - gap - strip,
+            top: 0,
+            right: footprint.left - gap,
+            bottom,
+        });
+        areas.push(Rect {
+            left: footprint.right + gap,
+            top: 0,
+            right: footprint.right + gap + strip,
+            bottom,
+        });
+        if self.covered && self.mini_t > 0.99 {
+            let mini = self.px(MINI_W) / 2 + self.px(8.);
+            areas.push(Rect {
+                left: footprint.left,
+                top: 0,
+                right: screen / 2 - mini,
+                bottom,
+            });
+            areas.push(Rect {
+                left: screen / 2 + mini,
+                top: 0,
+                right: footprint.right,
+                bottom,
+            });
+            areas.push(Rect {
+                left: screen / 2 - mini,
+                top: self.px(MINI_H) + gap,
+                right: screen / 2 + mini,
+                bottom,
+            });
         }
-        let covers = covers_window(hwnd, footprint) && {
-            let (gap, strip, bottom) = (self.px(2.), self.px(14.), footprint.bottom);
-            let mut areas = vec![
-                Rect {
-                    left: footprint.left - gap - strip,
-                    top: 0,
-                    right: footprint.left - gap,
-                    bottom,
-                },
-                Rect {
-                    left: footprint.right + gap,
-                    top: 0,
-                    right: footprint.right + gap + strip,
-                    bottom,
-                },
-            ];
-            if self.covered && self.mini_t > 0.99 {
-                let mini = self.px(MINI_W) / 2 + self.px(8.);
-                areas.push(Rect {
-                    left: footprint.left,
-                    top: 0,
-                    right: screen / 2 - mini,
-                    bottom,
-                });
-                areas.push(Rect {
-                    left: screen / 2 + mini,
-                    top: 0,
-                    right: footprint.right,
-                    bottom,
-                });
-                areas.push(Rect {
-                    left: screen / 2 - mini,
-                    top: self.px(MINI_H) + gap,
-                    right: screen / 2 + mini,
-                    bottom,
-                });
-            }
-            !screen_is_flat(&areas)
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        let job = CoverJob {
+            own: hwnd as usize,
+            footprint,
+            areas,
+            generation: self.cover_gen,
         };
-        let since = now.duration_since(self.cover_switched).as_secs_f64();
-        let next = cover_step(
-            self.covered,
-            &mut self.cover_pending,
-            &mut self.cover_count,
-            since,
-            covers,
-        );
-        if next != self.covered {
-            self.covered = next;
-            self.cover_switched = now;
-            if next {
-                self.cover_w = self.col_base_w();
-            }
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+        if worker.tx.send(job).is_ok() {
+            self.cover_in_flight = true;
         }
     }
     /// Index of the lyric line being sung (or evenly estimated from `play_pos / duration` for plain lyrics), -1 before the first synced line.
@@ -4486,6 +4575,28 @@ impl State {
     }
     /// Pulls new notifications, starts the next one when the notch is free, and retires finished ones.
     unsafe fn update_notices(&mut self, hwnd: Hwnd, now: std::time::Instant) {
+        let hist_event = self.notify_history_rx.as_ref().map(|rx| rx.try_recv());
+        match hist_event {
+            Some(Ok(history)) => {
+                self.notify_history_rx = None;
+                if self.settings.notifications && !history.is_empty() {
+                    self.notif_history.extend(history);
+                    if self.notif_history.len() > 50 {
+                        self.notif_history.truncate(50);
+                    }
+                    if self.fullscreen_mode != FullscreenMode::Exclusive
+                        && self.expanded
+                        && self.active_tab == TAB_NOTIF
+                    {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.notify_history_rx = None;
+            }
+            _ => {}
+        }
         if let Some(rx) = &self.notify_rx {
             let mut received = false;
             for notice in rx.try_iter() {
@@ -4596,6 +4707,7 @@ impl State {
         if !self.settings.notifications {
             self.notify_stop = None;
             self.notify_rx = None;
+            self.notify_history_rx = None;
             self.notices.clear();
             self.notice_until = None;
             self.notif_history.clear();
@@ -4608,20 +4720,39 @@ impl State {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
+    pub(crate) fn has_custom_image(&self) -> bool {
+        self.bg_custom_exists || self.bg_custom_pixels.is_some()
+    }
     pub(crate) unsafe fn apply_imported_custom_bg(&mut self, file_path: &str, main_hwnd: Hwnd) {
         let h = (DIB_H * self.scale).ceil() as usize;
-        if let Some(prepared) = prepare_custom_bg(
+        if let Some(worker) = &self.bg_custom_worker {
+            self.bg_custom_gen = self.bg_custom_gen.wrapping_add(1);
+            let _ = worker.tx.send(CustomBgJob {
+                path: file_path.to_string(),
+                copy_to: tasks::data_path("background.png"),
+                target_w: self.stride,
+                target_h: h,
+                blur: self.settings.bg_blur,
+                pos: self.settings.bg_pos,
+                generation: self.bg_custom_gen,
+                set_style_image: true,
+            });
+            return;
+        }
+        if let Some((w, h, base)) = prepare_custom_bg_base(
             file_path,
             self.stride,
             h,
             self.settings.bg_blur,
             self.settings.bg_pos,
-            self.settings.bg_opacity,
         ) {
             if let Some(dest) = tasks::data_path("background.png") {
                 let _ = std::fs::copy(file_path, dest);
             }
-            self.bg_custom_pixels = Some(prepared);
+            let dimmed = dim_custom_bg(&base, self.settings.bg_opacity);
+            self.bg_custom_exists = true;
+            self.bg_custom_base = Some((w, h, base));
+            self.bg_custom_pixels = Some((w, h, dimmed));
             self.settings.bg_style = 4;
             self.apply_settings();
             if !self.smoke {
@@ -4631,6 +4762,40 @@ impl State {
                 InvalidateRect(main_hwnd, std::ptr::null(), 0);
             }
         }
+    }
+    unsafe fn poll_custom_bg(&mut self, hwnd: Hwnd) -> bool {
+        let mut latest = None;
+        if let Some(worker) = &self.bg_custom_worker {
+            while let Ok(res) = worker.rx.try_recv() {
+                if res.generation == self.bg_custom_gen {
+                    latest = Some(res);
+                }
+            }
+        }
+        let Some(res) = latest else {
+            return false;
+        };
+        let Some((w, h, base)) = res.base else {
+            return false;
+        };
+        if !res.set_style_image && self.settings.bg_style != 4 {
+            return false;
+        }
+        let dimmed = dim_custom_bg(&base, self.settings.bg_opacity);
+        self.bg_custom_base = Some((w, h, base));
+        self.bg_custom_pixels = Some((w, h, dimmed));
+        if res.set_style_image {
+            self.bg_custom_exists = true;
+            self.settings.bg_style = 4;
+            self.apply_settings();
+            if !self.smoke {
+                self.settings.save();
+            }
+        }
+        if self.fullscreen_mode != FullscreenMode::Exclusive && !hwnd.is_null() {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        true
     }
     fn clamp_notif_scroll(&mut self) {
         self.notif_scroll = self
@@ -4722,7 +4887,10 @@ impl State {
         if let Some(dest) = tasks::data_path("background.png") {
             let _ = std::fs::remove_file(dest);
         }
+        self.bg_custom_exists = false;
+        self.bg_custom_base = None;
         self.bg_custom_pixels = None;
+        self.bg_custom_gen = self.bg_custom_gen.wrapping_add(1);
         if self.settings.bg_style == 4 {
             // Back to the default look, pure black.
             self.settings.bg_style = 3;
@@ -4787,21 +4955,56 @@ impl State {
             busy.store(false, Ordering::Release);
         });
     }
+    fn unload_custom_bg_cache(&mut self) {
+        if self.bg_custom_exists {
+            self.bg_custom_base = None;
+            self.bg_custom_pixels = None;
+            self.bg_custom_gen = self.bg_custom_gen.wrapping_add(1);
+        }
+    }
+    fn redim_custom_bg(&mut self) {
+        if let Some((w, h, base)) = &self.bg_custom_base {
+            let dimmed = dim_custom_bg(base, self.settings.bg_opacity);
+            self.bg_custom_pixels = Some((*w, *h, dimmed));
+        } else if self.bg_custom_exists && self.settings.bg_style == 4 {
+            self.reload_custom_bg();
+        }
+    }
     fn reload_custom_bg(&mut self) {
-        if let Some(dest) = tasks::data_path("background.png") {
-            if dest.exists() {
-                if let Some(path_str) = dest.to_str() {
-                    let h = (DIB_H * self.scale).ceil() as usize;
-                    self.bg_custom_pixels = prepare_custom_bg(
-                        path_str,
-                        self.stride,
-                        h,
-                        self.settings.bg_blur,
-                        self.settings.bg_pos,
-                        self.settings.bg_opacity,
-                    );
-                }
-            }
+        let Some(dest) = tasks::data_path("background.png") else {
+            return;
+        };
+        if !dest.exists() {
+            return;
+        }
+        let Some(path_str) = dest.to_str() else {
+            return;
+        };
+        let h = (DIB_H * self.scale).ceil() as usize;
+        if let Some(worker) = &self.bg_custom_worker {
+            self.bg_custom_gen = self.bg_custom_gen.wrapping_add(1);
+            let _ = worker.tx.send(CustomBgJob {
+                path: path_str.to_string(),
+                copy_to: None,
+                target_w: self.stride,
+                target_h: h,
+                blur: self.settings.bg_blur,
+                pos: self.settings.bg_pos,
+                generation: self.bg_custom_gen,
+                set_style_image: false,
+            });
+            return;
+        }
+        if let Some((w, h, base)) = prepare_custom_bg_base(
+            path_str,
+            self.stride,
+            h,
+            self.settings.bg_blur,
+            self.settings.bg_pos,
+        ) {
+            let dimmed = dim_custom_bg(&base, self.settings.bg_opacity);
+            self.bg_custom_base = Some((w, h, base));
+            self.bg_custom_pixels = Some((w, h, dimmed));
         }
     }
     /// Settings that take effect outside the drawing code: motion and animations.
@@ -5489,6 +5692,10 @@ fn blend_color(c1: u32, c2: u32, t: f64) -> u32 {
     rgb(r, g, b)
 }
 fn create_shelf_item(path_str: &str) -> ShelfItem {
+    let meta = std::fs::metadata(path_str).ok();
+    create_shelf_item_from_meta(path_str, meta.as_ref())
+}
+fn create_shelf_item_from_meta(path_str: &str, meta: Option<&std::fs::Metadata>) -> ShelfItem {
     let p = std::path::Path::new(path_str);
     let name = p
         .file_name()
@@ -5500,11 +5707,10 @@ fn create_shelf_item(path_str: &str) -> ShelfItem {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let meta = std::fs::metadata(p);
-    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+    let is_dir = meta.map(|m| m.is_dir()).unwrap_or(false);
     let size_str = if is_dir {
         "Folder".to_string()
-    } else if let Ok(m) = meta {
+    } else if let Some(m) = meta {
         let len = m.len();
         if len < 1024 {
             format!("{} B", len)
@@ -5626,8 +5832,10 @@ fn load_shelf() -> Vec<ShelfItem> {
         .filter_map(|paths| {
             let mut alive: Vec<ShelfItem> = paths
                 .iter()
-                .filter(|p| std::path::Path::new(p).exists())
-                .map(|p| create_shelf_item(p))
+                .filter_map(|p| {
+                    let meta = std::fs::metadata(p).ok()?;
+                    Some(create_shelf_item_from_meta(p, Some(&meta)))
+                })
                 .collect();
             match alive.len() {
                 0 => None,
@@ -5977,13 +6185,76 @@ fn box_blur(buf: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
     pass(buf, w, h, &|l, i| l * w + i);
     pass(buf, h, w, &|l, i| i * w + l);
 }
-fn prepare_custom_bg(
+struct CustomBgJob {
+    path: String,
+    copy_to: Option<std::path::PathBuf>,
+    target_w: usize,
+    target_h: usize,
+    blur: u32,
+    pos: u32,
+    generation: u64,
+    set_style_image: bool,
+}
+struct CustomBgResult {
+    generation: u64,
+    set_style_image: bool,
+    base: Option<(usize, usize, Vec<u32>)>,
+}
+struct CustomBgWorker {
+    tx: std::sync::mpsc::Sender<CustomBgJob>,
+    rx: std::sync::mpsc::Receiver<CustomBgResult>,
+}
+impl CustomBgWorker {
+    fn start(wake: std::sync::Arc<WakeEvent>) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<CustomBgJob>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<CustomBgResult>();
+        std::thread::Builder::new()
+            .name("wisp-custom-bg".into())
+            .spawn(move || {
+                while let Ok(mut job) = job_rx.recv() {
+                    // Coalesce rapid Framing/Blur changes to the newest queued job.
+                    while let Ok(newer) = job_rx.try_recv() {
+                        job = newer;
+                    }
+                    let base = prepare_custom_bg_base(
+                        &job.path,
+                        job.target_w,
+                        job.target_h,
+                        job.blur,
+                        job.pos,
+                    );
+                    if base.is_some() {
+                        if let Some(dest) = &job.copy_to {
+                            let _ = std::fs::copy(&job.path, dest);
+                        }
+                    }
+                    if res_tx
+                        .send(CustomBgResult {
+                            generation: job.generation,
+                            set_style_image: job.set_style_image,
+                            base,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    wake.signal();
+                }
+            })
+            .ok();
+        Self {
+            tx: job_tx,
+            rx: res_rx,
+        }
+    }
+}
+/// Decodes, crops, resizes, blurs, and dark-blends a custom background image at full opacity (100%).
+fn prepare_custom_bg_base(
     path: &str,
     target_w: usize,
     target_h: usize,
     blur_level: u32,
     pos: u32,
-    opacity: u32,
 ) -> Option<(usize, usize, Vec<u32>)> {
     let bytes = std::fs::read(path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?;
@@ -6027,19 +6298,43 @@ fn prepare_custom_bg(
     } else {
         resized.to_rgba8()
     };
-    // Opaque and dimmed by the opacity, so drawing a frame is a plain row copy.
-    let a = opacity.clamp(50, 100) * 255 / 100;
-
     let pixels: Vec<u32> = processed
         .pixels()
         .map(|p| {
             let r = ((p[0] as u32 * 40 + 14 * 60) / 100).min(255);
             let g = ((p[1] as u32 * 40 + 15 * 60) / 100).min(255);
             let b = ((p[2] as u32 * 40 + 18 * 60) / 100).min(255);
-            0xff00_0000 | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255)
+            0xff00_0000 | (r << 16) | (g << 8) | b
         })
         .collect();
     Some((target_w as usize, target_h as usize, pixels))
+}
+/// Scales an un-dimmed custom background base buffer by `opacity` (50–100%) in memory.
+fn dim_custom_bg(base: &[u32], opacity: u32) -> Vec<u32> {
+    let a = opacity.clamp(50, 100) * 255 / 100;
+    if a == 255 {
+        return base.to_vec();
+    }
+    base.iter()
+        .map(|&p| {
+            let r = ((p >> 16) & 255) * a / 255;
+            let g = ((p >> 8) & 255) * a / 255;
+            let b = (p & 255) * a / 255;
+            0xff00_0000 | (r << 16) | (g << 8) | b
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn prepare_custom_bg(
+    path: &str,
+    target_w: usize,
+    target_h: usize,
+    blur_level: u32,
+    pos: u32,
+    opacity: u32,
+) -> Option<(usize, usize, Vec<u32>)> {
+    let (w, h, base) = prepare_custom_bg_base(path, target_w, target_h, blur_level, pos)?;
+    Some((w, h, dim_custom_bg(&base, opacity)))
 }
 /// Rendered text, kept as 8-bit coverage masks. GDI text with SF Pro costs ~100 µs a string, which
 /// dominated every frame; a cached mask blends in a few µs. Keyed by font, flags, box size and text;
@@ -9129,59 +9424,175 @@ unsafe fn load_quick_icon(command: &str, size: usize) -> Vec<u32> {
     }
     vec![]
 }
+enum QuickIconState {
+    Loading,
+    Ready(Option<std::sync::Arc<[u32]>>),
+}
+enum QuickIconLookup {
+    Loading,
+    Ready(Option<std::sync::Arc<[u32]>>),
+}
+struct QuickIconCache {
+    map: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, (usize, QuickIconState)>>,
+    >,
+    tx: Option<std::sync::mpsc::Sender<(String, usize)>>,
+    ready_rx: Option<std::sync::mpsc::Receiver<()>>,
+}
+impl QuickIconCache {
+    fn disabled() -> Self {
+        Self {
+            map: Default::default(),
+            tx: None,
+            ready_rx: None,
+        }
+    }
+    fn start(wake: std::sync::Arc<WakeEvent>) -> Self {
+        let map: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<String, (usize, QuickIconState)>>,
+        > = Default::default();
+        let worker_map = map.clone();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<(String, usize)>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("wisp-quick-icons".into())
+            .spawn(move || unsafe {
+                let ole_ok = OleInitialize(null_mut()) >= 0;
+                while let Ok((command, size)) = req_rx.recv() {
+                    let pixels = load_quick_icon(&command, size);
+                    let ready = if pixels.len() == size * size {
+                        Some(std::sync::Arc::<[u32]>::from(pixels))
+                    } else {
+                        None
+                    };
+                    if let Ok(mut guard) = worker_map.lock() {
+                        if let Some(entry) = guard.get_mut(&command) {
+                            if entry.0 == size {
+                                entry.1 = QuickIconState::Ready(ready);
+                            }
+                        }
+                    }
+                    if ready_tx.send(()).is_err() {
+                        break;
+                    }
+                    wake.signal();
+                }
+                if ole_ok {
+                    OleUninitialize();
+                }
+            })
+            .ok();
+        Self {
+            map,
+            tx: Some(req_tx),
+            ready_rx: Some(ready_rx),
+        }
+    }
+    fn prefetch(&self, command: &str, size: usize) {
+        let _ = self.get_or_request(command, size);
+    }
+    fn get_or_request(&self, command: &str, size: usize) -> QuickIconLookup {
+        let Ok(mut guard) = self.map.lock() else {
+            return QuickIconLookup::Ready(None);
+        };
+        if let Some((cached_size, state)) = guard.get(command) {
+            if *cached_size == size {
+                return match state {
+                    QuickIconState::Loading => QuickIconLookup::Loading,
+                    QuickIconState::Ready(px) => QuickIconLookup::Ready(px.clone()),
+                };
+            }
+        }
+        let Some(tx) = &self.tx else {
+            return QuickIconLookup::Ready(None);
+        };
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        let owned = command.to_string();
+        guard.insert(owned.clone(), (size, QuickIconState::Loading));
+        let _ = tx.send((owned, size));
+        QuickIconLookup::Loading
+    }
+    fn poll_ready(&self) -> bool {
+        let Some(rx) = &self.ready_rx else {
+            return false;
+        };
+        let mut any = false;
+        while rx.try_recv().is_ok() {
+            any = true;
+        }
+        any
+    }
+}
 unsafe fn draw_quick_icon(s: &State, command: &str, x: f64, y: f64, opacity: f64, extra_dx: f64) {
     let opacity = opacity.clamp(0., 1.);
     if opacity <= 0. {
         return;
     }
-    thread_local! {
-        static CACHE: std::cell::RefCell<std::collections::HashMap<(String, usize), Vec<u32>>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
-    }
     let size = (30. * s.scale).round().max(1.) as usize;
+    let pixels = match s.quick_icons.get_or_request(command, size) {
+        QuickIconLookup::Ready(Some(px)) => px,
+        QuickIconLookup::Ready(None) => return,
+        QuickIconLookup::Loading => {
+            round_opt(
+                s,
+                x,
+                y,
+                30.,
+                30.,
+                7.,
+                rgb(42, 42, 46),
+                opacity * 0.7,
+                extra_dx,
+            );
+            return;
+        }
+    };
+    if pixels.len() != size * size {
+        return;
+    }
     let (ox, oy) = s.offset();
     let left = ((x + ox + extra_dx) * s.scale).round() as i32;
     let top = ((y + oy) * s.scale).round() as i32;
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let key = (command.to_string(), size);
-        if !cache.contains_key(&key) {
-            if cache.len() >= 256 {
-                cache.clear();
-            }
-            cache.insert(key.clone(), load_quick_icon(command, size));
+    let op = (opacity * 255.).round() as u32;
+    if op == 0 {
+        return;
+    }
+    let max_y = (DIB_H * s.scale).ceil() as i32;
+    for dy in 0..size {
+        let py = top + dy as i32;
+        if py < 0 || py >= max_y {
+            continue;
         }
-        let pixels = &cache[&key];
-        if pixels.len() != size * size {
-            return;
-        }
-        let max_y = (DIB_H * s.scale).ceil() as i32;
-        for dy in 0..size {
-            let py = top + dy as i32;
-            if py < 0 || py >= max_y {
+        let row_dst = s.pixels.add(py as usize * s.stride);
+        let row_src = dy * size;
+        for dx in 0..size {
+            let px = left + dx as i32;
+            if px < 0 || px as usize >= s.stride {
                 continue;
             }
-            for dx in 0..size {
-                let px = left + dx as i32;
-                if px < 0 || px as usize >= s.stride {
-                    continue;
-                }
-                let src = pixels[dy * size + dx];
-                let a = src >> 24;
-                if a == 0 {
-                    continue;
-                }
-                let alpha = (a as f64 * opacity) as u32;
-                let dst = s.pixels.add(py as usize * s.stride + px as usize);
-                let d = *dst;
-                let mix = |shift: u32| -> u32 {
-                    let v = ((src >> shift) & 255) as f64 * opacity;
-                    ((v as u32) + (((d >> shift) & 255) * (255 - alpha) + 127) / 255).min(255)
-                };
-                *dst = 0xff000000 | mix(16) << 16 | mix(8) << 8 | mix(0);
+            let src = pixels[row_src + dx];
+            let a = src >> 24;
+            if a == 0 {
+                continue;
             }
+            let alpha = (a * op + 127) / 255;
+            if alpha == 0 {
+                continue;
+            }
+            let inv = 255 - alpha;
+            let dst = row_dst.add(px as usize);
+            let d = *dst;
+            let sr = (((src >> 16) & 255) * op + 127) / 255;
+            let sg = (((src >> 8) & 255) * op + 127) / 255;
+            let sb = ((src & 255) * op + 127) / 255;
+            let r = (sr + (((d >> 16) & 255) * inv + 127) / 255).min(255);
+            let g = (sg + (((d >> 8) & 255) * inv + 127) / 255).min(255);
+            let b = (sb + ((d & 255) * inv + 127) / 255).min(255);
+            *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
         }
-    });
+    }
 }
 /// Non-overlapping fade and subtle vertical slide for the Quick Access grid <-> "+ Add" composer transition.
 /// Returns `(grid_opacity, grid_dy, form_opacity, form_dy)` for `t` in `0.0..=1.0`.
@@ -11287,6 +11698,60 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.expanded = true;
                     s.layout(hwnd);
                 }
+                let custom_bg_changed = s.poll_custom_bg(hwnd);
+                if s.quick_icons.poll_ready()
+                    && s.fullscreen_mode != FullscreenMode::Exclusive
+                    && s.expanded
+                    && s.active_tab == TAB_QUICK
+                {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                let shelf_event = s.shelf_load_rx.as_ref().map(|rx| rx.try_recv());
+                match shelf_event {
+                    Some(Ok((loaded, saved))) => {
+                        s.shelf_load_rx = None;
+                        if s.shelf_items.is_empty() {
+                            s.shelf_items = loaded;
+                            s.shelf_saved = saved;
+                        } else {
+                            // User dropped items before startup load completed: keep both and
+                            // leave `shelf_saved` at disk state so auto-save persists the merge.
+                            s.shelf_saved = saved;
+                            let mut existing_paths = std::collections::HashSet::new();
+                            for item in &s.shelf_items {
+                                if item.is_group() {
+                                    for c in &item.children {
+                                        existing_paths.insert(c.path.clone());
+                                    }
+                                } else {
+                                    existing_paths.insert(item.path.clone());
+                                }
+                            }
+                            for item in loaded {
+                                let dup = if item.is_group() {
+                                    item.children
+                                        .iter()
+                                        .all(|c| existing_paths.contains(&c.path))
+                                } else {
+                                    existing_paths.contains(&item.path)
+                                };
+                                if !dup {
+                                    s.shelf_items.push(item);
+                                }
+                            }
+                        }
+                        if s.fullscreen_mode != FullscreenMode::Exclusive
+                            && s.expanded
+                            && s.active_tab == TAB_SHELF
+                        {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                    Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                        s.shelf_load_rx = None;
+                    }
+                    _ => {}
+                }
                 let updater_changed = s.updater.poll();
                 s.ticks += 1;
                 while let Ok(mut media) = s.receiver.try_recv() {
@@ -11364,7 +11829,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         let refresh_due = s.vol_refreshed.map_or(true, |t| {
                             now.duration_since(t) >= std::time::Duration::from_secs(2)
                         });
-                        let app_changed = s.volume.app() != s.media.app;
+                        let app_changed = !s.volume.app().eq_ignore_ascii_case(&s.media.app);
                         if app_changed
                             || refresh_due
                             || (s.volume.is_supported()
@@ -11414,7 +11879,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.lyric_w_target = (2. * side + text_w).clamp(COL_W, MAX_LYRIC_W);
                     }
                 }
-                if !s.smoke && s.ticks % 30 == 0 {
+                if !s.smoke && s.shelf_load_rx.is_none() && s.ticks % 30 == 0 {
                     let data = serialize_shelf(&s.shelf_items);
                     if data != s.shelf_saved {
                         tasks::write_data("shelf.txt", &data);
@@ -11514,7 +11979,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 if (s.settings_win.is_visible() || was_settings_visible)
-                    && (settings_sw_moving || updater_changed)
+                    && (settings_sw_moving || updater_changed || custom_bg_changed)
                     && s.settings_win.is_visible()
                 {
                     settings_win::SettingsWindow::paint(s);
@@ -13310,6 +13775,9 @@ unsafe fn set_click_through(hwnd: Hwnd, enable: bool) {
         SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, 0x0037);
     }
 }
+fn eq_wide_ascii(wide: &[u16], ascii: &[u8]) -> bool {
+    wide.len() == ascii.len() && wide.iter().zip(ascii.iter()).all(|(&w, &a)| w == a as u16)
+}
 /// True when the topmost real window under `footprint` (screen pixels) is an app window rather than
 /// the desktop: something would sit behind the closed notch. Click-through overlays are ignored.
 unsafe fn covers_window(own: Hwnd, footprint: Rect) -> bool {
@@ -13319,7 +13787,6 @@ unsafe fn covers_window(own: Hwnd, footprint: Rect) -> bool {
             && IsWindowVisible(w) != 0
             && IsIconic(w) == 0
             && GetWindowLongPtrW(w, -20) as u32 & 0x20 == 0
-            && !cloaked(w)
         {
             let mut r = Rect::default();
             GetWindowRect(w, &mut r);
@@ -13329,11 +13796,12 @@ unsafe fn covers_window(own: Hwnd, footprint: Rect) -> bool {
                 && r.right > footprint.left
                 && r.top < footprint.bottom
                 && r.bottom > footprint.top
+                && !cloaked(w)
             {
                 let mut name = [0u16; 64];
                 let len = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
-                let class = String::from_utf16_lossy(&name[..len]);
-                return class != "Progman" && class != "WorkerW";
+                let class = &name[..len];
+                return !eq_wide_ascii(class, b"Progman") && !eq_wide_ascii(class, b"WorkerW");
             }
         }
         w = GetWindow(w, 2);
@@ -13354,61 +13822,197 @@ extern "system" {
         rop: u32,
     ) -> i32;
 }
+/// Reusable GDI DIB capture surface for background screen grabs (single allocation across polls).
+struct ScreenGrabber {
+    dc: Handle,
+    bitmap: Handle,
+    original: Handle,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+impl ScreenGrabber {
+    fn new() -> Self {
+        Self {
+            dc: null_mut(),
+            bitmap: null_mut(),
+            original: null_mut(),
+            bits: null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+    unsafe fn reset_surface(&mut self) {
+        if !self.dc.is_null() && !self.bitmap.is_null() {
+            SelectObject(self.dc, self.original);
+            DeleteObject(self.bitmap);
+        }
+        self.bitmap = null_mut();
+        self.original = null_mut();
+        self.bits = null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+    /// Captures screen rectangle `area` into the reused DIB (BGRX rows, skipping layered windows).
+    unsafe fn grab(&mut self, area: Rect) -> Option<&[u32]> {
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        if self.dc.is_null() {
+            self.dc = CreateCompatibleDC(screen);
+        }
+        if self.dc.is_null() {
+            ReleaseDC(null_mut(), screen);
+            return None;
+        }
+        if self.w != w || self.h != h || self.bitmap.is_null() {
+            self.reset_surface();
+            let info = BitmapInfo {
+                size: 40,
+                width: w,
+                height: -h,
+                planes: 1,
+                bits: 32,
+                compression: 0,
+                bytes: 0,
+                x: 0,
+                y: 0,
+                used: 0,
+                important: 0,
+            };
+            let mut raw = null_mut();
+            let bitmap = CreateDIBSection(self.dc, &info, 0, &mut raw, null_mut(), 0);
+            if bitmap.is_null() || raw.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                ReleaseDC(null_mut(), screen);
+                return None;
+            }
+            self.original = SelectObject(self.dc, bitmap);
+            self.bitmap = bitmap;
+            self.bits = raw as *mut u32;
+            self.w = w;
+            self.h = h;
+        }
+        let ok = BitBlt(self.dc, 0, 0, w, h, screen, area.left, area.top, 0x00CC0020) != 0;
+        GdiFlush();
+        ReleaseDC(null_mut(), screen);
+        if !ok {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(self.bits, (w * h) as usize))
+    }
+}
+impl Drop for ScreenGrabber {
+    fn drop(&mut self) {
+        unsafe {
+            self.reset_surface();
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+                self.dc = null_mut();
+            }
+        }
+    }
+}
+struct CoverJob {
+    own: usize,
+    footprint: Rect,
+    areas: Vec<Rect>,
+    generation: u64,
+}
+struct CoverResult {
+    generation: u64,
+    covers: bool,
+}
+struct CoverWorker {
+    tx: std::sync::mpsc::Sender<CoverJob>,
+    rx: std::sync::mpsc::Receiver<CoverResult>,
+}
+impl CoverWorker {
+    fn start(wake: std::sync::Arc<WakeEvent>) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<CoverJob>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<CoverResult>();
+        std::thread::Builder::new()
+            .name("wisp-cover-worker".into())
+            .spawn(move || unsafe {
+                let mut grabber = ScreenGrabber::new();
+                while let Ok(job) = job_rx.recv() {
+                    let covers = covers_window(job.own as Hwnd, job.footprint)
+                        && !screen_is_flat_with(&mut grabber, &job.areas);
+                    if res_tx
+                        .send(CoverResult {
+                            generation: job.generation,
+                            covers,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    wake.signal();
+                }
+            })
+            .ok();
+        Self {
+            tx: job_tx,
+            rx: res_rx,
+        }
+    }
+}
+/// Tight bounding box covering all non-empty rects in `areas`.
+fn areas_bounding_box(areas: &[Rect]) -> Option<Rect> {
+    let mut bbox: Option<Rect> = None;
+    for &a in areas {
+        if a.right <= a.left || a.bottom <= a.top {
+            continue;
+        }
+        bbox = Some(match bbox {
+            None => a,
+            Some(b) => Rect {
+                left: b.left.min(a.left),
+                top: b.top.min(a.top),
+                right: b.right.max(a.right),
+                bottom: b.bottom.max(a.bottom),
+            },
+        });
+    }
+    bbox
+}
 /// Screen pixels of `a` (BGRX rows). Wisp's own window isn't included: a BitBlt without CAPTUREBLT
 /// skips layered windows.
 unsafe fn grab_screen(a: &Rect) -> Vec<u32> {
-    let (w, h) = (a.right - a.left, a.bottom - a.top);
-    if w <= 0 || h <= 0 {
-        return Vec::new();
-    }
-    let screen = GetDC(null_mut());
-    let dc = CreateCompatibleDC(screen);
-    let info = BitmapInfo {
-        size: 40,
-        width: w,
-        height: -h,
-        planes: 1,
-        bits: 32,
-        compression: 0,
-        bytes: 0,
-        x: 0,
-        y: 0,
-        used: 0,
-        important: 0,
-    };
-    let mut bits = null_mut();
-    let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
-    let mut pixels = Vec::new();
-    if !bitmap.is_null() && !bits.is_null() {
-        let old = SelectObject(dc, bitmap);
-        BitBlt(dc, 0, 0, w, h, screen, a.left, a.top, 0x00CC0020);
-        GdiFlush();
-        pixels.extend_from_slice(std::slice::from_raw_parts(
-            bits as *const u32,
-            (w * h) as usize,
-        ));
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-    }
-    DeleteDC(dc);
-    ReleaseDC(null_mut(), screen);
-    pixels
+    let mut grabber = ScreenGrabber::new();
+    grabber.grab(*a).map(|s| s.to_vec()).unwrap_or_default()
 }
-/// True when the screen pixels in `areas` (screen pixels) are all one flat color, give or take
-/// antialiasing noise: nothing but an empty title bar or tab strip.
-unsafe fn screen_is_flat(areas: &[Rect]) -> bool {
+/// True when the screen pixels in each area of `areas` are all one flat color, give or take
+/// antialiasing noise, using a single bounding-box `BitBlt` into the reused `grabber`.
+unsafe fn screen_is_flat_with(grabber: &mut ScreenGrabber, areas: &[Rect]) -> bool {
+    let Some(bbox) = areas_bounding_box(areas) else {
+        return true;
+    };
+    let Some(buf) = grabber.grab(bbox) else {
+        return true;
+    };
+    let bbox_w = (bbox.right - bbox.left) as usize;
     // Each area is judged on its own: pooling them would let a few letters in a small strip vanish
     // into a big empty area, so the notch would shrink while normal and grow back once shrunk.
-    let mut flat = true;
-    for a in areas {
-        let pixels = grab_screen(a);
-        if !is_flat(&pixels) {
-            flat = false;
-            break;
+    for &a in areas {
+        let (aw, ah) = (a.right - a.left, a.bottom - a.top);
+        if aw <= 0 || ah <= 0 {
+            continue;
+        }
+        let x0 = (a.left - bbox.left) as usize;
+        let y0 = (a.top - bbox.top) as usize;
+        if !is_flat_subrect(buf, bbox_w, x0, y0, aw as usize, ah as usize) {
+            return false;
         }
     }
-
-    flat
+    true
 }
 /// Minimal-mode decision from one observation. Shrinking needs content seen twice (~0.5 s); growing
 /// back needs a clear area eight times in a row (~2 s); and after any switch the opposite one waits
@@ -13433,24 +14037,57 @@ fn cover_step(
         covered
     }
 }
-/// At least 97% of the pixels within a small distance of the most common color.
-fn is_flat(pixels: &[u32]) -> bool {
-    if pixels.is_empty() {
+/// At least 97% of the pixels in a subrectangle within a small distance of its most common color.
+/// Uses a stack 12-bit quantized table (exact match for `p & 0xf0f0f0`) with zero heap allocation.
+fn is_flat_subrect(buf: &[u32], buf_w: usize, x0: usize, y0: usize, w: usize, h: usize) -> bool {
+    let total = w.saturating_mul(h);
+    if total == 0 || buf_w == 0 {
         return true;
     }
-    let mut counts = std::collections::HashMap::new();
-    for &p in pixels {
-        *counts.entry(p & 0xf0f0f0).or_insert(0u32) += 1;
+    let mut counts = [0u32; 4096];
+    let mut max_count = 0u32;
+    let mut common_idx = 0usize;
+    for row in y0..y0 + h {
+        let start = row * buf_w + x0;
+        let Some(slice) = buf.get(start..start + w) else {
+            return true;
+        };
+        for &p in slice {
+            let idx = (((p >> 12) & 0xF00) | ((p >> 8) & 0x0F0) | ((p >> 4) & 0x00F)) as usize;
+            let c = counts[idx] + 1;
+            counts[idx] = c;
+            if c > max_count {
+                max_count = c;
+                common_idx = idx;
+            }
+        }
     }
-    let common = counts
-        .into_iter()
-        .max_by_key(|&(_, n)| n)
-        .map_or(0, |(c, _)| c);
-    let near = |p: u32| {
-        let d = |s: u32| ((p >> s) & 0xf0).abs_diff((common >> s) & 0xf0);
-        d(16) + d(8) + d(0) <= 48
-    };
-    pixels.iter().filter(|&&p| near(p)).count() * 100 >= pixels.len() * 97
+    let cr = ((common_idx >> 4) & 0xF0) as u32;
+    let cg = (common_idx & 0xF0) as u32;
+    let cb = ((common_idx << 4) & 0xF0) as u32;
+    let max_bad = total - (total * 97 + 99) / 100;
+    let mut bad = 0usize;
+    for row in y0..y0 + h {
+        let start = row * buf_w + x0;
+        let slice = &buf[start..start + w];
+        for &p in slice {
+            let dr = ((p >> 16) & 0xF0).abs_diff(cr);
+            let dg = ((p >> 8) & 0xF0).abs_diff(cg);
+            let db = (p & 0xF0).abs_diff(cb);
+            if dr + dg + db > 48 {
+                bad += 1;
+                if bad > max_bad {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+/// At least 97% of the pixels within a small distance of the most common color.
+#[allow(dead_code)]
+fn is_flat(pixels: &[u32]) -> bool {
+    is_flat_subrect(pixels, pixels.len(), 0, 0, pixels.len(), 1)
 }
 /// One frame at the primary display's refresh rate (60 Hz if Windows does not say).
 fn refresh_interval() -> std::time::Duration {
@@ -14287,6 +14924,7 @@ mod tests {
             last_sample: -1.,
             dragging_out: false,
             shelf_saved: String::new(),
+            shelf_load_rx: None,
             tray: None,
             shelf_scroll: 0.,
             shelf_hover: -1,
@@ -14314,6 +14952,7 @@ mod tests {
             drag_target: None,
             ole_drag_target: None,
             notify_rx: None,
+            notify_history_rx: None,
             notify_stop: None,
             notices: std::collections::VecDeque::new(),
             notice: None,
@@ -14347,6 +14986,9 @@ mod tests {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            cover_worker: None,
+            cover_in_flight: false,
+            cover_gen: 0,
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
             settings: settings::Settings::default(),
@@ -14357,7 +14999,12 @@ mod tests {
             web_drop_rx: None,
             web_drop_status: String::new(),
             shelf_alert: None,
+            quick_icons: QuickIconCache::disabled(),
+            bg_custom_exists: false,
+            bg_custom_base: None,
             bg_custom_pixels: None,
+            bg_custom_worker: None,
+            bg_custom_gen: 0,
             backdrop: Default::default(),
             backdrop_busy: Default::default(),
             backdrop_at: None,
@@ -16269,5 +16916,131 @@ mod tests {
         // Reduced motion disables continuous ambient repaints in all states.
         assert!(!ambient_visual_active(true, TAB_MUSIC, true, true, 1., 0.));
         assert!(!ambient_visual_active(false, TAB_MUSIC, true, true, 1., 0.));
+    }
+
+    #[test]
+    fn areas_bounding_box_computes_tight_union_and_skips_empty() {
+        let empty = [
+            Rect {
+                left: 10,
+                top: 0,
+                right: 10,
+                bottom: 20,
+            },
+            Rect {
+                left: 5,
+                top: 10,
+                right: 2,
+                bottom: 5,
+            },
+        ];
+        assert!(areas_bounding_box(&empty).is_none());
+
+        let rects = [
+            Rect {
+                left: 100,
+                top: 0,
+                right: 114,
+                bottom: 36,
+            },
+            Rect {
+                left: 200,
+                top: 4,
+                right: 214,
+                bottom: 40,
+            },
+            Rect {
+                left: 50,
+                top: 10,
+                right: 50,
+                bottom: 20,
+            },
+        ];
+        let bbox = areas_bounding_box(&rects).unwrap();
+        assert_eq!(
+            (bbox.left, bbox.top, bbox.right, bbox.bottom),
+            (100, 0, 214, 40)
+        );
+    }
+
+    #[test]
+    fn is_flat_subrect_judges_subrect_independently_and_exact_threshold() {
+        // 20x10 pooled buffer: left 10x10 subrect is noisy, right 10x10 subrect is flat.
+        let mut buf = vec![0x0020_2020u32; 20 * 10];
+        for y in 0..10 {
+            for x in 0..10 {
+                buf[y * 20 + x] = if (x + y) % 2 == 0 {
+                    0x00f0_0000
+                } else {
+                    0x0000_f000
+                };
+            }
+        }
+        assert!(!is_flat_subrect(&buf, 20, 0, 0, 10, 10));
+        assert!(is_flat_subrect(&buf, 20, 10, 0, 10, 10));
+
+        // Exact 97% threshold on 100 pixels (10x10): 3 outliers pass, 4 outliers fail.
+        let mut exact = vec![0x0020_2020u32; 100];
+        for p in exact.iter_mut().take(3) {
+            *p = 0x00ff_ffff;
+        }
+        assert!(is_flat_subrect(&exact, 10, 0, 0, 10, 10));
+        exact[3] = 0x00ff_ffff;
+        assert!(!is_flat_subrect(&exact, 10, 0, 0, 10, 10));
+    }
+
+    #[test]
+    fn dim_custom_bg_scales_channels_and_preserves_full_opacity() {
+        let base = vec![0xff64_c832u32, 0xffff_ff00u32];
+        assert_eq!(dim_custom_bg(&base, 100), base);
+        assert_eq!(dim_custom_bg(&base, 150), base);
+
+        let half = dim_custom_bg(&base, 50);
+        assert_eq!(half.len(), 2);
+        // Opacity 50 -> a = 127; alpha stays 0xff and RGB halves smoothly.
+        assert_eq!(half[0] >> 24, 0xff);
+        assert_eq!((half[0] >> 16) & 255, 0x64 * 127 / 255);
+        assert_eq!((half[0] >> 8) & 255, 0xc8 * 127 / 255);
+        assert_eq!(half[0] & 255, 0x32 * 127 / 255);
+        // Below 50 clamps to 50.
+        assert_eq!(dim_custom_bg(&base, 10), half);
+    }
+
+    #[test]
+    fn custom_bg_cache_unload_and_redim_respects_disk_flag() {
+        let mut s = create_test_state();
+        let base = vec![0xff80_4020u32; 4];
+        s.settings.bg_style = 4;
+        s.settings.bg_opacity = 70;
+        s.bg_custom_exists = true;
+        s.bg_custom_base = Some((2, 2, base.clone()));
+        s.redim_custom_bg();
+        assert!(s.has_custom_image());
+        assert_eq!(
+            s.bg_custom_pixels.as_ref().map(|(_, _, v)| v.clone()),
+            Some(dim_custom_bg(&base, 70))
+        );
+
+        // Switching away from Image frees cached RAM while remembering the disk file exists.
+        s.unload_custom_bg_cache();
+        assert!(s.bg_custom_base.is_none());
+        assert!(s.bg_custom_pixels.is_none());
+        assert!(s.has_custom_image());
+
+        // Test-injected buffers without a backing file are preserved by unload_custom_bg_cache.
+        s.bg_custom_exists = false;
+        s.bg_custom_pixels = Some((2, 2, base));
+        s.unload_custom_bg_cache();
+        assert!(s.bg_custom_pixels.is_some());
+    }
+
+    #[test]
+    fn quick_icon_cache_disabled_never_blocks_or_allocates_worker() {
+        let cache = QuickIconCache::disabled();
+        assert!(matches!(
+            cache.get_or_request("notepad.exe", 30),
+            QuickIconLookup::Ready(None)
+        ));
+        assert!(!cache.poll_ready());
     }
 }

@@ -814,7 +814,7 @@ impl SettingsWindow {
     fn hit_context(state: &State) -> HitContext {
         HitContext {
             section: state.settings_win.section,
-            has_custom_image: state.bg_custom_pixels.is_some(),
+            has_custom_image: state.has_custom_image(),
             bg_style: state.settings.bg_style,
             update_action_enabled: state.updater.action_enabled(),
             update_downloading: state.updater.phase == updater::Phase::Downloading,
@@ -852,12 +852,19 @@ impl SettingsWindow {
             }
             h if (HIT_BG_STYLE_BASE..HIT_BG_STYLE_BASE + 5).contains(&h) => {
                 let style = (h - HIT_BG_STYLE_BASE) as u32;
-                if style == 4 && state.bg_custom_pixels.is_none() {
+                if style == 4 && !state.has_custom_image() {
                     if !state.smoke && !main_hwnd.is_null() {
                         PostMessageW(main_hwnd, WM_SETTINGS_IMPORT_BG, 0, 0);
                     }
                 } else {
                     state.settings.bg_style = style;
+                    if style == 4 {
+                        if state.bg_custom_pixels.is_none() && state.bg_custom_exists {
+                            state.reload_custom_bg();
+                        }
+                    } else {
+                        state.unload_custom_bg_cache();
+                    }
                     state.apply_settings();
                     if !state.smoke {
                         state.settings.save();
@@ -870,8 +877,8 @@ impl SettingsWindow {
             h if (HIT_BG_OPACITY_BASE..HIT_BG_OPACITY_BASE + 4).contains(&h) => {
                 let opacities = [70, 80, 90, 100];
                 state.settings.bg_opacity = opacities[(h - HIT_BG_OPACITY_BASE) as usize];
-                if state.bg_custom_pixels.is_some() {
-                    state.reload_custom_bg();
+                if state.has_custom_image() && state.settings.bg_style == 4 {
+                    state.redim_custom_bg();
                 }
                 state.apply_settings();
                 if !state.smoke {
@@ -897,7 +904,7 @@ impl SettingsWindow {
                     1 => 0,
                     _ => 2,
                 };
-                if state.bg_custom_pixels.is_some() {
+                if state.has_custom_image() && state.settings.bg_style == 4 {
                     state.reload_custom_bg();
                 }
                 state.apply_settings();
@@ -1420,7 +1427,7 @@ impl SettingsWindow {
                     );
                 }
 
-                let has_img = state.bg_custom_pixels.is_some();
+                let has_img = state.has_custom_image();
                 let layout = appearance_layout(has_img, state.settings.bg_style);
                 r.round(
                     CONTENT_X,
@@ -2223,7 +2230,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 s.settings_win.pressed = HIT_NONE;
                 s.settings_win.hover = hit;
                 ReleaseCapture();
-                if s.bg_custom_pixels.is_some() {
+                if s.has_custom_image() && s.settings.bg_style == 4 {
                     s.reload_custom_bg();
                 }
                 s.apply_settings();
@@ -2259,7 +2266,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 s.settings_win.blur_drag = false;
                 s.settings_win.pressed = HIT_NONE;
                 s.settings_win.hover = HIT_NONE;
-                if s.bg_custom_pixels.is_some() {
+                if s.has_custom_image() && s.settings.bg_style == 4 {
                     s.reload_custom_bg();
                 }
                 s.apply_settings();

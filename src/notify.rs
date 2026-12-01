@@ -273,8 +273,24 @@ pub fn start(initial_last: Option<i64>) -> (Receiver<Notice>, StopHandle) {
     let (tx, rx) = mpsc::channel();
     let signal = Arc::new(unsafe { StopSignal::new() });
     let worker_signal = signal.clone();
-    std::thread::spawn(move || unsafe { run(tx, initial_last, worker_signal) });
+    std::thread::spawn(move || unsafe { run(tx, initial_last, None, worker_signal) });
     (rx, StopHandle(signal))
+}
+
+/// Worker that asynchronously loads up to `history_limit` recent toasts on startup using the same
+/// SQLite connection and app-icon cache, sends that initial batch on the second receiver, and then
+/// watches for new toasts from the highest loaded `[Order]`.
+pub fn start_with_history(
+    history_limit: usize,
+) -> (Receiver<Notice>, Receiver<Vec<Notice>>, StopHandle) {
+    let (tx, rx) = mpsc::channel();
+    let (hist_tx, hist_rx) = mpsc::channel();
+    let signal = Arc::new(unsafe { StopSignal::new() });
+    let worker_signal = signal.clone();
+    std::thread::spawn(move || unsafe {
+        run(tx, None, Some((hist_tx, history_limit)), worker_signal)
+    });
+    (rx, hist_rx, StopHandle(signal))
 }
 
 #[link(name = "kernel32")]
@@ -306,7 +322,72 @@ const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const SAFETY_POLL_MS: u32 = 15_000;
 const FALLBACK_POLL_MS: u32 = 2_000;
 
-unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>, stop: Arc<StopSignal>) {
+unsafe fn load_recent_from_db(
+    db: &Db,
+    limit: usize,
+    apps: &mut HashMap<String, (String, Option<Arc<[u32]>>)>,
+) -> (Vec<Notice>, i64) {
+    let mut rows = Vec::new();
+    let mut max_order = 0i64;
+    db.query(
+        "select n.[Order], coalesce(h.PrimaryId, ''), n.Payload, n.ArrivalTime from Notification n \
+         left join NotificationHandler h on h.RecordId = n.HandlerId \
+         where n.Type = 'toast' collate nocase order by n.[Order] desc limit ?1",
+        limit as i64,
+        |stmt| {
+            let order = sqlite3_column_int64(stmt, 0).unwrap_or(0);
+            max_order = max_order.max(order);
+            rows.push((
+                String::from_utf8_lossy(&column_bytes(stmt, 1, false)).into_owned(),
+                String::from_utf8_lossy(&column_bytes(stmt, 2, true)).into_owned(),
+                sqlite3_column_int64(stmt, 3).unwrap_or(0),
+            ));
+        },
+    );
+    let mut notices = Vec::with_capacity(rows.len());
+    for (aumid, payload, arrival) in rows {
+        let Some(toast) = parse_toast(&payload) else {
+            continue;
+        };
+        if apps.len() >= APPS_CACHE_CAP && !apps.contains_key(&aumid) {
+            apps.clear();
+        }
+        let (app, cached_icon) = apps
+            .entry(aumid.clone())
+            .or_insert_with(|| app_info(&aumid));
+        let app = app.clone();
+        let picture = toast.image.as_deref().and_then(load_picture);
+        let is_picture = picture.is_some();
+        let icon = picture.or_else(|| cached_icon.clone());
+        let title = if toast.title.is_empty() {
+            if !app.is_empty() {
+                app.clone()
+            } else {
+                "Notification".to_string()
+            }
+        } else {
+            toast.title
+        };
+        notices.push(Notice {
+            app,
+            title,
+            body: toast.body,
+            picture: is_picture,
+            icon,
+            circle: toast.circle,
+            aumid,
+            arrival,
+        });
+    }
+    (notices, max_order)
+}
+
+unsafe fn run(
+    tx: Sender<Notice>,
+    initial_last: Option<i64>,
+    history: Option<(Sender<Vec<Notice>>, usize)>,
+    stop: Arc<StopSignal>,
+) {
     let _com = ComGuard::enter();
     let mut db = loop {
         if stop.is_stopped() {
@@ -318,6 +399,22 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>, stop: Arc<StopSigna
         if stop.wait_ms(1000) {
             return;
         }
+    };
+    let mut apps: HashMap<String, (String, Option<Arc<[u32]>>)> = HashMap::new();
+    let initial_last = if let Some((hist_tx, limit)) = history {
+        let (recent, max_order) = if limit > 0 {
+            load_recent_from_db(&db, limit, &mut apps)
+        } else {
+            (Vec::new(), 0)
+        };
+        let _ = hist_tx.send(recent);
+        if max_order > 0 {
+            Some(max_order)
+        } else {
+            initial_last
+        }
+    } else {
+        initial_last
     };
     let mut last = match initial_last {
         Some(l) => l,
@@ -351,7 +448,6 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>, stop: Arc<StopSigna
         }
     };
     let mut poll_stmt = db.prepare(POLL_SQL);
-    let mut apps: HashMap<String, (String, Option<Arc<[u32]>>)> = HashMap::new();
 
     let notif_dir = std::env::var("LOCALAPPDATA").ok().map(|d| {
         let p = d + r"\Microsoft\Windows\Notifications";
@@ -493,63 +589,15 @@ unsafe fn run(tx: Sender<Notice>, initial_last: Option<i64>, stop: Arc<StopSigna
 
 /// Loads the most recent toast notifications from Windows Action Center database,
 /// returning the notices and the highest [Order] encountered.
+#[allow(dead_code)]
 pub fn load_recent_with_order(limit: usize) -> (Vec<Notice>, i64) {
     unsafe {
         let _com = ComGuard::enter();
         let Some(db) = Db::open() else {
             return (Vec::new(), 0);
         };
-        let mut rows = Vec::new();
-        let mut max_order = 0i64;
-        db.query(
-            "select n.[Order], coalesce(h.PrimaryId, ''), n.Payload, n.ArrivalTime from Notification n \
-             left join NotificationHandler h on h.RecordId = n.HandlerId \
-             where n.Type = 'toast' collate nocase order by n.[Order] desc limit ?1",
-            limit as i64,
-            |stmt| {
-                let order = sqlite3_column_int64(stmt, 0).unwrap_or(0);
-                max_order = max_order.max(order);
-                rows.push((
-                    String::from_utf8_lossy(&column_bytes(stmt, 1, false)).into_owned(),
-                    String::from_utf8_lossy(&column_bytes(stmt, 2, true)).into_owned(),
-                    sqlite3_column_int64(stmt, 3).unwrap_or(0),
-                ));
-            },
-        );
         let mut apps: HashMap<String, (String, Option<Arc<[u32]>>)> = HashMap::new();
-        let mut notices = Vec::with_capacity(rows.len());
-        for (aumid, payload, arrival) in rows {
-            let Some(toast) = parse_toast(&payload) else {
-                continue;
-            };
-            let (app, cached_icon) = apps
-                .entry(aumid.clone())
-                .or_insert_with(|| app_info(&aumid));
-            let app = app.clone();
-            let picture = toast.image.as_deref().and_then(load_picture);
-            let is_picture = picture.is_some();
-            let icon = picture.or_else(|| cached_icon.clone());
-            let title = if toast.title.is_empty() {
-                if !app.is_empty() {
-                    app.clone()
-                } else {
-                    "Notification".to_string()
-                }
-            } else {
-                toast.title
-            };
-            notices.push(Notice {
-                app,
-                title,
-                body: toast.body,
-                picture: is_picture,
-                icon,
-                circle: toast.circle,
-                aumid,
-                arrival,
-            });
-        }
-        (notices, max_order)
+        load_recent_from_db(&db, limit, &mut apps)
     }
 }
 
