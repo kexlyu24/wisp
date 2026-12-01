@@ -1157,6 +1157,7 @@ struct State {
     lyric_follow_t: f64,
     lyric_follow_tv: f64,
     lyric_heights: std::cell::RefCell<Vec<f64>>,
+    lyric_tops: std::cell::RefCell<Vec<f64>>,
     lyric_hits: std::cell::RefCell<Vec<(f64, f64, usize)>>,
     play_pos: f64,
     panel_h: f64,
@@ -1241,10 +1242,13 @@ struct State {
     bg_custom_pixels: Option<(usize, usize, Vec<u32>)>,
     bg_custom_worker: Option<CustomBgWorker>,
     bg_custom_gen: u64,
-    /// Frosted glass: the blurred, tinted capture of what is behind the panel (DIB-sized, opaque),
-    /// made on a short-lived thread so the ~20 ms capture and blur never stall a frame.
-    backdrop: std::sync::Arc<std::sync::Mutex<Option<Vec<u32>>>>,
+    /// Frosted glass: the blurred, tinted capture `(bw, bh, pixels)` of what is behind the panel
+    /// (opaque), updated on a persistent worker thread reusing one capture DIB so frames never stall.
+    backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
     backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    backdrop_worker: Option<BackdropWorker>,
+    backdrop_last_h: usize,
     backdrop_at: Option<std::time::Instant>,
     autostart: bool,
     switch_t: [f64; 7],
@@ -1383,6 +1387,20 @@ impl State {
             None
         } else {
             Some(CustomBgWorker::start(wake.clone()))
+        };
+        let backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>> =
+            Default::default();
+        let backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let backdrop_worker = if smoke {
+            None
+        } else {
+            Some(BackdropWorker::start(
+                backdrop.clone(),
+                backdrop_busy.clone(),
+                backdrop_ready.clone(),
+                wake.clone(),
+            ))
         };
         let mut bg_custom_gen = 0u64;
         if !smoke && bg_custom_exists && loaded_settings.bg_style == 4 {
@@ -1547,6 +1565,7 @@ impl State {
             lyric_follow_t: 0.,
             lyric_follow_tv: 0.,
             lyric_heights: std::cell::RefCell::new(Vec::new()),
+            lyric_tops: std::cell::RefCell::new(Vec::new()),
             lyric_hits: std::cell::RefCell::new(Vec::new()),
             play_pos: 0.,
             panel_h: EXP_H,
@@ -1651,8 +1670,11 @@ impl State {
             bg_custom_pixels: None,
             bg_custom_worker,
             bg_custom_gen,
-            backdrop: Default::default(),
-            backdrop_busy: Default::default(),
+            backdrop,
+            backdrop_busy,
+            backdrop_ready,
+            backdrop_worker,
+            backdrop_last_h: 0,
             backdrop_at: None,
         }
     }
@@ -2029,6 +2051,7 @@ impl State {
                 self.lyrics_key.clear();
                 self.snap_lyric_scroll(-1.);
                 self.lyric_heights.borrow_mut().clear();
+                self.lyric_tops.borrow_mut().clear();
                 self.lyric_hits.borrow_mut().clear();
                 self.lyrics = lyrics::Status::Unsupported;
             }
@@ -2039,6 +2062,7 @@ impl State {
                 self.lyrics_key.clear();
                 self.snap_lyric_scroll(-1.);
                 self.lyric_heights.borrow_mut().clear();
+                self.lyric_tops.borrow_mut().clear();
                 self.lyric_hits.borrow_mut().clear();
                 self.lyrics = lyrics::Status::NotFound;
             }
@@ -2051,6 +2075,7 @@ impl State {
         self.lyrics_key = key;
         self.snap_lyric_scroll(-1.);
         self.lyric_heights.borrow_mut().clear();
+        self.lyric_tops.borrow_mut().clear();
         self.lyric_hits.borrow_mut().clear();
         self.lyrics = lyrics::Status::NotFound;
         if let Some(tx) = &self.lyrics_tx {
@@ -2844,7 +2869,7 @@ impl State {
             if y >= list_y {
                 let row = ((y - list_y) / AGENDA_ROW_H).floor() as usize;
                 let idx = self.cal_scroll + row;
-                if row < rows && idx < self.calendar.selected_schedules().len() {
+                if row < rows && idx < self.calendar.selected_schedule_count() {
                     return if x >= AGENDA_X + AGENDA_W - 24. {
                         5300 + idx as i32
                     } else {
@@ -3860,7 +3885,7 @@ impl State {
         let (closed_y, open_y) = (AGENDA_FIELD_Y + AGENDA_FIELD_H + 8., AGENDA_BTN_Y + 34.);
         let list_y = closed_y + (open_y - closed_y) * c;
         let rows = self.agenda_rows().1;
-        let sched_len = self.calendar.selected_schedules().len();
+        let sched_len = self.calendar.selected_schedule_count();
         let max_scroll = sched_len.saturating_sub(rows);
         self.cal_scroll = self.cal_scroll.min(max_scroll);
         m |= spring_to(
@@ -4279,7 +4304,7 @@ impl State {
             m |= self.quick_anim.card_hover.reset();
         } else {
             let filtered_len =
-                tasks::filter_quick_items(&self.quick_items, &self.quick_input).len();
+                tasks::filter_quick_items_count(&self.quick_items, &self.quick_input);
             let scroll_offset_y = self.quick_scroll_pos * QUICK_ROW_STEP;
             let unfiltered = self.quick_input.trim().is_empty();
             let card_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
@@ -4477,7 +4502,7 @@ impl State {
         false
     }
     fn clamp_quick_scroll(&mut self, snap: bool) {
-        let filtered_len = tasks::filter_quick_items(&self.quick_items, &self.quick_input).len();
+        let filtered_len = tasks::filter_quick_items_count(&self.quick_items, &self.quick_input);
         self.quick_scroll = self.quick_scroll.min(quick_max_scroll(filtered_len));
         if snap {
             self.quick_scroll_pos = self.quick_scroll as f64;
@@ -4904,8 +4929,8 @@ impl State {
         }
     }
     /// Frosted glass: while the panel shows with a see-through style, capture what is behind it a
-    /// few times a second and blur it. Wisp's own window is not in the capture: a screen BitBlt
-    /// without CAPTUREBLT skips layered windows.
+    /// few times a second on a persistent worker thread (reusing one capture DIB) and blur it.
+    /// Wisp's own window is not in the capture: a screen BitBlt without CAPTUREBLT skips layered windows.
     unsafe fn update_backdrop(&mut self) {
         let style = self.settings.bg_style;
         let wanted = !self.smoke
@@ -4915,20 +4940,35 @@ impl State {
             && self.settings.bg_opacity < 100;
         use std::sync::atomic::Ordering;
         if !wanted {
-            if let Ok(mut b) = self.backdrop.lock() {
-                *b = None;
+            if self.backdrop_last_h != 0 || self.backdrop_at.is_some() {
+                if let Ok(mut b) = self.backdrop.lock() {
+                    *b = None;
+                }
+                self.backdrop_last_h = 0;
+                self.backdrop_at = None;
             }
-            self.backdrop_at = None;
             return;
         }
-        let recent = self
-            .backdrop_at
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+        let Some(worker) = &self.backdrop_worker else {
+            return;
+        };
+        let dib_h = (DIB_H * self.scale).ceil() as usize;
+        let active_h = ((self.panel_h.max(self.page_h(self.active_tab)) * self.scale).ceil()
+            as usize)
+            .clamp(16, dib_h);
+        // Round up to a multiple of 4 for exact quarter-size downsampling, capped at `dib_h`.
+        let h = ((active_h + 3) & !3).min(dib_h);
+        let grew = h > self.backdrop_last_h;
+        let recent = !grew
+            && self
+                .backdrop_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
         if recent || self.backdrop_busy.swap(true, Ordering::AcqRel) {
             return;
         }
         self.backdrop_at = Some(std::time::Instant::now());
-        let (w, h) = (self.stride, (DIB_H * self.scale).ceil() as usize);
+        self.backdrop_last_h = h;
+        let w = self.stride;
         let x0 = (GetSystemMetrics(0) - w as i32) / 2;
         let tint = self
             .renderer
@@ -4937,23 +4977,20 @@ impl State {
             .unwrap_or(rgb(210, 210, 215));
         let (color, blur) = (style_rgb(style, tint), self.settings.bg_blur);
         let alpha = self.settings.bg_opacity.clamp(50, 100) * 255 / 100;
-        let (out, busy) = (self.backdrop.clone(), self.backdrop_busy.clone());
-        std::thread::spawn(move || {
-            let area = Rect {
-                left: x0,
-                top: 0,
-                right: x0 + w as i32,
-                bottom: h as i32,
-            };
-            let shot = unsafe { grab_screen(&area) };
-            if shot.len() == w * h {
-                let glass = frost(&shot, w, h, blur, color, alpha);
-                if let Ok(mut b) = out.lock() {
-                    *b = Some(glass);
-                }
-            }
-            busy.store(false, Ordering::Release);
-        });
+        if worker
+            .tx
+            .send(BackdropJob {
+                x0,
+                w,
+                h,
+                blur,
+                color,
+                alpha,
+            })
+            .is_err()
+        {
+            self.backdrop_busy.store(false, Ordering::Release);
+        }
     }
     fn unload_custom_bg_cache(&mut self) {
         if self.bg_custom_exists {
@@ -6092,6 +6129,56 @@ fn style_rgb(style: u32, tint: u32) -> (u32, u32, u32) {
         _ => (0, 0, 0),
     }
 }
+struct BackdropJob {
+    x0: i32,
+    w: usize,
+    h: usize,
+    blur: u32,
+    color: (u32, u32, u32),
+    alpha: u32,
+}
+struct BackdropWorker {
+    tx: std::sync::mpsc::Sender<BackdropJob>,
+}
+impl BackdropWorker {
+    fn start(
+        out: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
+        busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        wake: std::sync::Arc<WakeEvent>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<BackdropJob>();
+        std::thread::Builder::new()
+            .name("wisp-backdrop".into())
+            .spawn(move || unsafe {
+                let mut grabber = ScreenGrabber::new();
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let area = Rect {
+                        left: job.x0,
+                        top: 0,
+                        right: job.x0 + job.w as i32,
+                        bottom: job.h as i32,
+                    };
+                    if let Some(shot) = grabber.grab(area) {
+                        if shot.len() == job.w * job.h {
+                            let glass = frost(shot, job.w, job.h, job.blur, job.color, job.alpha);
+                            if let Ok(mut b) = out.lock() {
+                                *b = Some((job.w, job.h, glass));
+                            }
+                            ready.store(true, std::sync::atomic::Ordering::Release);
+                            wake.signal();
+                        }
+                    }
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .ok();
+        Self { tx }
+    }
+}
 /// Frosted glass from a screen capture `src` (w×h): blurred by `blur` px, on a quarter-size copy
 /// that looks the same at ~1/16 the cost, with the style colour laid over at `alpha` (0..=255).
 /// Returns opaque pixels.
@@ -6103,87 +6190,130 @@ fn frost(
     tint: (u32, u32, u32),
     alpha: u32,
 ) -> Vec<u32> {
-    let mix = |c: f32, t: u32| ((c * (255 - alpha) as f32 + (t * alpha) as f32) / 255.) as u32;
-    let compose = |c: [f32; 3]| {
-        0xff00_0000 | mix(c[0], tint.0) << 16 | mix(c[1], tint.1) << 8 | mix(c[2], tint.2)
-    };
-    let channels = |p: u32| {
-        [
-            ((p >> 16) & 255) as f32,
-            ((p >> 8) & 255) as f32,
-            (p & 255) as f32,
-        ]
-    };
+    let alpha = alpha.min(255);
+    if alpha == 255 {
+        return vec![0xff00_0000 | (tint.0 << 16) | (tint.1 << 8) | tint.2; w * h];
+    }
     if blur == 0 || w < 8 || h < 8 {
-        return src.iter().map(|&p| compose(channels(p))).collect();
+        let inv_a = 255 - alpha;
+        let (tr, tg, tb) = (tint.0 * alpha, tint.1 * alpha, tint.2 * alpha);
+        return src
+            .iter()
+            .map(|&p| {
+                let r = (((p >> 16) & 255) * inv_a + tr) / 255;
+                let g = (((p >> 8) & 255) * inv_a + tg) / 255;
+                let b = ((p & 255) * inv_a + tb) / 255;
+                0xff00_0000 | (r << 16) | (g << 8) | b
+            })
+            .collect();
     }
     let (sw, sh) = (w / 4, h / 4);
     let mut small = vec![[0f32; 3]; sw * sh];
     for y in 0..sh {
+        let sy = y * 4;
         for x in 0..sw {
-            let mut acc = [0f32; 3];
+            let sx = x * 4;
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
             for dy in 0..4 {
-                for &p in &src[(y * 4 + dy) * w + x * 4..][..4] {
-                    let c = channels(p);
-                    (0..3).for_each(|i| acc[i] += c[i]);
+                for &p in &src[(sy + dy) * w + sx..][..4] {
+                    r += (p >> 16) & 255;
+                    g += (p >> 8) & 255;
+                    b += p & 255;
                 }
             }
-            small[y * sw + x] = acc.map(|v| v / 16.);
+            small[y * sw + x] = [r as f32 * 0.0625, g as f32 * 0.0625, b as f32 * 0.0625];
         }
     }
-    // Three box passes approximate a gaussian.
+    // Three box passes approximate a gaussian, reusing one scratch line buffer across all passes.
     let r = ((blur as f32 / 4.).round() as usize).max(1);
+    let mut line = vec![[0f32; 3]; sw.max(sh)];
     for _ in 0..3 {
-        box_blur(&mut small, sw, sh, r);
+        box_blur(&mut small, sw, sh, r, &mut line);
     }
-    let mut out = vec![0u32; w * h];
+    // Affine tint commutes with bilinear interpolation, so apply it at 1/16 resolution first.
+    if alpha > 0 {
+        let inv_a = (255 - alpha) as f32 / 255.;
+        let add = [
+            (tint.0 * alpha) as f32 / 255.,
+            (tint.1 * alpha) as f32 / 255.,
+            (tint.2 * alpha) as f32 / 255.,
+        ];
+        for px in &mut small {
+            px[0] = px[0] * inv_a + add[0];
+            px[1] = px[1] * inv_a + add[1];
+            px[2] = px[2] * inv_a + add[2];
+        }
+    }
     let axis = |v: usize, n: usize| {
-        let f = ((v as f32 + 0.5) / 4. - 0.5).clamp(0., (n - 1) as f32);
+        let f = ((v as f32 + 0.5) * 0.25 - 0.5).clamp(0., (n - 1) as f32);
         let i = f as usize;
         (i, (i + 1).min(n - 1), f - i as f32)
     };
+    let x_lut: Vec<(usize, usize, f32)> = (0..w).map(|x| axis(x, sw)).collect();
+    let mut out = vec![0u32; w * h];
     for y in 0..h {
         let (y0, y1, ty) = axis(y, sh);
-        for x in 0..w {
-            let (x0, x1, tx) = axis(x, sw);
-            let (a, b, c, d) = (
-                small[y0 * sw + x0],
-                small[y0 * sw + x1],
-                small[y1 * sw + x0],
-                small[y1 * sw + x1],
-            );
-            let px: [f32; 3] = std::array::from_fn(|i| {
-                let top = a[i] + (b[i] - a[i]) * tx;
-                top + (c[i] + (d[i] - c[i]) * tx - top) * ty
-            });
-            out[y * w + x] = compose(px);
+        let row0 = &small[y0 * sw..y0 * sw + sw];
+        let row1 = &small[y1 * sw..y1 * sw + sw];
+        let dst_row = &mut out[y * w..y * w + w];
+        for (dst, &(x0, x1, tx)) in dst_row.iter_mut().zip(x_lut.iter()) {
+            let (a, b, c, d) = (row0[x0], row0[x1], row1[x0], row1[x1]);
+            let r_top = a[0] + (b[0] - a[0]) * tx;
+            let g_top = a[1] + (b[1] - a[1]) * tx;
+            let b_top = a[2] + (b[2] - a[2]) * tx;
+            let r = ((r_top + (c[0] + (d[0] - c[0]) * tx - r_top) * ty).max(0.) as u32).min(255);
+            let g = ((g_top + (c[1] + (d[1] - c[1]) * tx - g_top) * ty).max(0.) as u32).min(255);
+            let bl = ((b_top + (c[2] + (d[2] - c[2]) * tx - b_top) * ty).max(0.) as u32).min(255);
+            *dst = 0xff00_0000 | (r << 16) | (g << 8) | bl;
         }
     }
     out
 }
 /// One horizontal and one vertical box blur of radius `r`, clamping at the edges.
-fn box_blur(buf: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
-    let pass =
-        |buf: &mut [[f32; 3]], len: usize, lines: usize, at: &dyn Fn(usize, usize) -> usize| {
-            let mut line = vec![[0f32; 3]; len];
-            let n = (2 * r + 1) as f32;
-            for l in 0..lines {
-                (0..len).for_each(|i| line[i] = buf[at(l, i)]);
-                let mut sum = [0f32; 3];
-                for j in 0..=2 * r {
-                    let c = line[j.saturating_sub(r).min(len - 1)];
-                    (0..3).for_each(|k| sum[k] += c[k]);
-                }
-                for i in 0..len {
-                    buf[at(l, i)] = sum.map(|v| v / n);
-                    let add = line[(i + r + 1).min(len - 1)];
-                    let sub = line[i.saturating_sub(r)];
-                    (0..3).for_each(|k| sum[k] += add[k] - sub[k]);
-                }
-            }
-        };
-    pass(buf, w, h, &|l, i| l * w + i);
-    pass(buf, h, w, &|l, i| i * w + l);
+/// Monomorphized loops avoid per-pixel virtual calls and divide-by-radius overhead.
+fn box_blur(buf: &mut [[f32; 3]], w: usize, h: usize, r: usize, line: &mut [[f32; 3]]) {
+    let inv_n = 1. / (2 * r + 1) as f32;
+    // Horizontal pass
+    for y in 0..h {
+        let row_off = y * w;
+        line[..w].copy_from_slice(&buf[row_off..row_off + w]);
+        let mut sum = [0f32; 3];
+        for j in 0..=2 * r {
+            let c = line[j.saturating_sub(r).min(w - 1)];
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+        }
+        for x in 0..w {
+            buf[row_off + x] = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+            let add = line[(x + r + 1).min(w - 1)];
+            let sub = line[x.saturating_sub(r)];
+            sum[0] += add[0] - sub[0];
+            sum[1] += add[1] - sub[1];
+            sum[2] += add[2] - sub[2];
+        }
+    }
+    // Vertical pass
+    for x in 0..w {
+        for y in 0..h {
+            line[y] = buf[y * w + x];
+        }
+        let mut sum = [0f32; 3];
+        for j in 0..=2 * r {
+            let c = line[j.saturating_sub(r).min(h - 1)];
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+        }
+        for y in 0..h {
+            buf[y * w + x] = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+            let add = line[(y + r + 1).min(h - 1)];
+            let sub = line[y.saturating_sub(r)];
+            sum[0] += add[0] - sub[0];
+            sum[1] += add[1] - sub[1];
+            sum[2] += add[2] - sub[2];
+        }
+    }
 }
 struct CustomBgJob {
     path: String,
@@ -6336,13 +6466,294 @@ fn prepare_custom_bg(
     let (w, h, base) = prepare_custom_bg_base(path, target_w, target_h, blur_level, pos)?;
     Some((w, h, dim_custom_bg(&base, opacity)))
 }
-/// Rendered text, kept as 8-bit coverage masks. GDI text with SF Pro costs ~100 µs a string, which
-/// dominated every frame; a cached mask blends in a few µs. Keyed by font, flags, box size and text;
-/// entries unused for a few seconds are dropped, so the cache stays small (changing clocks and
-/// timers make a new entry every second).
+/// Rendered text, kept as tight-cropped 8-bit coverage masks. GDI text with SF Pro costs ~100 µs
+/// a string, which dominated every frame; a cached mask blends in a few µs. Keyed by font, flags,
+/// box size and text with zero-allocation borrowed lookup, a persistent scratch DIB, and a byte-
+/// budgeted LRU evictor so HiDPI memory stays compact without cache-clear cliffs.
+const TEXT_CACHE_MAX_ENTRIES: usize = 512;
+const TEXT_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+trait TextKeyLike {
+    fn key_parts(&self) -> (usize, u32, i32, i32, &[u16]);
+}
+impl PartialEq for dyn TextKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+impl Eq for dyn TextKeyLike + '_ {}
+impl std::hash::Hash for dyn TextKeyLike + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+struct TextKey {
+    font: usize,
+    flags: u32,
+    w: i32,
+    h: i32,
+    text: Box<[u16]>,
+}
+impl TextKeyLike for TextKey {
+    fn key_parts(&self) -> (usize, u32, i32, i32, &[u16]) {
+        (self.font, self.flags, self.w, self.h, &self.text)
+    }
+}
+impl PartialEq for TextKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+impl Eq for TextKey {}
+impl std::hash::Hash for TextKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+impl<'a> std::borrow::Borrow<dyn TextKeyLike + 'a> for TextKey {
+    fn borrow(&self) -> &(dyn TextKeyLike + 'a) {
+        self
+    }
+}
+struct TextKeyRef<'a> {
+    font: usize,
+    flags: u32,
+    w: i32,
+    h: i32,
+    text: &'a [u16],
+}
+impl TextKeyLike for TextKeyRef<'_> {
+    fn key_parts(&self) -> (usize, u32, i32, i32, &[u16]) {
+        (self.font, self.flags, self.w, self.h, self.text)
+    }
+}
+struct TextMask {
+    ink_x: i32,
+    ink_y: i32,
+    ink_w: i32,
+    ink_h: i32,
+    bytes: Vec<u8>,
+    used: u32,
+}
+/// Crops a white-on-black GDI DIB region `(0..w, 0..h)` to its tight non-zero ink bounding box.
+fn crop_ink_box(pixels: &[u32], stride: usize, w: i32, h: i32, used: u32) -> TextMask {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, -1i32, -1i32);
+    for y in 0..h {
+        let row = &pixels[y as usize * stride..y as usize * stride + w as usize];
+        for (x, &p) in row.iter().enumerate() {
+            if (p & 0x00ff_ffff) != 0 {
+                let xi = x as i32;
+                min_x = min_x.min(xi);
+                max_x = max_x.max(xi);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if max_x < min_x || max_y < min_y {
+        return TextMask {
+            ink_x: 0,
+            ink_y: 0,
+            ink_w: 0,
+            ink_h: 0,
+            bytes: Vec::new(),
+            used,
+        };
+    }
+    let ink_w = max_x - min_x + 1;
+    let ink_h = max_y - min_y + 1;
+    let mut bytes = Vec::with_capacity((ink_w * ink_h) as usize);
+    for y in min_y..=max_y {
+        let row = &pixels[y as usize * stride..];
+        for x in min_x..=max_x {
+            let p = row[x as usize];
+            bytes.push(((p >> 16) & 255).max((p >> 8) & 255).max(p & 255) as u8);
+        }
+    }
+    TextMask {
+        ink_x: min_x,
+        ink_y: min_y,
+        ink_w,
+        ink_h,
+        bytes,
+        used,
+    }
+}
+/// Persistent scratch DC and 32-bit DIB reused across `TextCache` misses (grows lazily).
+struct TextScratch {
+    dc: Handle,
+    bitmap: Handle,
+    original: Handle,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+impl Default for TextScratch {
+    fn default() -> Self {
+        Self {
+            dc: null_mut(),
+            bitmap: null_mut(),
+            original: null_mut(),
+            bits: null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+}
+impl TextScratch {
+    unsafe fn reset_surface(&mut self) {
+        if !self.dc.is_null() && !self.bitmap.is_null() {
+            SelectObject(self.dc, self.original);
+            DeleteObject(self.bitmap);
+        }
+        self.bitmap = null_mut();
+        self.original = null_mut();
+        self.bits = null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+    unsafe fn ensure(&mut self, w: i32, h: i32) -> bool {
+        if self.dc.is_null() {
+            self.dc = CreateCompatibleDC(null_mut());
+            if self.dc.is_null() {
+                return false;
+            }
+            SetBkMode(self.dc, 1);
+            SetTextColor(self.dc, 0xffffff);
+        }
+        if !self.bitmap.is_null() && !self.bits.is_null() && self.w >= w && self.h >= h {
+            return true;
+        }
+        let next_w = self.w.max(w).max(256);
+        let next_h = self.h.max(h).max(64);
+        self.reset_surface();
+        let info = BitmapInfo {
+            size: 40,
+            width: next_w,
+            height: -next_h,
+            planes: 1,
+            bits: 32,
+            compression: 0,
+            bytes: 0,
+            x: 0,
+            y: 0,
+            used: 0,
+            important: 0,
+        };
+        let mut raw = null_mut();
+        let bitmap = CreateDIBSection(self.dc, &info, 0, &mut raw, null_mut(), 0);
+        if bitmap.is_null() || raw.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            return false;
+        }
+        self.original = SelectObject(self.dc, bitmap);
+        self.bitmap = bitmap;
+        self.bits = raw as *mut u32;
+        self.w = next_w;
+        self.h = next_h;
+        true
+    }
+    /// White-on-black rendering of one text box into the persistent scratch DIB, cropped to ink.
+    unsafe fn render_mask(
+        &mut self,
+        font: Handle,
+        text: &[u16],
+        w: i32,
+        h: i32,
+        flags: u32,
+        used: u32,
+    ) -> TextMask {
+        if !self.ensure(w, h) {
+            return TextMask {
+                ink_x: 0,
+                ink_y: 0,
+                ink_w: 0,
+                ink_h: 0,
+                bytes: Vec::new(),
+                used,
+            };
+        }
+        let stride = self.w as usize;
+        for row in 0..h as usize {
+            std::slice::from_raw_parts_mut(self.bits.add(row * stride), w as usize).fill(0);
+        }
+        let old_font = SelectObject(self.dc, font);
+        IntersectClipRect(self.dc, 0, 0, w, h);
+        let mut box_rect = Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        DrawTextW(
+            self.dc,
+            text.as_ptr(),
+            text.len() as i32,
+            &mut box_rect,
+            flags,
+        );
+        SelectClipRgn(self.dc, null_mut());
+        SelectObject(self.dc, old_font);
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(self.bits as *const u32, stride * h as usize);
+        crop_ink_box(pixels, stride, w, h, used)
+    }
+}
+impl Drop for TextScratch {
+    fn drop(&mut self) {
+        unsafe {
+            self.reset_surface();
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+                self.dc = null_mut();
+            }
+        }
+    }
+}
 #[derive(Default)]
 struct TextCache {
-    masks: std::collections::HashMap<(usize, u32, i32, i32, Vec<u16>), (Vec<u8>, u32)>,
+    masks: std::collections::HashMap<TextKey, TextMask>,
+    total_bytes: usize,
+    scratch: TextScratch,
+}
+impl TextCache {
+    fn evict_if_needed(&mut self, incoming_bytes: usize, ticks: u32) {
+        if self.masks.len() < TEXT_CACHE_MAX_ENTRIES
+            && self.total_bytes + incoming_bytes <= TEXT_CACHE_MAX_BYTES
+        {
+            return;
+        }
+        // Pass 1: drop entries unused for ~300 ticks.
+        self.masks.retain(|_, m| ticks.wrapping_sub(m.used) < 300);
+        self.total_bytes = self.masks.values().map(|m| m.bytes.len()).sum();
+        if self.masks.len() < TEXT_CACHE_MAX_ENTRIES
+            && self.total_bytes + incoming_bytes <= TEXT_CACHE_MAX_BYTES
+        {
+            return;
+        }
+        // Pass 2: evict the older half by recency instead of wiping the entire cache at once.
+        let mut ages: Vec<u32> = self
+            .masks
+            .values()
+            .map(|m| ticks.wrapping_sub(m.used))
+            .collect();
+        if !ages.is_empty() {
+            let mid = ages.len() / 2;
+            let (_, median, _) = ages.select_nth_unstable(mid);
+            let cutoff = *median;
+            self.masks
+                .retain(|_, m| ticks.wrapping_sub(m.used) < cutoff);
+            self.total_bytes = self.masks.values().map(|m| m.bytes.len()).sum();
+        }
+        if self.masks.len() >= TEXT_CACHE_MAX_ENTRIES
+            || self.total_bytes + incoming_bytes > TEXT_CACHE_MAX_BYTES
+        {
+            self.masks.clear();
+            self.total_bytes = 0;
+        }
+    }
 }
 /// Draws `text` like `DrawTextW(dc, text, rect, flags)` with the DC's current font and text color,
 /// honoring the DC's clip box, into an arbitrary premultiplied BGRA surface using a cached grayscale mask.
@@ -6379,31 +6790,79 @@ unsafe fn cached_text_alpha_into(
     if text.is_empty() || w <= 0 || h <= 0 || w > 4096 || h > 2048 || opacity <= 0.001 {
         return;
     }
+    let mut clip = Rect::default();
+    if GetClipBox(dc, &mut clip) <= 1
+        || rect.right <= clip.left
+        || rect.left >= clip.right
+        || rect.bottom <= clip.top
+        || rect.top >= clip.bottom
+    {
+        return;
+    }
     let font = GetCurrentObject(dc, 6);
     let color = GetTextColor(dc);
-    let mut cache = text_cache.borrow_mut();
-    if cache.masks.len() > 192 {
-        cache
-            .masks
-            .retain(|_, (_, used)| ticks.wrapping_sub(*used) < 300);
-        if cache.masks.len() > 384 {
-            cache.masks.clear();
-        }
-    }
-    let key = (font as usize, flags, w, h, text.to_vec());
-    if !cache.masks.contains_key(&key) {
-        let mask = render_mask(font, text, w, h, flags);
-        cache.masks.insert(key.clone(), (mask, ticks));
-    }
-    let Some((mask, used)) = cache.masks.get_mut(&key) else {
-        return;
+    let mut cache_guard = text_cache.borrow_mut();
+    let cache = &mut *cache_guard;
+    let query = TextKeyRef {
+        font: font as usize,
+        flags,
+        w,
+        h,
+        text,
     };
-    *used = ticks;
-    let mut clip = Rect::default();
-    if GetClipBox(dc, &mut clip) == 0 {
+    if let Some(entry) = cache.masks.get_mut(&query as &dyn TextKeyLike) {
+        entry.used = ticks;
+        if entry.ink_w > 0 && entry.ink_h > 0 {
+            let ink_rect = Rect {
+                left: rect.left + entry.ink_x,
+                top: rect.top + entry.ink_y,
+                right: rect.left + entry.ink_x + entry.ink_w,
+                bottom: rect.top + entry.ink_y + entry.ink_h,
+            };
+            blend_mask_alpha_into(
+                pixels,
+                stride,
+                height,
+                &entry.bytes,
+                entry.ink_w,
+                ink_rect,
+                clip,
+                color,
+                opacity,
+            );
+        }
         return;
     }
-    blend_mask_alpha_into(pixels, stride, height, mask, w, rect, clip, color, opacity);
+    let mask = cache.scratch.render_mask(font, text, w, h, flags, ticks);
+    cache.evict_if_needed(mask.bytes.len(), ticks);
+    cache.total_bytes += mask.bytes.len();
+    let key = TextKey {
+        font: font as usize,
+        flags,
+        w,
+        h,
+        text: text.to_vec().into_boxed_slice(),
+    };
+    if mask.ink_w > 0 && mask.ink_h > 0 {
+        let ink_rect = Rect {
+            left: rect.left + mask.ink_x,
+            top: rect.top + mask.ink_y,
+            right: rect.left + mask.ink_x + mask.ink_w,
+            bottom: rect.top + mask.ink_y + mask.ink_h,
+        };
+        blend_mask_alpha_into(
+            pixels,
+            stride,
+            height,
+            &mask.bytes,
+            mask.ink_w,
+            ink_rect,
+            clip,
+            color,
+            opacity,
+        );
+    }
+    cache.masks.insert(key, mask);
 }
 /// Draws `text` like `DrawTextW(dc, text, rect, flags)` with the DC's current font and text color,
 /// honoring the DC's clip box, alpha-blended at `opacity` from a cached grayscale mask.
@@ -6498,51 +6957,6 @@ unsafe fn blend_mask(
         opacity,
     );
 }
-/// White-on-black rendering of one text box; its red channel is the coverage GDI would blend with.
-unsafe fn render_mask(font: Handle, text: &[u16], w: i32, h: i32, flags: u32) -> Vec<u8> {
-    let dc = CreateCompatibleDC(null_mut());
-    let info = BitmapInfo {
-        size: 40,
-        width: w,
-        height: -h,
-        planes: 1,
-        bits: 32,
-        compression: 0,
-        bytes: 0,
-        x: 0,
-        y: 0,
-        used: 0,
-        important: 0,
-    };
-    let mut bits = null_mut();
-    let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
-    if bitmap.is_null() || bits.is_null() {
-        DeleteDC(dc);
-        return vec![0; (w * h) as usize];
-    }
-    let old_bitmap = SelectObject(dc, bitmap);
-    let old_font = SelectObject(dc, font);
-    SetBkMode(dc, 1);
-    SetTextColor(dc, 0xffffff);
-    let mut box_rect = Rect {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut box_rect, flags);
-    GdiFlush();
-    let pixels = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
-    let mask = pixels
-        .iter()
-        .map(|&p| (((p >> 16) & 255).max((p >> 8) & 255).max(p & 255)) as u8)
-        .collect();
-    SelectObject(dc, old_font);
-    SelectObject(dc, old_bitmap);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-    mask
-}
 unsafe fn text_opt(
     dc: Handle,
     s: &State,
@@ -6593,16 +7007,17 @@ unsafe fn text_align_opt(
     let (x, y) = (x + dx + extra_dx, y + dy);
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
+    let left = s.px(x);
+    let top = s.px(y);
     let rect = Rect {
-        left: s.px(x),
-        top: s.px(y),
-        right: s.px(x + w),
-        bottom: s.px(y + h),
+        left,
+        top,
+        right: left + s.px(w),
+        bottom: top + s.px(h),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
     buffer.extend(label.encode_utf16());
-    GdiFlush();
     cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 unsafe fn round_opt(
@@ -6621,7 +7036,6 @@ unsafe fn round_opt(
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    GdiFlush();
     let r_ref = s.renderer.as_ref().unwrap();
     if opacity >= 0.999 {
         r_ref.round(x, y, w, h, r, color);
@@ -6641,7 +7055,6 @@ unsafe fn polygon_opt<const N: usize>(
     }
     let (dx, dy) = s.offset();
     let pts = points.map(|(x, y)| (x + dx + extra_dx, y + dy));
-    GdiFlush();
     let r_ref = s.renderer.as_ref().unwrap();
     if opacity >= 0.999 {
         r_ref.polygon(pts, color);
@@ -6676,7 +7089,6 @@ unsafe fn round_alpha_opt(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     s.renderer
         .as_ref()
         .unwrap()
@@ -6698,7 +7110,6 @@ unsafe fn stroke_round_alpha_opt(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     s.renderer.as_ref().unwrap().stroke_round_alpha(
         x + dx + extra_dx,
         y + dy,
@@ -6738,7 +7149,6 @@ unsafe fn ring_alpha_opt(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     s.renderer.as_ref().unwrap().ring_alpha(
         cx + dx + extra_dx,
         cy + dy,
@@ -6761,7 +7171,6 @@ unsafe fn polygon_alpha_opt<const N: usize>(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     s.renderer.as_ref().unwrap().polygon_alpha(
         points.map(|(x, y)| (x + dx + extra_dx, y + dy)),
         color,
@@ -6927,7 +7336,6 @@ unsafe fn transport_opt(
     let (cx, cy) = (cx + dx + extra_dx, cy + dy);
     let sc = scale.clamp(0.75, 1.25);
     let p = |x: f64, y: f64| (cx + x * sc, cy + y * sc);
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     let poly3 = |pts: [(f64, f64); 3]| {
         if opacity >= 0.999 {
@@ -6978,7 +7386,6 @@ unsafe fn draw_file_icon_opt(
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     let rr = |rx: f64, ry: f64, rw: f64, rh: f64, rad: f64, col: u32| {
         if opacity >= 0.999 {
@@ -7315,7 +7722,6 @@ unsafe fn waveform(s: &State, x: f64, cy: f64, max_h: f64, color: u32, opacity: 
         return;
     }
     let t = s.clock.elapsed().as_secs_f64();
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     for i in 0..4 {
         let k = if s.reduced_motion {
@@ -7586,7 +7992,28 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
             dx,
         )
     };
-    let (lines, is_synced): (Vec<&str>, bool) = match &s.lyrics {
+    enum LyricLines<'a> {
+        Synced(&'a [lyrics::Line]),
+        Plain(&'a [String]),
+    }
+    impl<'a> LyricLines<'a> {
+        fn len(&self) -> usize {
+            match self {
+                Self::Synced(v) => v.len(),
+                Self::Plain(v) => v.len(),
+            }
+        }
+        fn text(&self, i: usize) -> &str {
+            match self {
+                Self::Synced(v) => &v[i].text,
+                Self::Plain(v) => &v[i],
+            }
+        }
+        fn is_synced(&self) -> bool {
+            matches!(self, Self::Synced(_))
+        }
+    }
+    let lines = match &s.lyrics {
         lyrics::Status::Unsupported => return message("Lyrics aren't shown for this site"),
         _ if s.lyrics_key.is_empty() => return message("Play a song on Spotify to see lyrics"),
         lyrics::Status::Loading => return message("Loading lyrics…"),
@@ -7594,49 +8021,54 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         lyrics::Status::Plain(lines) if lines.is_empty() => {
             return message("Lyrics for this song aren't time-synced")
         }
-        lyrics::Status::Plain(lines) => (lines.iter().map(String::as_str).collect(), false),
+        lyrics::Status::Plain(lines) => LyricLines::Plain(lines),
         lyrics::Status::Instrumental => return message("Instrumental"),
         lyrics::Status::NotFound => return message("No lyrics found on LRCLIB · Click to retry"),
         lyrics::Status::Failed => return message("Couldn't reach LRCLIB · Click to retry"),
-        lyrics::Status::Synced(lines) => (lines.iter().map(|l| l.text.as_str()).collect(), true),
+        lyrics::Status::Synced(lines) => LyricLines::Synced(lines),
     };
+    let is_synced = lines.is_synced();
     let n = lines.len();
     let width = MEDIA_R - MEDIA_X;
     {
         let mut heights = s.lyric_heights.borrow_mut();
-        if heights.len() != n {
+        let mut tops = s.lyric_tops.borrow_mut();
+        if heights.len() != n || tops.len() != n {
             heights.clear();
+            tops.clear();
             SelectObject(dc, s.fonts[6]);
-            for line in &lines {
-                if line.is_empty() {
-                    heights.push(22.);
-                    continue;
-                }
-                let wide: Vec<u16> = line.encode_utf16().collect();
-                let mut rect = Rect {
-                    left: 0,
-                    top: 0,
-                    right: s.px(width),
-                    bottom: 0,
+            let mut buf = s.text_buffer.borrow_mut();
+            let mut acc = 0.;
+            for i in 0..n {
+                let line = lines.text(i);
+                tops.push(acc);
+                let h = if line.is_empty() {
+                    22.
+                } else {
+                    buf.clear();
+                    buf.extend(line.encode_utf16());
+                    let mut rect = Rect {
+                        left: 0,
+                        top: 0,
+                        right: s.px(width),
+                        bottom: 0,
+                    };
+                    DrawTextW(
+                        dc,
+                        buf.as_ptr(),
+                        buf.len() as i32,
+                        &mut rect,
+                        0x400 | 0x10 | 0x800,
+                    );
+                    (rect.bottom as f64 / s.scale).max(24.)
                 };
-                DrawTextW(
-                    dc,
-                    wide.as_ptr(),
-                    wide.len() as i32,
-                    &mut rect,
-                    0x400 | 0x10 | 0x800,
-                );
-                heights.push((rect.bottom as f64 / s.scale).max(24.));
+                heights.push(h);
+                acc += h + 12.;
             }
         }
     }
     let heights = s.lyric_heights.borrow();
-    let mut tops = Vec::with_capacity(n);
-    let mut acc = 0.;
-    for h in heights.iter() {
-        tops.push(acc);
-        acc += h + 12.;
-    }
+    let tops = s.lyric_tops.borrow();
     let view_sc = s.lyric_view_scroll;
     let active_sc = s.lyric_scroll;
     let base = view_sc.max(0.);
@@ -7661,7 +8093,9 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
     hits.clear();
     let t = s.clock.elapsed().as_secs_f64();
     let base_alpha = 0.3 + 0.25 * s.lyric_follow_t;
-    for (i, line) in lines.iter().enumerate() {
+    let width_px = s.px(width);
+    for i in 0..n {
+        let line = lines.text(i);
         let y = anchor + tops[i] - off;
         let h = heights[i];
         if y + h < top - 40. || y > bottom + 40. {
@@ -7691,15 +8125,18 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         } else {
             SelectObject(dc, s.fonts[6]);
             SetTextColor(dc, WHITE);
-            let wide: Vec<u16> = line.encode_utf16().collect();
+            let mut buf = s.text_buffer.borrow_mut();
+            buf.clear();
+            buf.extend(line.encode_utf16());
+            let left = s.px(MEDIA_X + dx);
+            let rect_top = s.px(y + oy);
             let rect = Rect {
-                left: s.px(MEDIA_X + dx),
-                top: s.px(y + oy),
-                right: s.px(MEDIA_R + dx),
-                bottom: s.px(y + h + oy + 4.),
+                left,
+                top: rect_top,
+                right: left + width_px,
+                bottom: rect_top + s.px(h + 4.),
             };
-            GdiFlush();
-            cached_text(dc, s, &wide, rect, 0x10 | 0x800, lo);
+            cached_text(dc, s, &buf, rect, 0x10 | 0x800, lo);
         }
         if is_synced && y + h > top && y < bottom {
             hits.push((y.max(top), (y + h + 6.).min(bottom), i));
@@ -7744,8 +8181,13 @@ unsafe fn draw_calendar_month_grid(
     if o <= 0.005 {
         return;
     }
+    const DAY_LABELS: [&str; 31] = [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+        "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+    ];
     let days = tasks::days_in_month(year, month) as i32;
     let first = tasks::first_weekday_of_month(year, month) as i32;
+    let event_mask = s.calendar.month_schedule_mask(year, month);
     for day in 1..=days {
         let cell = first + day - 1;
         let (c, r) = ((cell % 7) as f64, (cell / 7) as f64);
@@ -7755,7 +8197,7 @@ unsafe fn draw_calendar_month_grid(
         let is_selected = day == s.calendar.selected_day as i32
             && month == s.calendar.selected_month
             && year == s.calendar.selected_year;
-        let has_event = s.calendar.month_has_schedule(year, month, day as u32);
+        let has_event = (event_mask & (1u32 << day as u32)) != 0;
 
         if is_today {
             pill_alpha_opt(s, x + col / 2. - 10., y, 20., 20., RED, o, dx);
@@ -7774,7 +8216,7 @@ unsafe fn draw_calendar_month_grid(
             dc,
             s,
             if is_today || is_selected { 3 } else { 2 },
-            &day.to_string(),
+            DAY_LABELS[(day - 1) as usize],
             text_color,
             x,
             y,
@@ -8590,7 +9032,6 @@ unsafe fn ring_opt(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     let r_ref = s.renderer.as_ref().unwrap();
     if opacity >= 0.999 {
         r_ref.ring(cx + dx + extra_dx, cy + dy, r, w, start, sweep, color);
@@ -8609,7 +9050,9 @@ unsafe fn ring_opt(
 }
 unsafe fn text_width(dc: Handle, s: &State, font: usize, label: &str) -> f64 {
     SelectObject(dc, s.fonts[font]);
-    let wide: Vec<u16> = label.encode_utf16().collect();
+    let mut wide = s.text_buffer.borrow_mut();
+    wide.clear();
+    wide.extend(label.encode_utf16());
     let mut size = Size { x: 0, y: 0 };
     GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size);
     size.x as f64 / s.scale
@@ -8631,16 +9074,16 @@ unsafe fn collapsed_text(
     }
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
+    let left = s.px(x);
     let rect = Rect {
-        left: s.px(x),
+        left,
         top: 0,
-        right: s.px(x + w),
+        right: left + s.px(w),
         bottom: s.px(COL_H),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
     buffer.extend(label.encode_utf16());
-    GdiFlush();
     cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 /// One lyric line centered in the collapsed notch, offset vertically by `dy`; an empty line shows three dots.
@@ -8649,7 +9092,6 @@ unsafe fn collapsed_line(dc: Handle, s: &State, text: &str, x: f64, w: f64, dy: 
         return;
     }
     if text.is_empty() {
-        GdiFlush();
         let r = s.renderer.as_ref().unwrap();
         for k in 0..3 {
             r.round_alpha(
@@ -8666,16 +9108,17 @@ unsafe fn collapsed_line(dc: Handle, s: &State, text: &str, x: f64, w: f64, dy: 
     }
     SelectObject(dc, s.fonts[7]);
     SetTextColor(dc, WHITE);
+    let left = s.px(x);
+    let top = s.px(dy);
     let rect = Rect {
-        left: s.px(x),
-        top: s.px(dy),
-        right: s.px(x + w),
-        bottom: s.px(COL_H + dy),
+        left,
+        top,
+        right: left + s.px(w),
+        bottom: top + s.px(COL_H),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
     buffer.extend(text.encode_utf16());
-    GdiFlush();
     cached_text(dc, s, &buffer, rect, 0x8825, opacity);
 }
 fn mmss(secs: f64) -> String {
@@ -10227,10 +10670,10 @@ unsafe fn draw_notif_card_content(
     };
 
     let mut drawn = false;
-    if let Some(pixels) = notice.icon.as_deref() {
+    if let Some(pixels) = notice.icon.as_ref() {
         if let Some(r) = s.renderer.as_ref() {
             let (ox, oy) = s.offset();
-            drawn = r.draw_icon_slice(
+            drawn = r.draw_icon_arc(
                 pixels,
                 icon_x + ox + extra_dx,
                 icon_y + oy,
@@ -10780,7 +11223,6 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let mut r = Rect::default();
     GetClientRect(hwnd, &mut r);
     let dc = s.dc;
-    GdiFlush();
     let tint = s
         .renderer
         .as_ref()
@@ -10799,33 +11241,39 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     };
     let solid = dim(0xff00_0000 | (bg_r << 16) | (bg_g << 8) | bg_b);
     let (width, height) = (r.right as usize, r.bottom as usize);
-    let backdrop = s.backdrop.lock().ok();
-    let source = if bg_style == 4 {
-        s.bg_custom_pixels.as_ref().map(|(w, h, v)| (*w, *h, v))
-    } else {
-        let dib_h = (DIB_H * s.scale).ceil() as usize;
-        backdrop
-            .as_ref()
-            .and_then(|b| b.as_ref())
-            .map(|v| (s.stride, dib_h, v))
+    let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
+        // Both are captured for the centred DIB width; the window is centred too.
+        let ox = (bw - width) / 2;
+        for y in 0..height {
+            let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
+            let start = y.min(bh - 1) * bw + ox;
+            row.copy_from_slice(&src[start..start + width]);
+            if k < 256 {
+                row.iter_mut().for_each(|px| *px = dim(*px));
+            }
+        }
     };
-    match source {
-        Some((bw, bh, src)) if bw >= width && bh > 0 => {
-            // Both are captured for the full, centred DIB; the window is centred too.
-            let ox = (bw - width) / 2;
-            for y in 0..height {
-                let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
-                let start = y.min(bh - 1) * bw + ox;
-                row.copy_from_slice(&src[start..start + width]);
-                if k < 256 {
-                    row.iter_mut().for_each(|px| *px = dim(*px));
+    let mut copied_bg = false;
+    if bg_style == 4 {
+        if let Some((bw, bh, src)) = s.bg_custom_pixels.as_ref() {
+            if *bw >= width && *bh > 0 {
+                copy_bg_rows(*bw, *bh, src);
+                copied_bg = true;
+            }
+        }
+    } else if bg_style <= 2 && s.settings.bg_opacity < 100 {
+        if let Ok(guard) = s.backdrop.lock() {
+            if let Some((bw, bh, src)) = guard.as_ref() {
+                if *bw >= width && *bh > 0 {
+                    copy_bg_rows(*bw, *bh, src);
+                    copied_bg = true;
                 }
             }
         }
-        _ => {
-            for y in 0..height {
-                std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(solid);
-            }
+    }
+    if !copied_bg {
+        for y in 0..height {
+            std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(solid);
         }
     }
     SetBkMode(dc, 1);
@@ -11121,7 +11569,6 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         );
         let ring_o = timer_o * (1. - play_t);
         if ring_o > 0.001 {
-            GdiFlush();
             let r = s.renderer.as_ref().unwrap();
             r.ring_alpha(24., COL_H / 2., 8., 2.2, 0., 360., color, 0.3 * ring_o);
             let f = s.pomo.fraction(now);
@@ -11139,7 +11586,9 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     if s.expanded {
         shelf_alert_view(dc, s);
     }
-    GdiFlush();
+    if let Some(ren) = s.renderer.as_ref() {
+        ren.flush();
+    }
     let width = r.right as usize;
     let height = r.bottom as usize;
     // The bottom corners open up as the notch grows, like the hardware notch flowing into a panel.
@@ -11226,7 +11675,6 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
     } else {
         10.
     };
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     if !r.icon(16., icon_y, NOTICE_ICON, radius, o) {
         if o >= 0.999 {
@@ -11326,16 +11774,20 @@ unsafe fn line_text(
     }
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
+    let left = s.px(x);
+    let top = s.px(y);
     let rect = Rect {
-        left: s.px(x),
-        top: s.px(y),
-        right: s.px(x + w),
-        bottom: s.px(y + h),
+        left,
+        top,
+        right: left + s.px(w),
+        bottom: top + s.px(h),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
-    buffer.extend(label.chars().take(400).collect::<String>().encode_utf16());
-    GdiFlush();
+    let mut tmp = [0u16; 2];
+    for ch in label.chars().take(400) {
+        buffer.extend_from_slice(ch.encode_utf16(&mut tmp));
+    }
     cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
@@ -11352,23 +11804,24 @@ unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
         (now.hour + 11) % 12 + 1
     };
     let time = format!("{}:{:02}", hour, now.minute);
+    // Keep a fixed centered box width so expand/collapse width animations hit TextCache 100%.
+    let clock_w = 96.;
+    let left = s.px((s.panel_w_now() - clock_w) * 0.5);
     let rect = Rect {
-        left: 0,
+        left,
         top: 0,
-        right: s.px(s.panel_w_now()),
+        right: left + s.px(clock_w),
         bottom: s.px(COL_H),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
     buffer.extend(time.encode_utf16());
-    GdiFlush();
     cached_text(dc, s, &buffer, rect, 0x8825, opacity);
 }
 unsafe fn artwork(s: &State, x: f64, y: f64, size: f64, radius: f64, opacity: f64) {
     if opacity <= 0.001 {
         return;
     }
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     if !r.artwork(x, y, size, radius, opacity) {
         if opacity >= 0.999 {
@@ -11813,6 +12266,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.lyrics = reply.status;
                         s.reset_lyric_manual();
                         s.lyric_heights.borrow_mut().clear();
+                        s.lyric_tops.borrow_mut().clear();
                         if s.fullscreen_mode != FullscreenMode::Exclusive {
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                         }
@@ -11946,6 +12400,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 s.update_notices(hwnd, now);
                 s.update_cover(hwnd, now);
                 s.update_backdrop();
+                let backdrop_changed = s
+                    .backdrop_ready
+                    .swap(false, std::sync::atomic::Ordering::AcqRel);
                 let prev_p = s.progress;
                 let prev_w = s.panel_w;
                 let prev_play = s.play_progress;
@@ -11963,6 +12420,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let was_settings_visible = s.settings_win.is_visible();
                 let animating = s.advance(dt);
                 let settings_sw_moving = s.settings_win_moving;
+                let settings_dirty = s.settings_win.take_dirty();
                 let resized = s.progress != prev_p
                     || s.panel_w != prev_w
                     || s.play_progress != prev_play
@@ -11972,14 +12430,18 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.clyric_t != prev_ct
                     || s.notice_t != prev_nt
                     || s.mini_t != prev_mini;
-                if animating && s.fullscreen_mode != FullscreenMode::Exclusive {
-                    if resized {
+                if (animating || backdrop_changed) && s.fullscreen_mode != FullscreenMode::Exclusive
+                {
+                    if animating && resized {
                         s.layout(hwnd);
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 if (s.settings_win.is_visible() || was_settings_visible)
-                    && (settings_sw_moving || updater_changed || custom_bg_changed)
+                    && (settings_sw_moving
+                        || settings_dirty
+                        || updater_changed
+                        || custom_bg_changed)
                     && s.settings_win.is_visible()
                 {
                     settings_win::SettingsWindow::paint(s);
@@ -13028,12 +13490,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 if msg == 0x020a
                     && s.usable()
                     && s.active_tab == TAB_CAL
-                    && s.calendar.selected_schedules().len() > cal_rows
+                    && s.calendar.selected_schedule_count() > cal_rows
                 {
                     let max_scroll = s
                         .calendar
-                        .selected_schedules()
-                        .len()
+                        .selected_schedule_count()
                         .saturating_sub(cal_rows);
                     s.cal_scroll = if delta < 0. {
                         (s.cal_scroll + 1).min(max_scroll)
@@ -13118,7 +13579,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     && y >= 80.
                 {
                     let filtered_len =
-                        tasks::filter_quick_items(&s.quick_items, &s.quick_input).len();
+                        tasks::filter_quick_items_count(&s.quick_items, &s.quick_input);
                     let max_scroll = quick_max_scroll(filtered_len);
                     if max_scroll > 0 {
                         s.quick_scroll = if delta < 0. {
@@ -13985,6 +14446,7 @@ fn areas_bounding_box(areas: &[Rect]) -> Option<Rect> {
 }
 /// Screen pixels of `a` (BGRX rows). Wisp's own window isn't included: a BitBlt without CAPTUREBLT
 /// skips layered windows.
+#[allow(dead_code)]
 unsafe fn grab_screen(a: &Rect) -> Vec<u32> {
     let mut grabber = ScreenGrabber::new();
     grabber.grab(*a).map(|s| s.to_vec()).unwrap_or_default()
@@ -14905,6 +15367,7 @@ mod tests {
             lyric_follow_t: 0.,
             lyric_follow_tv: 0.,
             lyric_heights: std::cell::RefCell::new(Vec::new()),
+            lyric_tops: std::cell::RefCell::new(Vec::new()),
             lyric_hits: std::cell::RefCell::new(Vec::new()),
             play_pos: 0.,
             panel_h: EXP_H,
@@ -15007,6 +15470,9 @@ mod tests {
             bg_custom_gen: 0,
             backdrop: Default::default(),
             backdrop_busy: Default::default(),
+            backdrop_ready: Default::default(),
+            backdrop_worker: None,
+            backdrop_last_h: 0,
             backdrop_at: None,
         }
     }
@@ -17042,5 +17508,148 @@ mod tests {
             QuickIconLookup::Ready(None)
         ));
         assert!(!cache.poll_ready());
+    }
+
+    #[test]
+    fn crop_ink_box_tightly_bounds_nonzero_pixels_and_handles_blank() {
+        let blank = vec![0u32; 16 * 8];
+        let empty = crop_ink_box(&blank, 16, 10, 8, 5);
+        assert_eq!(
+            (empty.ink_x, empty.ink_y, empty.ink_w, empty.ink_h),
+            (0, 0, 0, 0)
+        );
+        assert!(empty.bytes.is_empty());
+
+        let mut buf = vec![0u32; 16 * 8];
+        // Stride 16, logical region 10x8; ink only at (3,2) and (5,4).
+        buf[2 * 16 + 3] = 0x0080_4020;
+        buf[4 * 16 + 5] = 0x0010_ff30;
+        // Outside logical width (col 12) must be ignored.
+        buf[0 * 16 + 12] = 0x00ff_ffff;
+        let cropped = crop_ink_box(&buf, 16, 10, 8, 7);
+        assert_eq!(
+            (cropped.ink_x, cropped.ink_y, cropped.ink_w, cropped.ink_h),
+            (3, 2, 3, 3)
+        );
+        assert_eq!(cropped.bytes.len(), 9);
+        assert_eq!(cropped.bytes[0], 0x80);
+        assert_eq!(cropped.bytes[8], 0xff);
+        assert_eq!(cropped.bytes[4], 0);
+        assert_eq!(cropped.used, 7);
+    }
+
+    #[test]
+    fn text_cache_borrowed_lookup_and_lru_eviction() {
+        let mut cache = TextCache::default();
+        let text: Vec<u16> = "Hello".encode_utf16().collect();
+        let key = TextKey {
+            font: 1,
+            flags: 0x8824,
+            w: 100,
+            h: 20,
+            text: text.clone().into_boxed_slice(),
+        };
+        cache.total_bytes += 12;
+        cache.masks.insert(
+            key,
+            TextMask {
+                ink_x: 0,
+                ink_y: 0,
+                ink_w: 4,
+                ink_h: 3,
+                bytes: vec![255; 12],
+                used: 10,
+            },
+        );
+        let q = TextKeyRef {
+            font: 1,
+            flags: 0x8824,
+            w: 100,
+            h: 20,
+            text: &text,
+        };
+        assert!(cache.masks.contains_key(&q as &dyn TextKeyLike));
+        cache.masks.get_mut(&q as &dyn TextKeyLike).unwrap().used = 500;
+
+        // Add an older entry and force stale eviction at tick 600.
+        let old_text: Vec<u16> = "Old".encode_utf16().collect();
+        cache.masks.insert(
+            TextKey {
+                font: 1,
+                flags: 0x8824,
+                w: 50,
+                h: 20,
+                text: old_text.into_boxed_slice(),
+            },
+            TextMask {
+                ink_x: 0,
+                ink_y: 0,
+                ink_w: 2,
+                ink_h: 2,
+                bytes: vec![128; 4],
+                used: 100,
+            },
+        );
+        cache.total_bytes += 4;
+        cache.evict_if_needed(TEXT_CACHE_MAX_BYTES, 600);
+        // After stale pass (600-100 >= 300 drops "Old"), huge incoming still clears to stay in budget.
+        assert!(cache.total_bytes <= TEXT_CACHE_MAX_BYTES);
+
+        // Fresh vs stale retention when within budget after stale drop:
+        let mut cache2 = TextCache::default();
+        for i in 0..=TEXT_CACHE_MAX_ENTRIES {
+            let t: Vec<u16> = format!("k{i}").encode_utf16().collect();
+            cache2.masks.insert(
+                TextKey {
+                    font: 1,
+                    flags: 0,
+                    w: 10,
+                    h: 10,
+                    text: t.into_boxed_slice(),
+                },
+                TextMask {
+                    ink_x: 0,
+                    ink_y: 0,
+                    ink_w: 2,
+                    ink_h: 2,
+                    bytes: vec![1; 4],
+                    used: i as u32,
+                },
+            );
+            cache2.total_bytes += 4;
+        }
+        cache2.evict_if_needed(4, (TEXT_CACHE_MAX_ENTRIES + 10) as u32);
+        // Newer entries survived LRU halving while oldest entries were evicted.
+        assert!(cache2.masks.len() < TEXT_CACHE_MAX_ENTRIES);
+        let newest: Vec<u16> = format!("k{TEXT_CACHE_MAX_ENTRIES}")
+            .encode_utf16()
+            .collect();
+        let newest_q = TextKeyRef {
+            font: 1,
+            flags: 0,
+            w: 10,
+            h: 10,
+            text: &newest,
+        };
+        assert!(cache2.masks.contains_key(&newest_q as &dyn TextKeyLike));
+    }
+
+    #[test]
+    fn frost_partial_tint_commutes_and_stays_opaque() {
+        let (w, h) = (32, 32);
+        let src = vec![0x00ff_ffffu32; w * h];
+        let sharp_half = frost(&src, w, h, 0, (0, 0, 0), 128);
+        assert!(sharp_half.iter().all(|&p| (p >> 24) == 0xff));
+        let r_sharp = (sharp_half[0] >> 16) & 255;
+        assert!((126..=128).contains(&r_sharp));
+
+        let soft_half = frost(&src, w, h, 12, (20, 40, 60), 128);
+        assert!(soft_half.iter().all(|&p| (p >> 24) == 0xff));
+        let p = soft_half[16 * w + 16];
+        let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+        // Roughly 0.5 * 255 + 0.5 * (20, 40, 60) -> ~(137, 147, 157)
+        assert!((134..=141).contains(&r));
+        assert!((144..=151).contains(&g));
+        assert!((154..=161).contains(&b));
     }
 }

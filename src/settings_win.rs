@@ -134,6 +134,8 @@ pub struct SettingsWindow {
     blur_th_t: f64,
     blur_th_v: f64,
     pos: Option<(i32, i32)>,
+    dirty: std::cell::Cell<bool>,
+    notes_cache: std::cell::RefCell<(String, Vec<String>)>,
 }
 
 impl SettingsWindow {
@@ -187,7 +189,17 @@ impl SettingsWindow {
             blur_th_t: 0.,
             blur_th_v: 0.,
             pos: None,
+            dirty: std::cell::Cell::new(false),
+            notes_cache: std::cell::RefCell::new((String::new(), Vec::new())),
         }
+    }
+
+    pub fn request_paint(&self) {
+        self.dirty.set(true);
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.replace(false)
     }
 
     pub fn is_open(&self) -> bool {
@@ -946,12 +958,13 @@ impl SettingsWindow {
         }
         state.wake_motion();
         if state.settings_win.is_open() && !state.settings_win.hwnd.is_null() {
-            Self::paint(state);
+            state.settings_win.request_paint();
         }
     }
 
     pub unsafe fn paint(state: &State) {
         let sw = &state.settings_win;
+        sw.dirty.set(false);
         if sw.hwnd.is_null() || sw.pixels.is_null() {
             return;
         }
@@ -977,11 +990,13 @@ impl SettingsWindow {
             buf.extend(text.encode_utf16());
             SelectObject(sw.dc, state.fonts[font_idx]);
             SetTextColor(sw.dc, color);
+            let left = px(x);
+            let top = px(y);
             let rect = Rect {
-                left: px(x),
-                top: px(y),
-                right: px(x + w),
-                bottom: px(y + h),
+                left,
+                top,
+                right: left + px(w),
+                bottom: top + px(h),
             };
             let flags = TEXT_DRAW_FLAGS | if center { 1 } else { 0 };
             cached_text_into(
@@ -1675,20 +1690,24 @@ impl SettingsWindow {
                 );
                 let body_y = UPD_CARD_Y + UPD_AUTO_H;
                 let downloading = u.phase == updater::Phase::Downloading;
-                let notes_vec: Vec<String> = if !downloading {
-                    u.release
-                        .as_ref()
-                        .map(|rel| {
-                            update_note_lines(&rel.notes)
+                let notes_len = if !downloading {
+                    if let Some(rel) = u.release.as_ref() {
+                        let mut cache = sw.notes_cache.borrow_mut();
+                        if cache.0 != rel.notes {
+                            cache.0 = rel.notes.clone();
+                            cache.1 = update_note_lines(&rel.notes)
                                 .into_iter()
                                 .take(UPD_NOTE_LINES)
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                                .collect();
+                        }
+                        cache.1.len()
+                    } else {
+                        0
+                    }
                 } else {
-                    Vec::new()
+                    0
                 };
-                let (card1_h, log_card_y) = updates_card_heights(downloading, notes_vec.len());
+                let (card1_h, log_card_y) = updates_card_heights(downloading, notes_len);
 
                 r.round(
                     CONTENT_X,
@@ -1880,7 +1899,7 @@ impl SettingsWindow {
                         UPD_CANCEL_H,
                         true,
                     );
-                } else if !notes_vec.is_empty() {
+                } else if notes_len > 0 {
                     r.round(
                         CONTENT_X + 14.,
                         cy_off(extra_y - 1.),
@@ -1889,7 +1908,8 @@ impl SettingsWindow {
                         0.,
                         cf(ROW_SEP),
                     );
-                    for (i, line) in notes_vec.iter().enumerate() {
+                    let cache = sw.notes_cache.borrow();
+                    for (i, line) in cache.1.iter().enumerate() {
                         draw_c_text(
                             3,
                             line,
@@ -1955,6 +1975,7 @@ impl SettingsWindow {
             1.,
             rgb(42, 42, 46),
         );
+        r.flush();
 
         let open_a = sw.open_t.clamp(0., 1.);
         let slide_px = ((1. - open_a) * 10. * scale).round() as i32;
@@ -2142,10 +2163,11 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if s.settings.bg_blur != next {
                     s.settings.bg_blur = next;
                     s.apply_settings();
+                    s.wake_motion();
                     if !s.main_hwnd.is_null() {
                         InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                     }
-                    SettingsWindow::paint(s);
+                    s.settings_win.request_paint();
                 }
                 return 0;
             }
@@ -2153,7 +2175,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             if s.settings_win.hover != hit {
                 s.settings_win.hover = hit;
                 s.wake_motion();
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
             }
             0
         }
@@ -2169,7 +2191,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             }
             if changed {
                 s.wake_motion();
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
             }
             0
         }
@@ -2195,7 +2217,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
                 return 0;
             }
             s.settings_win.pressed = hit;
@@ -2203,7 +2225,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 SetCapture(hwnd);
                 s.wake_motion();
             }
-            SettingsWindow::paint(s);
+            s.settings_win.request_paint();
             0
         }
         0x0202 => {
@@ -2214,7 +2236,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                     ReleaseCapture();
                     s.wake_motion();
                     if s.settings_win.is_open() {
-                        SettingsWindow::paint(s);
+                        s.settings_win.request_paint();
                     }
                 }
                 return 0;
@@ -2241,7 +2263,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
                 return 0;
             }
             let prev_hover = s.settings_win.hover;
@@ -2256,7 +2278,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             if hit != HIT_NONE && hit == pressed {
                 SettingsWindow::handle_click(s, hit);
             } else if s.settings_win.is_open() {
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
             }
             0
         }
@@ -2277,13 +2299,13 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
             } else if s.settings_win.pressed != HIT_NONE || s.settings_win.hover != HIT_NONE {
                 s.settings_win.pressed = HIT_NONE;
                 s.settings_win.hover = HIT_NONE;
                 s.wake_motion();
                 if s.settings_win.is_open() {
-                    SettingsWindow::paint(s);
+                    s.settings_win.request_paint();
                 }
             }
             0
