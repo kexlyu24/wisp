@@ -3580,6 +3580,7 @@ impl State {
         };
         let settings_win_animating = self.settings_win.advance(
             self.updater.auto,
+            self.settings.notch_style,
             self.settings.bg_style,
             self.settings.bg_opacity,
             self.settings.bg_pos,

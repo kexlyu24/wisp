@@ -31,6 +31,8 @@ pub struct Settings {
     pub bg_blur: u32,
     /// Background image framing position: 0 = Center, 1 = Top, 2 = Bottom.
     pub bg_pos: u32,
+    /// Notch silhouette mode: 0 = Classic Notch (attached to top edge), 1 = Floating Island pill.
+    pub notch_style: u32,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             bg_opacity: 100,
             bg_blur: 16,
             bg_pos: 0,
+            notch_style: 0,
         }
     }
 }
@@ -123,6 +126,14 @@ impl Settings {
                 }
                 continue;
             }
+            if key.trim() == "notch_style" {
+                if let Ok(v) = value.trim().parse::<u32>() {
+                    if v <= 1 {
+                        settings.notch_style = v;
+                    }
+                }
+                continue;
+            }
             if let Some(i) = KEYS.iter().position(|k| *k == key.trim()) {
                 match value.trim() {
                     "1" => *settings.fields()[i] = true,
@@ -140,14 +151,15 @@ impl Settings {
             .map(|(k, v)| format!("{k}={}\n", v as u8))
             .collect::<String>()
             + &format!(
-                "focus_minutes={}\nshort_minutes={}\nlong_minutes={}\nbg_style={}\nbg_opacity={}\nbg_blur={}\nbg_pos={}\n",
+                "focus_minutes={}\nshort_minutes={}\nlong_minutes={}\nbg_style={}\nbg_opacity={}\nbg_blur={}\nbg_pos={}\nnotch_style={}\n",
                 self.pomo_minutes[0],
                 self.pomo_minutes[1],
                 self.pomo_minutes[2],
                 self.bg_style,
                 self.bg_opacity,
                 self.bg_blur,
-                self.bg_pos
+                self.bg_pos,
+                self.notch_style
             )
     }
     pub fn load() -> Self {
@@ -252,6 +264,7 @@ mod tests {
             bg_opacity: 70,
             bg_blur: 20,
             bg_pos: 1,
+            notch_style: 1,
         };
         assert_eq!(Settings::parse(&custom.format()), custom);
         assert_eq!(Settings::parse(""), Settings::default());
@@ -301,5 +314,17 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn notch_style_roundtrip_and_invalid_fallback() {
+        assert_eq!(Settings::default().notch_style, 0);
+        let mut s = Settings::default();
+        s.notch_style = 1;
+        let formatted = s.format();
+        assert!(formatted.contains("notch_style=1\n"));
+        assert_eq!(Settings::parse(&formatted).notch_style, 1);
+        assert_eq!(Settings::parse("notch_style=99\n").notch_style, 0);
+        assert_eq!(Settings::parse("notch_style=abc\n").notch_style, 0);
     }
 }
