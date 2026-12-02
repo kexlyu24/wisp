@@ -2317,17 +2317,9 @@ impl State {
     /// The closed notch's normal width (clock, music, timer, lyric line), before minimal mode or a notification.
     fn col_base_w(&self) -> f64 {
         if self.is_island() {
-            let slots = self.island_slots();
-            let has_bubble = slots.right != island::BubbleKind::None
-                || slots.left != island::BubbleKind::None
-                || self.bubble_r_t > 0.01
-                || self.bubble_l_t > 0.01;
-            let lyric_w =
-                self.lyric_w
-                    .min(island::effective_lyric_cap(true, has_bubble, MAX_LYRIC_W));
             let music_w = CLOCK_W
                 + (COL_W - CLOCK_W) * self.play_progress
-                + (lyric_w - COL_W).max(0.) * self.clyric_t;
+                + (self.lyric_w - COL_W).max(0.) * self.clyric_t;
             return music_w + (island::ISLAND_POMO_W - music_w) * self.timer_t;
         }
         CLOCK_W
@@ -3430,9 +3422,17 @@ impl State {
                 dt,
             )
         };
+        let slots = self.island_slots();
+        let has_bubble =
+            slots.right != island::BubbleKind::None || slots.left != island::BubbleKind::None;
         let active = self.collapsed_lyrics_active();
         let clyric_target = if active { 1. } else { 0. };
-        let lyric_w_target = if active { self.lyric_w_target } else { COL_W };
+        let lyric_cap = island::effective_lyric_cap(self.is_island(), has_bubble, MAX_LYRIC_W);
+        let lyric_w_target = if active {
+            self.lyric_w_target.min(lyric_cap)
+        } else {
+            COL_W
+        };
         let clyric_animating = if self.reduced_motion {
             let moving = self.clyric_t != clyric_target || self.lyric_w != lyric_w_target;
             self.clyric_t = clyric_target;
@@ -3704,8 +3704,12 @@ impl State {
         let shelf_animating = self.advance_shelf_anim(dt);
         let quick_ui_animating = self.advance_quick_anim(dt);
         let notif_ui_animating = self.advance_notif_anim(dt);
-        let slots = self.island_slots();
         let br_target = if slots.right != island::BubbleKind::None {
+            if slots.left == island::BubbleKind::None && self.bubble_l_kind == slots.right {
+                // Promoting from left to right: clear left icon immediately so two identical
+                // bubbles never appear concurrently while the left circle retracts.
+                self.bubble_l_kind = island::BubbleKind::None;
+            }
             self.bubble_r_kind = slots.right;
             1.
         } else {
@@ -12585,11 +12589,13 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             }
             match kind {
                 island::BubbleKind::Notif => {
-                    icon_opt(s, 13, c.cx - 9., c.cy - 9., WHITE, o, 0.);
-                    pill_opt(s, c.cx + 4., c.cy - 9., 5., 5., RED, o, 0.);
+                    cached_icon(s, 13, c.cx - 9., c.cy - 9., WHITE, o);
+                    if let Some(ren) = s.renderer.as_ref() {
+                        ren.round_alpha(c.cx + 4., c.cy - 9., 5., 5., 2.5, RED, o);
+                    }
                 }
                 island::BubbleKind::Music => {
-                    waveform(s, c.cx, c.cy, 12., tint, o, 1.0);
+                    waveform(s, c.cx - 8., c.cy, 12., tint, o, 1.0);
                 }
                 island::BubbleKind::None => {}
             }
@@ -12603,7 +12609,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     if clock_opacity > 0. {
         clock(dc, s, clock_opacity);
     }
-    notice_view(dc, s, cur_w);
+    notice_view(dc, s, main_x, main_w);
     if s.expanded {
         shelf_alert_view(dc, s);
     }
@@ -12690,13 +12696,14 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     EndPaint(hwnd, &ps);
 }
 /// The notification pill: app icon (or the sender's picture), title, one line of text, app name.
-unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
+unsafe fn notice_view(dc: Handle, s: &State, main_x: f64, main_w: f64) {
     let Some(notice) = &s.notice else { return };
     let o = ((s.notice_t - 0.35) / 0.65).clamp(0., 1.) * (1. - s.progress);
     if o <= 0.001 {
         return;
     }
     let dy = 6. * (1. - o);
+    let icon_x = main_x + 16.;
     let icon_y = (NOTICE_H - NOTICE_ICON) / 2. + dy;
     let radius = if !notice.picture {
         0.
@@ -12706,12 +12713,19 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
         10.
     };
     let r = s.renderer.as_ref().unwrap();
-    if !r.icon(16., icon_y, NOTICE_ICON, radius, o) {
+    if !r.icon(icon_x, icon_y, NOTICE_ICON, radius, o) {
         if o >= 0.999 {
-            r.round(16., icon_y, NOTICE_ICON, NOTICE_ICON, 10., rgb(44, 44, 48));
+            r.round(
+                icon_x,
+                icon_y,
+                NOTICE_ICON,
+                NOTICE_ICON,
+                10.,
+                rgb(44, 44, 48),
+            );
         } else {
             r.round_alpha(
-                16.,
+                icon_x,
                 icon_y,
                 NOTICE_ICON,
                 NOTICE_ICON,
@@ -12732,7 +12746,7 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
             0,
             &initial,
             WHITE,
-            16.,
+            icon_x,
             icon_y,
             NOTICE_ICON,
             NOTICE_ICON,
@@ -12740,8 +12754,8 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
             o,
         );
     }
-    let tx = 16. + NOTICE_ICON + 12.;
-    let right = cur_w - 18.;
+    let tx = icon_x + NOTICE_ICON + 12.;
+    let right = main_x + main_w - 18.;
     let app_w = text_width(dc, s, 3, &notice.app).min(110.);
     line_text(
         dc,
@@ -13719,6 +13733,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         && island_hover_should_expand(s.is_island(), hit)
                     {
                         s.expanded = true;
+                        if s.active_tab == TAB_NOTIF {
+                            s.notif_unread = false;
+                        }
                         s.bubble_hovered = 0;
                         s.layout(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -19301,15 +19318,64 @@ mod tests {
         assert!(s.bubble_r_t > 0.99);
         assert!(s.bubble_l_t > 0.99);
 
-        // Stopping music promotes Notif cleanly from left to right with no duplicate bubbles.
+        // Stopping music promotes Notif cleanly from left to right with no duplicate bubbles on any frame.
         s.media.playing = false;
         for _ in 0..120 {
             s.advance(0.016);
+            assert!(
+                !(s.bubble_l_t > 0.01
+                    && s.bubble_r_t > 0.01
+                    && s.bubble_l_kind != island::BubbleKind::None
+                    && s.bubble_l_kind == s.bubble_r_kind),
+                "duplicate bubble kind {:?} while left retracting ({:.3}) and right active ({:.3})",
+                s.bubble_r_kind,
+                s.bubble_l_t,
+                s.bubble_r_t
+            );
         }
         assert_eq!(s.bubble_r_kind, island::BubbleKind::Notif);
         assert!(s.bubble_r_t > 0.99);
         assert!(s.bubble_l_t < 0.01);
         assert_eq!(s.bubble_l_kind, island::BubbleKind::None);
+
+        // Wide synced lyrics spring smoothly down to ISLAND_BUBBLE_MAX_LYRIC_W (no 1-frame snap) when a bubble activates.
+        let mut s2 = create_test_state();
+        s2.settings.notch_style = 1;
+        s2.settings.collapsed_lyrics = true;
+        s2.lyrics_on = true;
+        s2.media.playing = true;
+        s2.play_progress = 1.0;
+        s2.clyric_t = 1.0;
+        s2.lyrics = sample_synced_lyrics(3);
+        s2.lyric_w_target = 600.0;
+        s2.lyric_w = 600.0;
+        let before_w = s2.col_base_w();
+        s2.notif_unread = true;
+        s2.notif_history.push(notify::Notice {
+            aumid: String::new(),
+            app: "Mail".into(),
+            title: "Ping".into(),
+            body: String::new(),
+            icon: None,
+            picture: false,
+            circle: false,
+            arrival: 0,
+        });
+        s2.advance(0.016);
+        let after_one_frame = s2.col_base_w();
+        assert!(
+            (before_w - after_one_frame) < 40.0,
+            "lyric width snapped in 1 frame: {before_w} -> {after_one_frame}"
+        );
+        for _ in 0..120 {
+            s2.advance(0.016);
+        }
+        assert!(
+            (s2.col_base_w() - island::ISLAND_BUBBLE_MAX_LYRIC_W).abs() < 1.5,
+            "expected lyric width to settle at {}, got {}",
+            island::ISLAND_BUBBLE_MAX_LYRIC_W,
+            s2.col_base_w()
+        );
     }
 
     #[test]

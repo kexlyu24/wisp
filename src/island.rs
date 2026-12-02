@@ -135,19 +135,23 @@ pub(crate) fn compute_island_geometry(
         };
     }
     let collapse_scale = (1.0 - progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    let bl = bubble_l_t.clamp(0.0, 1.0) * collapse_scale;
-    let br = bubble_r_t.clamp(0.0, 1.0) * collapse_scale;
+    let bl_raw = bubble_l_t.clamp(0.0, 1.0);
+    let br_raw = bubble_r_t.clamp(0.0, 1.0);
+    let bl = bl_raw * collapse_scale;
+    let br = br_raw * collapse_scale;
     let slot_ext = BUBBLE_GAP + BUBBLE_SIZE;
     let ext_l = slot_ext * bl;
     let ext_r = slot_ext * br;
     let clamped_main_w = main_w.min((max_w - ext_l - ext_r).max(0.0));
     let total_w = (ext_l + clamped_main_w + ext_r).min(max_w);
     let main_x = ext_l;
-    let cy = cur_h * 0.5;
-    let max_r = (BUBBLE_SIZE * 0.5).min(cy);
+    // Keep retracting bubbles anchored vertically to the top collapsed strip so expanding the panel
+    // downward never drops the bubble out from under a stationary cursor on click-to-open.
+    let cy = (BUBBLE_SIZE * 0.5).min(cur_h * 0.5);
+    let max_r = cy;
 
     let left = if bl > 0.01 {
-        let r = max_r * (0.65 + 0.35 * bl);
+        let r = max_r * (0.65 + 0.35 * bl_raw);
         let start_cx = main_x + max_r;
         let end_cx = max_r;
         Some(BubbleCircle {
@@ -160,7 +164,7 @@ pub(crate) fn compute_island_geometry(
     };
 
     let right = if br > 0.01 {
-        let r = max_r * (0.65 + 0.35 * br);
+        let r = max_r * (0.65 + 0.35 * br_raw);
         let start_cx = main_x + clamped_main_w - max_r;
         let end_cx = main_x + clamped_main_w + BUBBLE_GAP + max_r;
         Some(BubbleCircle {
@@ -541,6 +545,41 @@ mod tests {
         for &p in &exp_pixels {
             let (a, r, g, b) = ((p >> 24) & 255, (p >> 16) & 255, (p >> 8) & 255, p & 255);
             assert!(r <= a && g <= a && b <= a, "invalid PARGB pixel {p:#010x}");
+        }
+    }
+
+    #[test]
+    fn clicking_right_bubble_beside_lyrics_keeps_cursor_opaque_across_expansion() {
+        // Stationary screen cursor at the center of the collapsed right bubble beside 350 pt lyrics:
+        // Collapsed: main_w = 350, total_w = 394 -> bubble center at screen_x = +179, y = 18.
+        let g0 =
+            compute_island_geometry(true, ISLAND_BUBBLE_MAX_LYRIC_W, 36.0, 0.0, 1.0, 0.0, 736.0);
+        let b0 = g0.right.expect("right bubble present at progress=0");
+        let cursor_screen_x = b0.cx - g0.total_w * 0.5;
+        let cursor_y = b0.cy as usize;
+
+        for step in 0..=20 {
+            let p = step as f64 / 20.0;
+            let main_w = ISLAND_BUBBLE_MAX_LYRIC_W + (440.0 - ISLAND_BUBBLE_MAX_LYRIC_W) * p;
+            let cur_h = 36.0 + (246.0 - 36.0) * p;
+            let g = compute_island_geometry(true, main_w, cur_h, 0.0, 1.0, p, 736.0);
+            let w = g.total_w.round() as usize;
+            let h = cur_h.round() as usize;
+            let mut pixels = vec![0xff00_0000u32; w * h];
+            let r_px = island_corner_radius(cur_h, p, 0.0, 1.0);
+            apply_island_silhouette(&mut pixels, w, w, h, 1.0, g, r_px);
+
+            let local_x = (cursor_screen_x + g.total_w * 0.5).floor() as isize;
+            assert!(
+                local_x >= 0 && (local_x as usize) < w,
+                "cursor fell outside window width at p={p}: local_x={local_x}, w={w}"
+            );
+            let alpha = pixels[cursor_y * w + local_x as usize] >> 24;
+            assert!(
+                alpha > 0,
+                "cursor dropped into alpha=0 hole at p={p} (local_x={local_x}, y={cursor_y}, main_w={main_w}, total_w={})",
+                g.total_w
+            );
         }
     }
 }
