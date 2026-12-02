@@ -735,9 +735,9 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 // Logical-pixel geometry shared by painting and hit testing.
 // Collapsed: narrow while only the clock shows, widening to COL_W as playback brings in artwork and waveform.
-const CLOCK_W: f64 = 200.;
-const COL_W: f64 = 320.;
-const COL_H: f64 = 36.;
+const CLOCK_W: f64 = 160.;
+const COL_W: f64 = 280.;
+const COL_H: f64 = 30.;
 /// Notification pill: the collapsed notch grows to this size while a notification shows.
 const NOTICE_W: f64 = 380.;
 const NOTICE_H: f64 = 68.;
@@ -12473,11 +12473,11 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let expanded_art_opacity = music_o * rv;
     let art_opacity = (collapsed_art_opacity + expanded_art_opacity).clamp(0.0, 1.0);
     if art_opacity > 0.001 {
-        let col_art_x = main_x + 12.;
+        let col_art_x = main_x + 10.;
         let base_x = col_art_x + (page_left(TAB_MUSIC) + MEDIA_X + music_dx - col_art_x) * p;
         let full_art = ART_SIZE + (LYRIC_ART - ART_SIZE) * s.lyrics_t;
-        let base_y = 7. + 37. * p;
-        let base_size = 22. + (full_art - 22.) * p;
+        let base_y = 6. + 38. * p;
+        let base_size = 18. + (full_art - 18.) * p;
         let art_scale = if p < 1.0 {
             0.85 + 0.15 * art_opacity
         } else {
@@ -12491,7 +12491,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             art_x,
             art_y,
             art_size,
-            6. + (8. - 4. * s.lyrics_t) * p,
+            5. + (9. - 4. * s.lyrics_t) * p,
             art_opacity,
         );
     }
@@ -12499,9 +12499,9 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let indicator_p = indicator_p * indicator_p * (3. - 2. * indicator_p) * s.collapsed_fade();
     waveform(
         s,
-        main_x + main_w - 30.,
+        main_x + main_w - 26.,
         COL_H / 2.,
-        12.,
+        10.,
         tint,
         play_t * indicator_p * (1. - s.timer_t),
         0.6 + 0.4 * play_t,
@@ -12510,7 +12510,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let lyric_o = s.clyric_t * indicator_p;
     if lyric_o > 0.001 {
         if let lyrics::Status::Synced(lines) = &s.lyrics {
-            let side = if s.timer_t > 0.5 { 100. } else { 50. };
+            let side = if s.timer_t > 0.5 { 84. } else { 42. };
             let w = (main_w - 2. * side).max(20.);
             let sc = s.lyric_scroll.max(0.);
             let i0 = sc.floor() as usize;
@@ -12535,11 +12535,11 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         collapsed_text(
             dc,
             s,
-            0,
+            7,
             &mmss(s.pomo.remaining(now)),
             color,
-            main_x + main_w - 86.,
-            72.,
+            main_x + main_w - 72.,
+            60.,
             2,
             timer_o,
         );
@@ -12550,22 +12550,22 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         };
         if ring_o > 0.001 {
             let r = s.renderer.as_ref().unwrap();
-            let ring_cx = if is_island { main_x + 22. } else { 24. };
-            r.ring_alpha(ring_cx, COL_H / 2., 7.5, 2.2, 0., 360., color, 0.3 * ring_o);
+            let ring_cx = if is_island { main_x + 18. } else { 20. };
+            r.ring_alpha(ring_cx, COL_H / 2., 6.5, 2.0, 0., 360., color, 0.3 * ring_o);
             let f = s.pomo.fraction(now);
             if f > 0.001 {
-                r.ring_alpha(ring_cx, COL_H / 2., 7.5, 2.2, -90., 360. * f, color, ring_o);
+                r.ring_alpha(ring_cx, COL_H / 2., 6.5, 2.0, -90., 360. * f, color, ring_o);
             }
         }
         if is_island {
             collapsed_text(
                 dc,
                 s,
-                0,
+                7,
                 phase_label(s.pomo.phase),
                 WHITE,
-                main_x + 38.,
-                (main_w - 118.).max(20.),
+                main_x + 31.,
+                (main_w - 102.).max(20.),
                 0,
                 timer_o,
             );
@@ -12599,11 +12599,11 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 island::BubbleKind::Notif => {
                     cached_icon(s, 13, c.cx - 9., c.cy - 9., WHITE, o);
                     if let Some(ren) = s.renderer.as_ref() {
-                        ren.round_alpha(c.cx + 4., c.cy - 9., 5., 5., 2.5, RED, o);
+                        ren.round_alpha(c.cx + 3.5, c.cy - 8.5, 4.5, 4.5, 2.25, RED, o);
                     }
                 }
                 island::BubbleKind::Music => {
-                    waveform(s, c.cx - 8., c.cy, 12., tint, o, 1.0);
+                    waveform(s, c.cx - 8., c.cy, 10., tint, o, 1.0);
                 }
                 island::BubbleKind::None => {}
             }
@@ -12847,7 +12847,7 @@ unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
     if opacity <= 0.001 {
         return;
     }
-    SelectObject(dc, s.fonts[0]);
+    SelectObject(dc, s.fonts[7]);
     SetTextColor(dc, WHITE);
     let mut now = Time::default();
     GetLocalTime(&mut now);
@@ -12858,7 +12858,7 @@ unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
     };
     let time = format!("{}:{:02}", hour, now.minute);
     // Keep a fixed centered box width so expand/collapse width animations hit TextCache 100%.
-    let clock_w = 96.;
+    let clock_w = 80.;
     let geom = s.island_geometry();
     let left = s.px(geom.main_x + (geom.main_w - clock_w) * 0.5);
     let rect = Rect {
@@ -13429,7 +13429,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             text_width(s.dc, s, 7, &text)
                         };
                         // Equal margins on both sides keep the centered line clear of artwork and waveform/timer.
-                        let side = if key.1 { 100. } else { 50. };
+                        let side = if key.1 { 84. } else { 42. };
                         s.lyric_w_target = (2. * side + text_w).clamp(COL_W, MAX_LYRIC_W);
                     }
                 }

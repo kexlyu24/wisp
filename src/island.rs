@@ -2,11 +2,11 @@
 //! collapsed hit-testing, and analytical anti-aliased multi-shape silhouette masking.
 //! Kept Win32-free so every geometry and premultiplied-alpha invariant is unit-tested directly.
 
-pub(crate) const ISLAND_TOP_GAP: f64 = 10.0;
+pub(crate) const ISLAND_TOP_GAP: f64 = 8.0;
 pub(crate) const ISLAND_MINI_TOP_GAP: f64 = 0.0;
-pub(crate) const BUBBLE_GAP: f64 = 8.0;
-pub(crate) const BUBBLE_SIZE: f64 = 36.0;
-pub(crate) const ISLAND_POMO_W: f64 = 228.0;
+pub(crate) const BUBBLE_GAP: f64 = 7.0;
+pub(crate) const BUBBLE_SIZE: f64 = 30.0;
+pub(crate) const ISLAND_POMO_W: f64 = 204.0;
 pub(crate) const ISLAND_BUBBLE_MAX_LYRIC_W: f64 = 350.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -416,32 +416,26 @@ mod tests {
     #[test]
     fn geometry_hit_testing_and_lyric_cap() {
         // 0 bubbles
-        let g0 = compute_island_geometry(true, 200.0, 36.0, 0.0, 0.0, 0.0, 736.0);
+        let g0 = compute_island_geometry(true, 160.0, BUBBLE_SIZE, 0.0, 0.0, 0.0, 736.0);
         assert_eq!(g0.main_x, 0.0);
-        assert_eq!(g0.total_w, 200.0);
+        assert_eq!(g0.total_w, 160.0);
         assert!(g0.left.is_none() && g0.right.is_none());
 
         // 1 bubble (right)
-        let g1 = compute_island_geometry(true, 200.0, 36.0, 0.0, 1.0, 0.0, 736.0);
+        let g1 = compute_island_geometry(true, 160.0, BUBBLE_SIZE, 0.0, 1.0, 0.0, 736.0);
+        let cy = BUBBLE_SIZE * 0.5;
+        let r_cx = 160.0 + BUBBLE_GAP + cy;
         assert_eq!(g1.main_x, 0.0);
-        assert_eq!(g1.total_w, 200.0 + BUBBLE_GAP + BUBBLE_SIZE);
+        assert_eq!(g1.total_w, 160.0 + BUBBLE_GAP + BUBBLE_SIZE);
         assert!(g1.left.is_none() && g1.right.is_some());
         assert_eq!(
-            island_collapsed_hit(
-                100.0,
-                18.0,
-                g1,
-                0.0,
-                1.0,
-                BubbleKind::None,
-                BubbleKind::Notif
-            ),
+            island_collapsed_hit(80.0, cy, g1, 0.0, 1.0, BubbleKind::None, BubbleKind::Notif),
             IslandHit::MainPill
         );
         assert_eq!(
             island_collapsed_hit(
-                204.0,
-                18.0,
+                160.0 + BUBBLE_GAP * 0.5,
+                cy,
                 g1,
                 0.0,
                 1.0,
@@ -451,38 +445,23 @@ mod tests {
             IslandHit::Gap
         );
         assert_eq!(
-            island_collapsed_hit(
-                226.0,
-                18.0,
-                g1,
-                0.0,
-                1.0,
-                BubbleKind::None,
-                BubbleKind::Notif
-            ),
+            island_collapsed_hit(r_cx, cy, g1, 0.0, 1.0, BubbleKind::None, BubbleKind::Notif),
             IslandHit::RightBubble(BubbleKind::Notif)
         );
 
         // 2 bubbles (left + right)
-        let g2 = compute_island_geometry(true, ISLAND_POMO_W, 36.0, 1.0, 1.0, 0.0, 736.0);
-        assert_eq!(g2.main_x, BUBBLE_GAP + BUBBLE_SIZE);
-        assert_eq!(g2.total_w, ISLAND_POMO_W + 2.0 * (BUBBLE_GAP + BUBBLE_SIZE));
+        let g2 = compute_island_geometry(true, ISLAND_POMO_W, BUBBLE_SIZE, 1.0, 1.0, 0.0, 736.0);
+        let slot = BUBBLE_GAP + BUBBLE_SIZE;
+        assert_eq!(g2.main_x, slot);
+        assert_eq!(g2.total_w, ISLAND_POMO_W + 2.0 * slot);
         assert_eq!(
-            island_collapsed_hit(
-                18.0,
-                18.0,
-                g2,
-                1.0,
-                1.0,
-                BubbleKind::Notif,
-                BubbleKind::Music
-            ),
+            island_collapsed_hit(cy, cy, g2, 1.0, 1.0, BubbleKind::Notif, BubbleKind::Music),
             IslandHit::LeftBubble(BubbleKind::Notif)
         );
         assert_eq!(
             island_collapsed_hit(
-                40.0,
-                18.0,
+                BUBBLE_SIZE + BUBBLE_GAP * 0.5,
+                cy,
                 g2,
                 1.0,
                 1.0,
@@ -493,8 +472,8 @@ mod tests {
         );
         assert_eq!(
             island_collapsed_hit(
-                150.0,
-                18.0,
+                slot + ISLAND_POMO_W * 0.5,
+                cy,
                 g2,
                 1.0,
                 1.0,
@@ -505,8 +484,8 @@ mod tests {
         );
         assert_eq!(
             island_collapsed_hit(
-                276.0,
-                18.0,
+                slot + ISLAND_POMO_W + BUBBLE_GAP * 0.5,
+                cy,
                 g2,
                 1.0,
                 1.0,
@@ -517,8 +496,8 @@ mod tests {
         );
         assert_eq!(
             island_collapsed_hit(
-                298.0,
-                18.0,
+                slot + ISLAND_POMO_W + BUBBLE_GAP + cy,
+                cy,
                 g2,
                 1.0,
                 1.0,
@@ -537,8 +516,10 @@ mod tests {
         assert_eq!(effective_lyric_cap(true, false, 620.0), 620.0);
         assert_eq!(effective_lyric_cap(false, true, 620.0), 620.0);
 
-        // Corner radii: full semicircle collapsed (18 pt), 22 pt notice, 26 pt expanded.
-        assert!((island_corner_radius(36.0, 0.0, 0.0, 1.0) - 18.0).abs() < 1e-9);
+        // Corner radii: full semicircle collapsed (15 pt), 22 pt notice, 26 pt expanded.
+        assert!(
+            (island_corner_radius(BUBBLE_SIZE, 0.0, 0.0, 1.0) - BUBBLE_SIZE * 0.5).abs() < 1e-9
+        );
         assert!((island_corner_radius(82.0, 0.0, 1.0, 1.0) - 22.0).abs() < 1e-9);
         assert!((island_corner_radius(196.0, 1.0, 0.0, 1.0) - 26.0).abs() < 1e-9);
         assert!((island_corner_radius(6.0, 0.0, 0.0, 1.0) - 3.0).abs() < 1e-9);
@@ -552,17 +533,21 @@ mod tests {
 
     #[test]
     fn silhouette_preserves_premultiplied_alpha_clears_gaps_and_rounds_four_corners() {
-        let g1 = compute_island_geometry(true, 100.0, 36.0, 0.0, 1.0, 0.0, 736.0);
-        let (w, h) = (g1.total_w.round() as usize, 36usize);
+        let g1 = compute_island_geometry(true, 100.0, BUBBLE_SIZE, 0.0, 1.0, 0.0, 736.0);
+        let (w, h) = (g1.total_w.round() as usize, BUBBLE_SIZE as usize);
+        let cy = h / 2;
+        let gap_x = 100 + (BUBBLE_GAP as usize) / 2;
+        let b_cx = (100.0 + BUBBLE_GAP + BUBBLE_SIZE * 0.5) as usize;
+        let b_left = (100.0 + BUBBLE_GAP) as usize;
         let mut pixels = vec![0xff00_0000u32; w * h];
-        apply_island_silhouette(&mut pixels, w, w, h, 1.0, g1, 18.0);
+        apply_island_silhouette(&mut pixels, w, w, h, 1.0, g1, BUBBLE_SIZE * 0.5);
         // Rounded top corners (no concave shoulders), opaque pill interior, transparent gap, opaque bubble.
         assert_eq!(pixels[0] >> 24, 0);
         assert_eq!(pixels[99] >> 24, 0);
-        assert_eq!(pixels[18 * w + 50], 0xff00_0000);
-        assert_eq!(pixels[18 * w + 104], 0x0000_0000);
-        assert_eq!(pixels[18 * w + 126], 0xff00_0000);
-        assert_eq!(pixels[108] >> 24, 0);
+        assert_eq!(pixels[cy * w + 50], 0xff00_0000);
+        assert_eq!(pixels[cy * w + gap_x], 0x0000_0000);
+        assert_eq!(pixels[cy * w + b_cx], 0xff00_0000);
+        assert_eq!(pixels[b_left] >> 24, 0);
 
         // Expanded translucent Frost (premultiplied 80% alpha) preserves interior alpha & PARGB invariant.
         let g_exp = compute_island_geometry(true, 120.0, 80.0, 0.0, 0.0, 1.0, 736.0);
@@ -585,8 +570,15 @@ mod tests {
     fn clicking_right_bubble_beside_lyrics_keeps_cursor_opaque_across_expansion() {
         // Stationary screen cursor at the center of the collapsed right bubble beside 350 pt lyrics:
         // Collapsed: main_w = 350, total_w = 394 -> bubble center at screen_x = +179, y = 18.
-        let g0 =
-            compute_island_geometry(true, ISLAND_BUBBLE_MAX_LYRIC_W, 36.0, 0.0, 1.0, 0.0, 736.0);
+        let g0 = compute_island_geometry(
+            true,
+            ISLAND_BUBBLE_MAX_LYRIC_W,
+            BUBBLE_SIZE,
+            0.0,
+            1.0,
+            0.0,
+            736.0,
+        );
         let b0 = g0.right.expect("right bubble present at progress=0");
         let cursor_screen_x = b0.cx - g0.total_w * 0.5;
         let cursor_y = b0.cy as usize;
@@ -594,7 +586,7 @@ mod tests {
         for step in 0..=20 {
             let p = step as f64 / 20.0;
             let main_w = ISLAND_BUBBLE_MAX_LYRIC_W + (440.0 - ISLAND_BUBBLE_MAX_LYRIC_W) * p;
-            let cur_h = 36.0 + (246.0 - 36.0) * p;
+            let cur_h = BUBBLE_SIZE + (246.0 - BUBBLE_SIZE) * p;
             let g = compute_island_geometry(true, main_w, cur_h, 0.0, 1.0, p, 736.0);
             let w = g.total_w.round() as usize;
             let h = cur_h.round() as usize;
