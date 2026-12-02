@@ -623,10 +623,8 @@ unsafe fn diagnose_browser_formats(object: *mut IDataObject) {
             RegisterClipboardFormatW(wide("FileContents").as_ptr()) as u16,
         ),
     ];
-    diagnostics::info(
-        "shelf",
-        "Browser drag image/virtual-file format probe started; availability only",
-    );
+    let mut probed = 0usize;
+    let mut available = Vec::new();
     for (name, id) in formats {
         if id == 0 {
             continue;
@@ -639,6 +637,7 @@ unsafe fn diagnose_browser_formats(object: *mut IDataObject) {
                 &[-1]
             };
             for index in indices {
+                probed += 1;
                 let format = FormatEtc {
                     cf_format: id,
                     _pad: [0; 6],
@@ -647,14 +646,24 @@ unsafe fn diagnose_browser_formats(object: *mut IDataObject) {
                     lindex: *index,
                     tymed,
                 };
-                let hr = query(object.cast(), &format);
-                diagnostics::info("shelf",&format!("Drag format probe; format={name}; medium={medium}; index={index}; available={}; HRESULT=0x{:08X}",hr==0,hr as u32));
+                if query(object.cast(), &format) == 0 {
+                    if *index >= 0 {
+                        available.push(format!("{name}/{medium}[{index}]"));
+                    } else {
+                        available.push(format!("{name}/{medium}"));
+                    }
+                }
             }
         }
     }
+    let summary = if available.is_empty() {
+        "none".to_string()
+    } else {
+        available.join(",")
+    };
     diagnostics::info(
         "shelf",
-        "Browser drag format probe completed; no payload was read",
+        &format!("Browser drag format probe; probed={probed}; available={summary}"),
     );
 }
 unsafe fn extract_browser_image(object: *mut IDataObject) -> Option<String> {
@@ -1177,6 +1186,7 @@ struct State {
     last_sample: f64,
     dragging_out: bool,
     shelf_saved: String,
+    shelf_dirty: bool,
     shelf_load_rx: Option<std::sync::mpsc::Receiver<(Vec<ShelfItem>, String)>>,
     tray: Option<tray::Tray>,
     shelf_scroll: f64,
@@ -1367,8 +1377,10 @@ impl State {
                 .spawn(move || {
                     let items = load_shelf();
                     let saved = serialize_shelf(&items);
+                    let referenced = collect_shelf_filenames(&items);
                     let _ = tx.send((items, saved));
                     wake_shelf.signal();
+                    run_startup_cleanup(&referenced);
                 })
                 .ok();
             Some(rx)
@@ -1585,6 +1597,7 @@ impl State {
             last_sample: -1.,
             dragging_out: false,
             shelf_saved: String::new(),
+            shelf_dirty: false,
             shelf_load_rx,
             tray: if smoke {
                 None
@@ -5168,6 +5181,7 @@ impl State {
         if self.shelf_items.len() <= 4 {
             self.shelf_scroll = 0.;
         }
+        self.shelf_dirty = true;
         self.shelf_hover = -1;
         self.shelf_remove_hover = -1;
         self.shelf_anim.card_hover.reset();
@@ -5195,6 +5209,7 @@ impl State {
         } else {
             self.shelf_items[folder_idx].size_str = format!("{} items", remaining);
         }
+        self.shelf_dirty = true;
         self.shelf_hover = -1;
         self.shelf_remove_hover = -1;
         self.shelf_anim.card_hover.reset();
@@ -5284,6 +5299,9 @@ impl State {
             }
         }
         self.ole_drag_target = None;
+        if added {
+            self.shelf_dirty = true;
+        }
         if added || !paths.is_empty() {
             self.active_tab = TAB_SHELF;
             if !self.expanded && self.fullscreen_mode == FullscreenMode::None {
@@ -5881,6 +5899,109 @@ fn load_shelf() -> Vec<ShelfItem> {
             }
         })
         .collect()
+}
+/// Lowercased basenames of every file currently referenced on the shelf (standalone and in folders).
+fn collect_shelf_filenames(items: &[ShelfItem]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let mut record = |path: &str| {
+        if let Some(name) = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+        {
+            names.insert(name.to_ascii_lowercase());
+        }
+    };
+    for item in items {
+        if item.is_group() {
+            for child in &item.children {
+                record(&child.path);
+            }
+        } else {
+            record(&item.path);
+        }
+    }
+    names
+}
+fn is_entry_stale(
+    meta: &std::fs::Metadata,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|m| now.duration_since(m).ok())
+        .is_some_and(|age| age >= max_age)
+}
+/// Removes leftover staging folders/files in `%APPDATA%\Wisp\updates` older than `max_age`.
+fn prune_stale_updates_dir(
+    dir: &std::path::Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !is_entry_stale(&meta, now, max_age) {
+            continue;
+        }
+        let path = entry.path();
+        let ok = if meta.is_dir() {
+            std::fs::remove_dir_all(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
+}
+/// Removes unreferenced downloaded browser images in `%APPDATA%\Wisp\web-images` older than `max_age`.
+fn prune_orphaned_web_images(
+    dir: &std::path::Path,
+    referenced_names: &std::collections::HashSet<String>,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || !is_entry_stale(&meta, now, max_age) {
+            continue;
+        }
+        let path = entry.path();
+        let kept = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| referenced_names.contains(&n.to_ascii_lowercase()));
+        if !kept && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+/// Best-effort off-thread startup housekeeping: removes expired `#notfound` lyrics markers,
+/// leftover updater staging directories (>24 h), and orphaned browser-drop images (>24 h).
+fn run_startup_cleanup(referenced_shelf_names: &std::collections::HashSet<String>) {
+    const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    lyrics::prune_expired_cache();
+    if let Some(updates_dir) = tasks::data_path("updates") {
+        let _ = prune_stale_updates_dir(&updates_dir, now, STALE_AGE);
+    }
+    if let Some(web_dir) = tasks::data_path("web-images") {
+        let _ = prune_orphaned_web_images(&web_dir, referenced_shelf_names, now, STALE_AGE);
+    }
 }
 fn create_folder_item(children: Vec<ShelfItem>) -> ShelfItem {
     let count = children.len();
@@ -12170,6 +12291,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             // User dropped items before startup load completed: keep both and
                             // leave `shelf_saved` at disk state so auto-save persists the merge.
                             s.shelf_saved = saved;
+                            s.shelf_dirty = true;
                             let mut existing_paths = std::collections::HashSet::new();
                             for item in &s.shelf_items {
                                 if item.is_group() {
@@ -12333,10 +12455,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.lyric_w_target = (2. * side + text_w).clamp(COL_W, MAX_LYRIC_W);
                     }
                 }
-                if !s.smoke && s.shelf_load_rx.is_none() && s.ticks % 30 == 0 {
+                if !s.smoke && s.shelf_dirty && s.shelf_load_rx.is_none() {
+                    s.shelf_dirty = false;
                     let data = serialize_shelf(&s.shelf_items);
                     if data != s.shelf_saved {
-                        tasks::write_data("shelf.txt", &data);
+                        tasks::write_data_async("shelf.txt", data.clone());
                         s.shelf_saved = data;
                     }
                 }
@@ -13238,6 +13361,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                                     return 0;
                                 }
                                 s.shelf_items.clear();
+                                s.shelf_dirty = true;
                                 s.active_folder = None;
                                 s.shelf_scroll = 0.;
                                 s.shelf_hover = -1;
@@ -13360,6 +13484,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         }
                         if let Some(idx) = removed_idx {
                             s.shelf_items.remove(idx);
+                            s.shelf_dirty = true;
                             if s.shelf_items.len() <= 4 {
                                 s.shelf_scroll = 0.;
                             }
@@ -13998,6 +14123,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             2 => {
+                if !s.smoke && s.shelf_dirty && s.shelf_load_rx.is_none() {
+                    s.shelf_dirty = false;
+                    let data = serialize_shelf(&s.shelf_items);
+                    if data != s.shelf_saved {
+                        tasks::write_data_async("shelf.txt", data.clone());
+                        s.shelf_saved = data;
+                    }
+                }
                 s.settings_win.destroy();
                 s.tray = None;
                 RevokeDragDrop(hwnd);
@@ -14798,6 +14931,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+    tasks::flush_data_writes();
     diagnostics::info("app", "Wisp stopped normally");
 }
 #[cfg(test)]
@@ -15387,6 +15521,7 @@ mod tests {
             last_sample: -1.,
             dragging_out: false,
             shelf_saved: String::new(),
+            shelf_dirty: false,
             shelf_load_rx: None,
             tray: None,
             shelf_scroll: 0.,
@@ -17651,5 +17786,62 @@ mod tests {
         assert!((134..=141).contains(&r));
         assert!((144..=151).contains(&g));
         assert!((154..=161).contains(&b));
+    }
+
+    #[test]
+    fn prune_stale_updates_and_orphaned_web_images_respects_age_and_refs() {
+        let root = std::env::temp_dir().join(format!("wisp-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let updates_dir = root.join("updates");
+        let stage = updates_dir.join("v0.2.3-123-1000");
+        let web_dir = root.join("web-images");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(stage.join("wisp-update.json"), "{}").unwrap();
+        let kept = web_dir.join("Kept-Image.png");
+        let orphan = web_dir.join("orphan-image.png");
+        std::fs::write(&kept, b"png").unwrap();
+        std::fs::write(&orphan, b"png").unwrap();
+
+        let shelf = vec![create_shelf_item(kept.to_str().unwrap())];
+        let refs = collect_shelf_filenames(&shelf);
+        assert!(refs.contains("kept-image.png"));
+
+        // Recent files/dirs must NOT be deleted when max_age is 2 hours ahead of creation.
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            prune_stale_updates_dir(&updates_dir, now, std::time::Duration::from_secs(7200)),
+            0
+        );
+        assert_eq!(
+            prune_orphaned_web_images(&web_dir, &refs, now, std::time::Duration::from_secs(7200)),
+            0
+        );
+        assert!(stage.exists());
+        assert!(orphan.exists());
+
+        // Once older than max_age, stale staging dir and unreferenced image are pruned while kept stays.
+        let future = now + std::time::Duration::from_secs(3600);
+        let age = std::time::Duration::from_secs(1800);
+        assert_eq!(prune_stale_updates_dir(&updates_dir, future, age), 1);
+        assert_eq!(prune_orphaned_web_images(&web_dir, &refs, future, age), 1);
+        assert!(!stage.exists());
+        assert!(!orphan.exists());
+        assert!(kept.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelf_dirty_flag_tracks_mutations() {
+        let mut s = create_test_state();
+        assert!(!s.shelf_dirty);
+        s.shelf_items.push(create_shelf_item("a.txt"));
+        s.shelf_items.push(create_shelf_item("b.txt"));
+        s.merge_items(1, 0);
+        assert!(s.shelf_dirty);
+        s.shelf_dirty = false;
+        s.remove_folder_child(0, 0);
+        assert!(s.shelf_dirty);
     }
 }

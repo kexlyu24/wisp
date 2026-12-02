@@ -36,6 +36,100 @@ pub fn write_data(name: &str, contents: &str) {
     }
 }
 
+/// Coalesces a batch of `(filename, contents)` writes so each filename is written once with its
+/// newest contents, preserving the order of last update.
+fn coalesce_write_pairs(batch: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::with_capacity(batch.len());
+    for (name, contents) in batch {
+        if let Some(pos) = out.iter().position(|(n, _)| *n == name) {
+            out.remove(pos);
+        }
+        out.push((name, contents));
+    }
+    out
+}
+
+#[cfg(not(test))]
+mod async_writer {
+    use super::{coalesce_write_pairs, write_data};
+    use std::sync::{mpsc, OnceLock};
+    use std::time::Duration;
+
+    enum Cmd {
+        Write(&'static str, String),
+        Flush(mpsc::Sender<()>),
+    }
+
+    static TX: OnceLock<mpsc::Sender<Cmd>> = OnceLock::new();
+
+    fn sender() -> &'static mpsc::Sender<Cmd> {
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Cmd>();
+            std::thread::Builder::new()
+                .name("wisp-data-writer".into())
+                .spawn(move || {
+                    while let Ok(first) = rx.recv() {
+                        let mut writes = Vec::new();
+                        let mut flushes = Vec::new();
+                        match first {
+                            Cmd::Write(n, c) => writes.push((n, c)),
+                            Cmd::Flush(ack) => flushes.push(ack),
+                        }
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                Cmd::Write(n, c) => writes.push((n, c)),
+                                Cmd::Flush(ack) => flushes.push(ack),
+                            }
+                        }
+                        for (name, contents) in coalesce_write_pairs(writes) {
+                            write_data(name, &contents);
+                        }
+                        for ack in flushes {
+                            let _ = ack.send(());
+                        }
+                    }
+                })
+                .ok();
+            tx
+        })
+    }
+
+    pub(super) fn enqueue(name: &'static str, contents: String) {
+        if sender().send(Cmd::Write(name, contents)).is_err() {
+            crate::diagnostics::error("storage", "Background data writer unavailable");
+        }
+    }
+
+    pub(super) fn flush() {
+        let Some(tx) = TX.get() else { return };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send(Cmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+/// Queues a small app-data file write onto a persistent background thread (coalescing rapid saves
+/// to the same filename) so UI interactions never stall on disk I/O. Synchronous in unit tests.
+pub fn write_data_async(name: &'static str, contents: String) {
+    #[cfg(test)]
+    {
+        write_data(name, &contents);
+    }
+    #[cfg(not(test))]
+    {
+        async_writer::enqueue(name, contents);
+    }
+}
+
+/// Waits briefly for any queued background `write_data_async` saves to reach disk before exit.
+pub fn flush_data_writes() {
+    #[cfg(not(test))]
+    {
+        async_writer::flush();
+    }
+}
+
 /// `todos.txt`: one task per line as `<0|1>\t<text>`.
 fn todos_path() -> Option<PathBuf> {
     data_path("todos.txt")
@@ -71,7 +165,7 @@ pub fn load_todos() -> Vec<Todo> {
 }
 
 pub fn save_todos(items: &[Todo]) {
-    write_data("todos.txt", &format_todos(items));
+    write_data_async("todos.txt", format_todos(items));
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -170,7 +264,7 @@ pub fn load_quick_items() -> Vec<QuickItem> {
 }
 
 pub fn save_quick_items(items: &[QuickItem]) {
-    write_data("quick_access.txt", &format_quick_items(items));
+    write_data_async("quick_access.txt", format_quick_items(items));
 }
 
 fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
@@ -370,7 +464,7 @@ pub fn load_schedules() -> Vec<Schedule> {
 }
 
 pub fn save_schedules(items: &[Schedule]) {
-    write_data("calendar.txt", &format_schedules(items));
+    write_data_async("calendar.txt", format_schedules(items));
 }
 
 pub fn is_leap_year(year: i32) -> bool {
@@ -1188,5 +1282,24 @@ mod tests {
         assert!(cal.month_has_schedule(2026, 11, 5));
         assert!(cal.month_has_schedule(2026, 11, 20));
         assert!(!cal.month_has_schedule(2026, 11, 6));
+    }
+
+    #[test]
+    fn test_coalesce_write_pairs_keeps_newest_per_file() {
+        let batch = vec![
+            ("settings.txt", "v1".to_string()),
+            ("todos.txt", "t1".to_string()),
+            ("settings.txt", "v2".to_string()),
+            ("todos.txt", "t2".to_string()),
+            ("shelf.txt", "s1".to_string()),
+        ];
+        assert_eq!(
+            coalesce_write_pairs(batch),
+            vec![
+                ("settings.txt", "v2".to_string()),
+                ("todos.txt", "t2".to_string()),
+                ("shelf.txt", "s1".to_string()),
+            ]
+        );
     }
 }
