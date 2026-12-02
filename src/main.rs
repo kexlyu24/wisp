@@ -10050,6 +10050,40 @@ fn phase_color(phase: tasks::Phase) -> u32 {
         GREEN
     }
 }
+fn phase_label(phase: tasks::Phase) -> &'static str {
+    match phase {
+        tasks::Phase::Focus => "Focus",
+        tasks::Phase::Short => "Break",
+        tasks::Phase::Long => "Long Break",
+    }
+}
+fn island_hover_should_expand(is_island: bool, hit: island::IslandHit) -> bool {
+    !is_island || matches!(hit, island::IslandHit::MainPill)
+}
+fn island_click_target_tab(
+    hit: island::IslandHit,
+    slots: island::IslandSlots,
+    current_tab: usize,
+) -> Option<usize> {
+    match hit {
+        island::IslandHit::LeftBubble(island::BubbleKind::Notif)
+        | island::IslandHit::RightBubble(island::BubbleKind::Notif) => Some(TAB_NOTIF),
+        island::IslandHit::LeftBubble(island::BubbleKind::Music)
+        | island::IslandHit::RightBubble(island::BubbleKind::Music) => Some(TAB_MUSIC),
+        island::IslandHit::LeftBubble(island::BubbleKind::None)
+        | island::IslandHit::RightBubble(island::BubbleKind::None)
+        | island::IslandHit::Gap => None,
+        island::IslandHit::MainPill => {
+            if slots.center_pomo {
+                Some(TAB_POMO)
+            } else if slots.center_music {
+                Some(TAB_MUSIC)
+            } else {
+                Some(current_tab)
+            }
+        }
+    }
+}
 /// Pomodoro length stepper, right of the status line.
 const POMO_STEP_X: f64 = 416. - 72.;
 const POMO_STEP_Y: f64 = 100.;
@@ -12417,12 +12451,18 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     let p = s.progress;
     let play_t = s.play_progress;
+    let geom = s.island_geometry();
+    let main_x = geom.main_x;
+    let main_w = geom.main_w;
+    let is_island = s.is_island();
     let (music_o, music_dx) = s.page_mix(TAB_MUSIC);
-    let collapsed_art_opacity = play_t * (1.0 - rv) * s.collapsed_fade();
+    let island_pomo_hide = if is_island { 1.0 - s.timer_t } else { 1.0 };
+    let collapsed_art_opacity = play_t * (1.0 - rv) * s.collapsed_fade() * island_pomo_hide;
     let expanded_art_opacity = music_o * rv;
     let art_opacity = (collapsed_art_opacity + expanded_art_opacity).clamp(0.0, 1.0);
     if art_opacity > 0.001 {
-        let base_x = 12. + (page_left(TAB_MUSIC) + MEDIA_X + music_dx - 12.) * p;
+        let col_art_x = main_x + 12.;
+        let base_x = col_art_x + (page_left(TAB_MUSIC) + MEDIA_X + music_dx - col_art_x) * p;
         let full_art = ART_SIZE + (LYRIC_ART - ART_SIZE) * s.lyrics_t;
         let base_y = 7. + 37. * p;
         let base_size = 22. + (full_art - 22.) * p;
@@ -12447,7 +12487,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let indicator_p = indicator_p * indicator_p * (3. - 2. * indicator_p) * s.collapsed_fade();
     waveform(
         s,
-        cur_w - 30.,
+        main_x + main_w - 30.,
         COL_H / 2.,
         12.,
         tint,
@@ -12459,7 +12499,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     if lyric_o > 0.001 {
         if let lyrics::Status::Synced(lines) = &s.lyrics {
             let side = if s.timer_t > 0.5 { 100. } else { 50. };
-            let w = (cur_w - 2. * side).max(20.);
+            let w = (main_w - 2. * side).max(20.);
             let sc = s.lyric_scroll.max(0.);
             let i0 = sc.floor() as usize;
             let t = {
@@ -12469,13 +12509,13 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             for (idx, dy, o) in [(i0, -12. * t, 1. - t), (i0 + 1, 12. * (1. - t), t)] {
                 if o > 0.01 {
                     if let Some(line) = lines.get(idx) {
-                        collapsed_line(dc, s, &line.text, side, w, dy, lyric_o * o);
+                        collapsed_line(dc, s, &line.text, main_x + side, w, dy, lyric_o * o);
                     }
                 }
             }
         }
     }
-    // Live timer: countdown on the right; a small progress ring on the left unless artwork is there.
+    // Live timer: countdown on the right; a small progress ring on the left (plus phase label in Island mode).
     let timer_o = s.timer_t * indicator_p;
     if timer_o > 0.001 {
         let now = std::time::Instant::now();
@@ -12486,23 +12526,80 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             0,
             &mmss(s.pomo.remaining(now)),
             color,
-            cur_w - 86.,
+            main_x + main_w - 86.,
             72.,
             2,
             timer_o,
         );
-        let ring_o = timer_o * (1. - play_t);
+        let ring_o = if is_island {
+            timer_o
+        } else {
+            timer_o * (1. - play_t)
+        };
         if ring_o > 0.001 {
             let r = s.renderer.as_ref().unwrap();
-            r.ring_alpha(24., COL_H / 2., 8., 2.2, 0., 360., color, 0.3 * ring_o);
+            let ring_cx = if is_island { main_x + 22. } else { 24. };
+            r.ring_alpha(ring_cx, COL_H / 2., 7.5, 2.2, 0., 360., color, 0.3 * ring_o);
             let f = s.pomo.fraction(now);
             if f > 0.001 {
-                r.ring_alpha(24., COL_H / 2., 8., 2.2, -90., 360. * f, color, ring_o);
+                r.ring_alpha(ring_cx, COL_H / 2., 7.5, 2.2, -90., 360. * f, color, ring_o);
             }
         }
+        if is_island {
+            collapsed_text(
+                dc,
+                s,
+                0,
+                phase_label(s.pomo.phase),
+                WHITE,
+                main_x + 38.,
+                (main_w - 118.).max(20.),
+                0,
+                timer_o,
+            );
+        }
     }
-    // The clock stays centered while music plays; only a collapsed lyric line takes its place.
-    let clock_opacity = ((1.0 - s.clyric_t) * (1.0 - p / 0.5)).clamp(0.0, 1.0) * s.collapsed_fade();
+    // Detached circular side bubbles in collapsed Island mode (click-only, subtle hover lift).
+    if is_island {
+        let draw_bubble = |circle: Option<island::BubbleCircle>,
+                           t: f64,
+                           kind: island::BubbleKind,
+                           hover_t: f64| {
+            let Some(c) = circle else { return };
+            let o = t.clamp(0., 1.) * indicator_p;
+            if o <= 0.001 || kind == island::BubbleKind::None {
+                return;
+            }
+            if hover_t > 0.001 {
+                if let Some(ren) = s.renderer.as_ref() {
+                    ren.round_alpha(
+                        c.cx - c.r,
+                        c.cy - c.r,
+                        c.r * 2.,
+                        c.r * 2.,
+                        c.r,
+                        WHITE,
+                        0.10 * hover_t.clamp(0., 1.) * o,
+                    );
+                }
+            }
+            match kind {
+                island::BubbleKind::Notif => {
+                    icon_opt(s, 13, c.cx - 9., c.cy - 9., WHITE, o, 0.);
+                    pill_opt(s, c.cx + 4., c.cy - 9., 5., 5., RED, o, 0.);
+                }
+                island::BubbleKind::Music => {
+                    waveform(s, c.cx, c.cy, 12., tint, o, 1.0);
+                }
+                island::BubbleKind::None => {}
+            }
+        };
+        draw_bubble(geom.left, s.bubble_l_t, s.bubble_l_kind, s.bubble_l_hover);
+        draw_bubble(geom.right, s.bubble_r_t, s.bubble_r_kind, s.bubble_r_hover);
+    }
+    // The clock stays centered while music plays; only a collapsed lyric line (or Island Pomodoro) takes its place.
+    let clock_opacity = ((1.0 - s.clyric_t) * island_pomo_hide * (1.0 - p / 0.5)).clamp(0.0, 1.0)
+        * s.collapsed_fade();
     if clock_opacity > 0. {
         clock(dc, s, clock_opacity);
     }
@@ -12515,46 +12612,55 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     let width = r.right as usize;
     let height = r.bottom as usize;
-    // The bottom corners open up as the notch grows, like the hardware notch flowing into a panel.
-    let shoulder = 6. * s.scale;
-    let radius = ((10. + 16. * p) * s.scale).min(r.bottom as f64 / 2.);
-    for y in 0..height {
-        // Integrate coverage vertically only at the silhouette; no full-surface supersampling.
-        let insets: [f64; 8] = std::array::from_fn(|sample| {
-            let fy = y as f64 + (sample as f64 + 0.5) / 8.;
-            if fy < shoulder {
-                (shoulder * shoulder - (fy - shoulder).powi(2))
-                    .max(0.)
-                    .sqrt()
-            } else if fy > height as f64 - radius {
-                shoulder + radius
-                    - (radius * radius - (fy - (height as f64 - radius)).powi(2))
+    if is_island {
+        let max_h = (DIB_H * s.scale).ceil() as usize;
+        let h = height.min(max_h);
+        let w = width.min(s.stride);
+        let pixels = std::slice::from_raw_parts_mut(s.pixels, h * s.stride);
+        let main_r_px = island::island_corner_radius(s.panel_h_now(), p, s.notice_t, s.scale);
+        island::apply_island_silhouette(pixels, s.stride, w, h, s.scale, geom, main_r_px);
+    } else {
+        // The bottom corners open up as the notch grows, like the hardware notch flowing into a panel.
+        let shoulder = 6. * s.scale;
+        let radius = ((10. + 16. * p) * s.scale).min(r.bottom as f64 / 2.);
+        for y in 0..height {
+            // Integrate coverage vertically only at the silhouette; no full-surface supersampling.
+            let insets: [f64; 8] = std::array::from_fn(|sample| {
+                let fy = y as f64 + (sample as f64 + 0.5) / 8.;
+                if fy < shoulder {
+                    (shoulder * shoulder - (fy - shoulder).powi(2))
                         .max(0.)
                         .sqrt()
-            } else {
-                shoulder
+                } else if fy > height as f64 - radius {
+                    shoulder + radius
+                        - (radius * radius - (fy - (height as f64 - radius)).powi(2))
+                            .max(0.)
+                            .sqrt()
+                } else {
+                    shoulder
+                }
+            });
+            let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
+            // Only the silhouette band at each end of the row needs coverage; the interior is already opaque
+            // (the frame starts opaque black, GDI+ fills are opaque, and text goes through `cached_text`).
+            let band = (insets.iter().cloned().fold(0., f64::max) + 1.).ceil() as usize;
+            let band = band.min(width / 2);
+            for x in (0..band).chain(width - band..width) {
+                let pixel = &mut row[x];
+                let edge = (x + 1).min(width - x) as f64;
+                let coverage = insets
+                    .iter()
+                    .map(|inset| (edge - inset).clamp(0., 1.))
+                    .sum::<f64>()
+                    / 8.;
+                let c = *pixel;
+                let cur_a = ((c >> 24) & 255) as f64;
+                let a = (coverage * cur_a).round() as u32;
+                let r_chan = (((c >> 16) & 255) as f64 * coverage).round() as u32;
+                let g_chan = (((c >> 8) & 255) as f64 * coverage).round() as u32;
+                let b_chan = ((c & 255) as f64 * coverage).round() as u32;
+                *pixel = (a << 24) | (r_chan << 16) | (g_chan << 8) | b_chan;
             }
-        });
-        let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
-        // Only the silhouette band at each end of the row needs coverage; the interior is already opaque
-        // (the frame starts opaque black, GDI+ fills are opaque, and text goes through `cached_text`).
-        let band = (insets.iter().cloned().fold(0., f64::max) + 1.).ceil() as usize;
-        let band = band.min(width / 2);
-        for x in (0..band).chain(width - band..width) {
-            let pixel = &mut row[x];
-            let edge = (x + 1).min(width - x) as f64;
-            let coverage = insets
-                .iter()
-                .map(|inset| (edge - inset).clamp(0., 1.))
-                .sum::<f64>()
-                / 8.;
-            let c = *pixel;
-            let cur_a = ((c >> 24) & 255) as f64;
-            let a = (coverage * cur_a).round() as u32;
-            let r_chan = (((c >> 16) & 255) as f64 * coverage).round() as u32;
-            let g_chan = (((c >> 8) & 255) as f64 * coverage).round() as u32;
-            let b_chan = ((c & 255) as f64 * coverage).round() as u32;
-            *pixel = (a << 24) | (r_chan << 16) | (g_chan << 8) | b_chan;
         }
     }
     let position = Point {
@@ -12730,7 +12836,8 @@ unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
     let time = format!("{}:{:02}", hour, now.minute);
     // Keep a fixed centered box width so expand/collapse width animations hit TextCache 100%.
     let clock_w = 96.;
-    let left = s.px((s.panel_w_now() - clock_w) * 0.5);
+    let geom = s.island_geometry();
+    let left = s.px(geom.main_x + (geom.main_w - clock_w) * 0.5);
     let rect = Rect {
         left,
         top: 0,
@@ -13581,17 +13688,44 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.notice_hover = true;
                     return 0;
                 }
-                if !s.smoke
-                    && !s.expanded
-                    && s.settings.open_on_hover
-                    && s.fullscreen_mode == FullscreenMode::None
-                {
-                    s.expanded = true;
-                    s.layout(hwnd);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
                 let x = (l as i16) as f64 / s.scale;
                 let y = ((l >> 16) as i16) as f64 / s.scale;
+                if !s.expanded {
+                    let hit = if s.is_island() {
+                        island::island_collapsed_hit(
+                            x,
+                            y,
+                            s.island_geometry(),
+                            s.bubble_l_t,
+                            s.bubble_r_t,
+                            s.bubble_l_kind,
+                            s.bubble_r_kind,
+                        )
+                    } else {
+                        island::IslandHit::MainPill
+                    };
+                    let next_bh = match hit {
+                        island::IslandHit::LeftBubble(_) => -1,
+                        island::IslandHit::RightBubble(_) => 1,
+                        _ => 0,
+                    };
+                    if s.bubble_hovered != next_bh {
+                        s.bubble_hovered = next_bh;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    if !s.smoke
+                        && s.settings.open_on_hover
+                        && s.fullscreen_mode == FullscreenMode::None
+                        && island_hover_should_expand(s.is_island(), hit)
+                    {
+                        s.expanded = true;
+                        s.bubble_hovered = 0;
+                        s.layout(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                } else if s.bubble_hovered != 0 {
+                    s.bubble_hovered = 0;
+                }
                 if let Some(id) = s.dragging_input() {
                     s.input_pointer(id, x, true);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -13973,13 +14107,15 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.shelf_remove_hover != -1
                         || s.tab_hover != -1
                         || s.add_button_hover
-                        || s.breadcrumb_hover;
+                        || s.breadcrumb_hover
+                        || s.bubble_hovered != 0;
                     s.hover = -1;
                     s.shelf_hover = -1;
                     s.shelf_remove_hover = -1;
                     s.tab_hover = -1;
                     s.add_button_hover = false;
                     s.breadcrumb_hover = false;
+                    s.bubble_hovered = 0;
                     if had_hover {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
@@ -14202,9 +14338,36 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         }
                     }
                     if !s.expanded && s.fullscreen_mode == FullscreenMode::None {
-                        s.expanded = true;
-                        s.layout(hwnd);
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.is_island() {
+                            let hit = island::island_collapsed_hit(
+                                x,
+                                y,
+                                s.island_geometry(),
+                                s.bubble_l_t,
+                                s.bubble_r_t,
+                                s.bubble_l_kind,
+                                s.bubble_r_kind,
+                            );
+                            if let Some(target_tab) =
+                                island_click_target_tab(hit, s.island_slots(), s.active_tab)
+                            {
+                                s.active_tab = target_tab;
+                                s.tab_from = target_tab;
+                                s.tab_to = target_tab;
+                                s.tab_t = 1.;
+                                if target_tab == TAB_NOTIF {
+                                    s.notif_unread = false;
+                                }
+                                s.expanded = true;
+                                s.bubble_hovered = 0;
+                                s.layout(hwnd);
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
+                        } else {
+                            s.expanded = true;
+                            s.layout(hwnd);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 } else if s.usable() {
                     if s.active_tab == TAB_MUSIC {
@@ -19147,6 +19310,50 @@ mod tests {
         assert!(s.bubble_r_t > 0.99);
         assert!(s.bubble_l_t < 0.01);
         assert_eq!(s.bubble_l_kind, island::BubbleKind::None);
+    }
+
+    #[test]
+    fn island_click_routing_and_click_only_bubble_hover() {
+        let slots = island::resolve_island_slots(true, true, true, true, true);
+        assert!(island_hover_should_expand(false, island::IslandHit::Gap));
+        assert!(island_hover_should_expand(
+            true,
+            island::IslandHit::MainPill
+        ));
+        assert!(!island_hover_should_expand(
+            true,
+            island::IslandHit::RightBubble(island::BubbleKind::Music)
+        ));
+        assert!(!island_hover_should_expand(
+            true,
+            island::IslandHit::LeftBubble(island::BubbleKind::Notif)
+        ));
+        assert!(!island_hover_should_expand(true, island::IslandHit::Gap));
+
+        assert_eq!(
+            island_click_target_tab(
+                island::IslandHit::LeftBubble(island::BubbleKind::Notif),
+                slots,
+                TAB_CAL
+            ),
+            Some(TAB_NOTIF)
+        );
+        assert_eq!(
+            island_click_target_tab(
+                island::IslandHit::RightBubble(island::BubbleKind::Music),
+                slots,
+                TAB_CAL
+            ),
+            Some(TAB_MUSIC)
+        );
+        assert_eq!(
+            island_click_target_tab(island::IslandHit::MainPill, slots, TAB_CAL),
+            Some(TAB_POMO)
+        );
+        assert_eq!(
+            island_click_target_tab(island::IslandHit::Gap, slots, TAB_CAL),
+            None
+        );
     }
 
     #[test]
