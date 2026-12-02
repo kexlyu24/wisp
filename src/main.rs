@@ -1702,6 +1702,12 @@ impl State {
     fn px(&self, n: f64) -> i32 {
         (n * self.scale).round() as i32
     }
+    fn is_island(&self) -> bool {
+        self.settings.notch_style == 1
+    }
+    fn top_y_now(&self) -> f64 {
+        island::top_y(self.is_island(), self.mini_t, self.progress, self.notice_t)
+    }
     fn reveal(&self) -> f64 {
         let t = ((self.progress - 0.12) / 0.88).clamp(0., 1.);
         t * t * (3. - 2. * t)
@@ -1965,11 +1971,16 @@ impl State {
             self.col_base_w()
         });
         let screen = GetSystemMetrics(0);
+        let top_off = if self.is_island() {
+            self.px(island::ISLAND_TOP_GAP)
+        } else {
+            0
+        };
         let footprint = Rect {
             left: (screen - w) / 2,
-            top: 0,
+            top: top_off,
             right: (screen + w) / 2,
-            bottom: self.px(COL_H),
+            bottom: top_off + self.px(COL_H),
         };
         // A window behind the notch only counts if something is actually drawn there: an empty title bar
         // or tab strip is one flat color, while tabs, text or icons reaching the notch are not. While the
@@ -1979,33 +1990,38 @@ impl State {
         let mut areas = Vec::with_capacity(5);
         areas.push(Rect {
             left: footprint.left - gap - strip,
-            top: 0,
+            top: top_off,
             right: footprint.left - gap,
             bottom,
         });
         areas.push(Rect {
             left: footprint.right + gap,
-            top: 0,
+            top: top_off,
             right: footprint.right + gap + strip,
             bottom,
         });
         if self.covered && self.mini_t > 0.99 {
             let mini = self.px(MINI_W) / 2 + self.px(8.);
+            let sliver_bottom = if self.is_island() {
+                self.px(island::ISLAND_MINI_TOP_GAP + MINI_H)
+            } else {
+                self.px(MINI_H)
+            };
             areas.push(Rect {
                 left: footprint.left,
-                top: 0,
+                top: top_off,
                 right: screen / 2 - mini,
                 bottom,
             });
             areas.push(Rect {
                 left: screen / 2 + mini,
-                top: 0,
+                top: top_off,
                 right: footprint.right,
                 bottom,
             });
             areas.push(Rect {
                 left: screen / 2 - mini,
-                top: self.px(MINI_H) + gap,
+                top: sliver_bottom + gap,
                 right: screen / 2 + mini,
                 bottom,
             });
@@ -5047,6 +5063,7 @@ impl State {
         let w = self.stride;
         let h = ((DIB_H * self.scale).ceil() as usize).max(16);
         let x0 = (GetSystemMetrics(0) - w as i32) / 2;
+        let y0 = self.px(self.top_y_now());
         let tint = self
             .renderer
             .as_ref()
@@ -5059,6 +5076,7 @@ impl State {
             .send(BackdropJob {
                 exclude_hwnd: hwnd as usize,
                 x0,
+                y0,
                 w,
                 h,
                 blur,
@@ -5400,7 +5418,15 @@ impl State {
             self.fullscreen_mode,
             self.modal_dialog_open || self.menu_active,
         );
-        SetWindowPos(hwnd, after, (GetSystemMetrics(0) - w) / 2, 0, w, h, flags);
+        SetWindowPos(
+            hwnd,
+            after,
+            (GetSystemMetrics(0) - w) / 2,
+            self.px(self.top_y_now()),
+            w,
+            h,
+            flags,
+        );
     }
 }
 impl Drop for State {
@@ -6775,9 +6801,14 @@ fn backdrop_capture_action(
     Some(true)
 }
 
+fn backdrop_capture_origin_changed(last_y0: i32, y0: i32) -> bool {
+    last_y0 != y0
+}
+
 struct BackdropJob {
     exclude_hwnd: usize,
     x0: i32,
+    y0: i32,
     w: usize,
     h: usize,
     blur: u32,
@@ -6804,6 +6835,7 @@ impl BackdropWorker {
                 let mut grabber = MagnifierGrabber::new();
                 let mut last_shot: Vec<u32> = Vec::new();
                 let mut last_dims: (usize, usize) = (0, 0);
+                let mut last_y0: i32 = i32::MIN;
                 let mut last_frost_key: Option<(usize, usize, u32, (u32, u32, u32), u32)> = None;
                 let mut scratch_glass: Vec<u32> = Vec::new();
                 let mut scratch_small: Vec<[f32; 3]> = Vec::new();
@@ -6821,20 +6853,27 @@ impl BackdropWorker {
                         job = newer;
                     }
                     let dims = (job.w, job.h);
+                    let origin_changed = backdrop_capture_origin_changed(last_y0, job.y0);
                     let mut shot_changed = false;
-                    if need_capture || last_dims != dims || last_shot.len() != job.w * job.h {
+                    if need_capture
+                        || origin_changed
+                        || last_dims != dims
+                        || last_shot.len() != job.w * job.h
+                    {
                         let area = Rect {
                             left: job.x0,
-                            top: 0,
+                            top: job.y0,
                             right: job.x0 + job.w as i32,
-                            bottom: job.h as i32,
+                            bottom: job.y0 + job.h as i32,
                         };
                         if let Some(shot) = grabber.grab(area, job.exclude_hwnd as Hwnd) {
                             if shot.len() == job.w * job.h {
-                                if last_dims != dims || last_shot.as_slice() != shot {
+                                if origin_changed || last_dims != dims || last_shot.as_slice() != shot
+                                {
                                     last_shot.clear();
                                     last_shot.extend_from_slice(shot);
                                     last_dims = dims;
+                                    last_y0 = job.y0;
                                     shot_changed = true;
                                 }
                             }
@@ -12389,7 +12428,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     let position = Point {
         x: (GetSystemMetrics(0) - r.right) / 2,
-        y: 0,
+        y: s.px(s.top_y_now()),
     };
     let size = Size {
         x: r.right,
@@ -18879,6 +18918,21 @@ mod tests {
         assert_eq!(out, expected);
         assert_eq!(out.as_ptr(), ptr_before);
         assert_eq!(out.capacity(), cap_before);
+    }
+
+    #[test]
+    fn island_top_y_and_backdrop_origin_invalidation() {
+        let mut s = create_test_state();
+        s.settings.notch_style = 0;
+        assert_eq!(s.top_y_now(), 0.0);
+        s.settings.notch_style = 1;
+        assert_eq!(s.top_y_now(), island::ISLAND_TOP_GAP);
+        s.mini_t = 1.0;
+        assert_eq!(s.top_y_now(), island::ISLAND_MINI_TOP_GAP);
+        s.progress = 1.0;
+        assert_eq!(s.top_y_now(), island::ISLAND_TOP_GAP);
+        assert!(backdrop_capture_origin_changed(0, 10));
+        assert!(!backdrop_capture_origin_changed(10, 10));
     }
 
     #[test]
