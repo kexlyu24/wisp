@@ -914,8 +914,8 @@ impl SettingsWindow {
                     if !state.smoke {
                         state.settings.save();
                     }
+                    state.wake_motion();
                     if !main_hwnd.is_null() {
-                        state.layout(main_hwnd);
                         InvalidateRect(main_hwnd, std::ptr::null(), 0);
                     }
                 }

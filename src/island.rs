@@ -13,6 +13,7 @@ pub(crate) const ISLAND_BUBBLE_MAX_LYRIC_W: f64 = 350.0;
 pub(crate) enum BubbleKind {
     None,
     Music,
+    Pomo,
     Notif,
 }
 
@@ -70,24 +71,30 @@ pub(crate) fn cursor_in_top_bridge(
 }
 
 /// Vertical screen offset (logical pt) from the top edge of the primary monitor.
-pub(crate) fn top_y(is_island: bool, mini_t: f64, progress: f64, notice_t: f64) -> f64 {
-    if !is_island {
+/// Driven by the underdamped `island_t` spring so switching Notch ↔ Island glides with a subtle
+/// overshoot bounce while never clipping above `y = 0`.
+pub(crate) fn top_y(island_t: f64, mini_t: f64, progress: f64, notice_t: f64) -> f64 {
+    if island_t <= 0.001 {
         return 0.0;
     }
     let mini = mini_t.clamp(0.0, 1.0);
-    let col_y = ISLAND_TOP_GAP + (ISLAND_MINI_TOP_GAP - ISLAND_TOP_GAP) * mini;
     let open = progress.max(notice_t).clamp(0.0, 1.0);
-    col_y + (ISLAND_TOP_GAP - col_y) * open
+    let base = ISLAND_TOP_GAP * island_t;
+    let col_y = base + (ISLAND_MINI_TOP_GAP - base) * mini;
+    (col_y + (base - col_y) * open).max(0.0)
 }
 
 /// Resolves which activity occupies the center pill and which secondary activities split into
 /// circular side bubbles (always filling the right bubble first, then the left).
+/// When both Pomodoro and Music are active in Island mode, `focus_music = true` swaps Music
+/// (and synced lyrics) into the center pill and moves Pomodoro into the right bubble.
 pub(crate) fn resolve_island_slots(
     is_island: bool,
     collapsed_clean: bool,
     pomo_active: bool,
     media_playing: bool,
     notif_unread: bool,
+    focus_music: bool,
 ) -> IslandSlots {
     if !is_island {
         return IslandSlots {
@@ -97,8 +104,9 @@ pub(crate) fn resolve_island_slots(
             left: BubbleKind::None,
         };
     }
-    let center_pomo = pomo_active;
-    let center_music = !pomo_active && media_playing;
+    let swap_to_music = focus_music && pomo_active && media_playing;
+    let center_pomo = pomo_active && !swap_to_music;
+    let center_music = media_playing && (!pomo_active || swap_to_music);
     if !collapsed_clean {
         return IslandSlots {
             center_pomo,
@@ -110,7 +118,11 @@ pub(crate) fn resolve_island_slots(
     let mut secondary = [BubbleKind::None; 2];
     let mut count = 0usize;
     if pomo_active && media_playing {
-        secondary[count] = BubbleKind::Music;
+        secondary[count] = if swap_to_music {
+            BubbleKind::Pomo
+        } else {
+            BubbleKind::Music
+        };
         count += 1;
     }
     if notif_unread {
@@ -247,21 +259,52 @@ pub(crate) fn island_corner_radius(cur_h: f64, progress: f64, notice_t: f64, sca
     (logical_r * scale).min(cur_h * 0.5 * scale)
 }
 
+/// Physical-pixel `(top_radius, bottom_radius)` of the main pill, morphing smoothly from
+/// Classic Notch (`island_t = 0`: flat top, `10..26 pt` bottom) to Floating Island
+/// (`island_t = 1`: symmetric 4-corner pill/card).
+pub(crate) fn island_corner_radii(
+    cur_h: f64,
+    progress: f64,
+    notice_t: f64,
+    island_t: f64,
+    scale: f64,
+) -> (f64, f64) {
+    let main_r = island_corner_radius(cur_h, progress, notice_t, scale);
+    let t = island_t.clamp(0.0, 1.0);
+    let p = progress.clamp(0.0, 1.0);
+    let notch_bot_r = ((10.0 + 16.0 * p) * scale).min(cur_h * 0.5 * scale);
+    let top_r = main_r * t;
+    let bot_r = notch_bot_r + (main_r - notch_bot_r) * t;
+    (top_r, bot_r)
+}
+
 #[inline]
-fn sdf_rounded_rect(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn sdf_rounded_rect(
+    px: f64,
+    py: f64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    r_top: f64,
+    r_bot: f64,
+) -> f64 {
     let hx = (x1 - x0) * 0.5;
     let hy = (y1 - y0) * 0.5;
     let cx = (x0 + x1) * 0.5;
     let cy = (y0 + y1) * 0.5;
-    let rr = r.clamp(0.0, hx.min(hy));
+    let rr = if py < cy { r_top } else { r_bot }.clamp(0.0, hx.min(hy));
     let qx = (px - cx).abs() - (hx - rr);
     let qy = (py - cy).abs() - (hy - rr);
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rr
 }
 
-/// Applies analytical anti-aliased multi-shape silhouette coverage (4-corner rounded main pill
-/// unioned with active circular side bubbles) onto a premultiplied PARGB DIB slice.
+/// Applies analytical anti-aliased multi-shape silhouette coverage (rounded main pill with
+/// independent top/bottom radii for smooth Notch↔Island morphing, unioned with active circular
+/// side bubbles) onto a premultiplied PARGB DIB slice.
 /// Interior pixels are untouched; transparent gap pixels are cleared to `0x0000_0000`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_island_silhouette(
     pixels: &mut [u32],
     stride: usize,
@@ -269,7 +312,8 @@ pub(crate) fn apply_island_silhouette(
     height: usize,
     scale: f64,
     geom: IslandGeometry,
-    main_radius_px: f64,
+    top_radius_px: f64,
+    bot_radius_px: f64,
 ) {
     if width == 0 || height == 0 || stride < width {
         return;
@@ -277,21 +321,24 @@ pub(crate) fn apply_island_silhouette(
     let x0 = geom.main_x * scale;
     let x1 = (geom.main_x + geom.main_w) * scale;
     let h_f = height as f64;
-    let r_px = main_radius_px.clamp(0.0, ((x1 - x0) * 0.5).min(h_f * 0.5));
+    let max_r = ((x1 - x0) * 0.5).min(h_f * 0.5);
+    let r_top = top_radius_px.clamp(0.0, max_r);
+    let r_bot = bot_radius_px.clamp(0.0, max_r);
+    let r_max = r_top.max(r_bot);
     let left_px = geom.left.map(|c| (c.cx * scale, c.cy * scale, c.r * scale));
     let right_px = geom
         .right
         .map(|c| (c.cx * scale, c.cy * scale, c.r * scale));
 
-    let inner_x0 = (x0 + r_px + 1.0).ceil().clamp(0.0, width as f64) as usize;
-    let inner_x1 = (x1 - r_px - 1.0).floor().clamp(0.0, width as f64) as usize;
+    let inner_x0 = (x0 + r_max + 1.0).ceil().clamp(0.0, width as f64) as usize;
+    let inner_x1 = (x1 - r_max - 1.0).floor().clamp(0.0, width as f64) as usize;
     let safe_x0 = (x0 + 1.0).ceil().clamp(0.0, width as f64) as usize;
     let safe_x1 = (x1 - 1.0).floor().clamp(0.0, width as f64) as usize;
 
     for y in 0..height {
         let py = y as f64 + 0.5;
         let row = &mut pixels[y * stride..y * stride + width];
-        let in_mid_y = py >= r_px + 1.0 && py <= h_f - r_px - 1.0;
+        let in_mid_y = py >= r_top + 1.0 && py <= h_f - r_bot - 1.0;
         let (skip_l, skip_r) = if in_mid_y && safe_x0 < safe_x1 {
             (safe_x0, safe_x1)
         } else if !in_mid_y && inner_x0 < inner_x1 && py >= 1.0 && py <= h_f - 1.0 {
@@ -302,7 +349,7 @@ pub(crate) fn apply_island_silhouette(
 
         let mut shade = |x: usize| {
             let px = x as f64 + 0.5;
-            let mut d = sdf_rounded_rect(px, py, x0, 0.0, x1, h_f, r_px);
+            let mut d = sdf_rounded_rect(px, py, x0, 0.0, x1, h_f, r_top, r_bot);
             if let Some((cx, cy, cr)) = left_px {
                 d = d.min((px - cx).hypot(py - cy) - cr);
             }
@@ -343,17 +390,32 @@ mod tests {
 
     #[test]
     fn top_y_interpolates_notch_island_and_minimal_states() {
-        assert_eq!(top_y(false, 0.0, 0.0, 0.0), 0.0);
-        assert_eq!(top_y(false, 1.0, 0.0, 0.0), 0.0);
-        assert_eq!(top_y(false, 0.5, 1.0, 1.0), 0.0);
+        assert_eq!(top_y(0.0, 0.0, 0.0, 0.0), 0.0);
+        assert_eq!(top_y(0.0, 1.0, 0.0, 0.0), 0.0);
+        assert_eq!(top_y(0.0, 0.5, 1.0, 1.0), 0.0);
 
-        assert!((top_y(true, 0.0, 0.0, 0.0) - ISLAND_TOP_GAP).abs() < 1e-9);
-        assert!((top_y(true, 1.0, 0.0, 0.0) - 0.0).abs() < 1e-9);
-        assert!((top_y(true, 1.0, 1.0, 0.0) - ISLAND_TOP_GAP).abs() < 1e-9);
-        assert!((top_y(true, 1.0, 0.0, 1.0) - ISLAND_TOP_GAP).abs() < 1e-9);
+        assert!((top_y(1.0, 0.0, 0.0, 0.0) - ISLAND_TOP_GAP).abs() < 1e-9);
+        assert!((top_y(0.5, 0.0, 0.0, 0.0) - ISLAND_TOP_GAP * 0.5).abs() < 1e-9);
+        // Underdamped overshoot (>1.0) allows gentle bounce; negative clamps to 0.
+        assert!((top_y(1.06, 0.0, 0.0, 0.0) - ISLAND_TOP_GAP * 1.06).abs() < 1e-9);
+        assert_eq!(top_y(-0.05, 0.0, 0.0, 0.0), 0.0);
+        assert!((top_y(1.0, 1.0, 0.0, 0.0) - 0.0).abs() < 1e-9);
+        assert!((top_y(1.0, 1.0, 1.0, 0.0) - ISLAND_TOP_GAP).abs() < 1e-9);
+        assert!((top_y(1.0, 1.0, 0.0, 1.0) - ISLAND_TOP_GAP).abs() < 1e-9);
         assert!(use_island_silhouette(true, 10));
         assert!(!use_island_silhouette(true, 0));
         assert!(!use_island_silhouette(false, 10));
+
+        // Top-corner radius smoothly morphs 0 -> full pill as island_t goes 0 -> 1.
+        let (tr0, br0) = island_corner_radii(36.0, 0.0, 0.0, 0.0, 1.0);
+        assert_eq!(tr0, 0.0);
+        assert!((br0 - 10.0).abs() < 1e-9);
+        let (tr_mid, br_mid) = island_corner_radii(36.0, 0.0, 0.0, 0.5, 1.0);
+        assert!((tr_mid - 9.0).abs() < 1e-9);
+        assert!((br_mid - 14.0).abs() < 1e-9);
+        let (tr1, br1) = island_corner_radii(36.0, 0.0, 0.0, 1.0, 1.0);
+        assert!((tr1 - 18.0).abs() < 1e-9);
+        assert!((br1 - 18.0).abs() < 1e-9);
 
         // Top bridge covers the 10 pt gap (+ small pad) directly above an open Island panel.
         assert!(cursor_in_top_bridge(960, 0, 730, 1190, 10, 4));
@@ -368,47 +430,54 @@ mod tests {
     #[test]
     fn resolve_island_slots_right_first_and_promotion() {
         // Classic Notch never spawns side bubbles.
-        let notch = resolve_island_slots(false, true, true, true, true);
+        let notch = resolve_island_slots(false, true, true, true, true, false);
         assert_eq!(notch.right, BubbleKind::None);
         assert_eq!(notch.left, BubbleKind::None);
 
         // 1) Idle + Unread Notif -> Right bubble = Notif
-        let s1 = resolve_island_slots(true, true, false, false, true);
+        let s1 = resolve_island_slots(true, true, false, false, true, false);
         assert!(!s1.center_pomo && !s1.center_music);
         assert_eq!(s1.right, BubbleKind::Notif);
         assert_eq!(s1.left, BubbleKind::None);
 
         // 2) Music + Unread Notif -> Center Music, Right bubble = Notif
-        let s2 = resolve_island_slots(true, true, false, true, true);
+        let s2 = resolve_island_slots(true, true, false, true, true, false);
         assert!(!s2.center_pomo && s2.center_music);
         assert_eq!(s2.right, BubbleKind::Notif);
         assert_eq!(s2.left, BubbleKind::None);
 
         // 3) Pomodoro (running or paused) + Unread Notif -> Center Pomo, Right bubble = Notif
-        let s3 = resolve_island_slots(true, true, true, false, true);
+        let s3 = resolve_island_slots(true, true, true, false, true, false);
         assert!(s3.center_pomo && !s3.center_music);
         assert_eq!(s3.right, BubbleKind::Notif);
         assert_eq!(s3.left, BubbleKind::None);
 
         // 4) Pomodoro + Music -> Center Pomo, Right bubble = Music
-        let s4 = resolve_island_slots(true, true, true, true, false);
+        let s4 = resolve_island_slots(true, true, true, true, false, false);
         assert!(s4.center_pomo && !s4.center_music);
         assert_eq!(s4.right, BubbleKind::Music);
         assert_eq!(s4.left, BubbleKind::None);
 
         // 5) Pomodoro + Music + Unread Notif -> Right = Music, Left = Notif
-        let s5 = resolve_island_slots(true, true, true, true, true);
+        let s5 = resolve_island_slots(true, true, true, true, true, false);
         assert!(s5.center_pomo && !s5.center_music);
         assert_eq!(s5.right, BubbleKind::Music);
         assert_eq!(s5.left, BubbleKind::Notif);
 
+        // 6) Clicking Music bubble swaps Music into center pill & Pomodoro into right bubble.
+        let swapped = resolve_island_slots(true, true, true, true, true, true);
+        assert!(!swapped.center_pomo && swapped.center_music);
+        assert_eq!(swapped.right, BubbleKind::Pomo);
+        assert_eq!(swapped.left, BubbleKind::Notif);
+
         // Promotion: when Music stops, Notif moves cleanly from Left to Right.
-        let promoted = resolve_island_slots(true, true, true, false, true);
+        let promoted = resolve_island_slots(true, true, true, false, true, true);
+        assert!(promoted.center_pomo && !promoted.center_music);
         assert_eq!(promoted.right, BubbleKind::Notif);
         assert_eq!(promoted.left, BubbleKind::None);
 
         // Expanded / notice / minimal suppresses side bubbles.
-        let suppressed = resolve_island_slots(true, false, true, true, true);
+        let suppressed = resolve_island_slots(true, false, true, true, true, false);
         assert_eq!(suppressed.right, BubbleKind::None);
         assert_eq!(suppressed.left, BubbleKind::None);
     }
@@ -540,7 +609,16 @@ mod tests {
         let b_cx = (100.0 + BUBBLE_GAP + BUBBLE_SIZE * 0.5) as usize;
         let b_left = (100.0 + BUBBLE_GAP) as usize;
         let mut pixels = vec![0xff00_0000u32; w * h];
-        apply_island_silhouette(&mut pixels, w, w, h, 1.0, g1, BUBBLE_SIZE * 0.5);
+        apply_island_silhouette(
+            &mut pixels,
+            w,
+            w,
+            h,
+            1.0,
+            g1,
+            BUBBLE_SIZE * 0.5,
+            BUBBLE_SIZE * 0.5,
+        );
         // Rounded top corners (no concave shoulders), opaque pill interior, transparent gap, opaque bubble.
         assert_eq!(pixels[0] >> 24, 0);
         assert_eq!(pixels[99] >> 24, 0);
@@ -554,7 +632,7 @@ mod tests {
         let (ew, eh) = (120usize, 80usize);
         let frost_px = 0xcc0b_0c0eu32;
         let mut exp_pixels = vec![frost_px; ew * eh];
-        apply_island_silhouette(&mut exp_pixels, ew, ew, eh, 1.0, g_exp, 26.0);
+        apply_island_silhouette(&mut exp_pixels, ew, ew, eh, 1.0, g_exp, 26.0, 26.0);
         assert_eq!(exp_pixels[40 * ew + 60], frost_px);
         assert_eq!(exp_pixels[0], 0);
         assert_eq!(exp_pixels[ew - 1], 0);
@@ -592,7 +670,7 @@ mod tests {
             let h = cur_h.round() as usize;
             let mut pixels = vec![0xff00_0000u32; w * h];
             let r_px = island_corner_radius(cur_h, p, 0.0, 1.0);
-            apply_island_silhouette(&mut pixels, w, w, h, 1.0, g, r_px);
+            apply_island_silhouette(&mut pixels, w, w, h, 1.0, g, r_px, r_px);
 
             let local_x = (cursor_screen_x + g.total_w * 0.5).floor() as isize;
             assert!(
