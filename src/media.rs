@@ -1,6 +1,7 @@
 use std::{
+    collections::HashMap,
     sync::{
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Mutex,
     },
     thread,
@@ -148,15 +149,27 @@ pub fn strip_browser_suffix(window_title: &str) -> &str {
     trimmed
 }
 
+fn strip_sep_suffix<'a>(s: &'a str, sep: &str, tail: &str) -> Option<&'a str> {
+    s.strip_suffix(tail)?
+        .strip_suffix(' ')?
+        .strip_suffix(sep)?
+        .strip_suffix(' ')
+}
+
+fn strip_on_suffix<'a>(s: &'a str, tail: &str) -> Option<&'a str> {
+    s.strip_suffix(tail)?.strip_suffix(" on ")
+}
+
+fn ends_with_space_tail(s: &str, tail: &str) -> bool {
+    s.strip_suffix(tail).is_some_and(|rest| rest.ends_with(' '))
+}
+
 fn matches_brand_title(base: &str, brand: &str) -> bool {
     base == brand
-        || base.ends_with(&format!(" - {brand}"))
-        || base.ends_with(&format!(" – {brand}"))
-        || base.ends_with(&format!(" — {brand}"))
-        || base.ends_with(&format!(" | {brand}"))
-        || base.ends_with(&format!(" · {brand}"))
-        || base.ends_with(&format!(" • {brand}"))
-        || base.ends_with(&format!(" on {brand}"))
+        || strip_on_suffix(base, brand).is_some()
+        || ["-", "–", "—", "|", "·", "•"]
+            .iter()
+            .any(|sep| strip_sep_suffix(base, sep, brand).is_some())
 }
 
 fn is_allowlisted_brand_title(page_norm: &str) -> bool {
@@ -243,8 +256,8 @@ fn has_explicit_non_music_site(page_norm: &str) -> bool {
     if ["tiktok live", "facebook watch"].iter().any(|label| {
         ["-", "–", "—", "|", "·", "•", "/"]
             .iter()
-            .any(|sep| page_norm.ends_with(&format!(" {sep} {label}")))
-            || page_norm.ends_with(&format!(" on {label}"))
+            .any(|sep| strip_sep_suffix(page_norm, sep, label).is_some())
+            || strip_on_suffix(page_norm, label).is_some()
     }) {
         return true;
     }
@@ -255,9 +268,9 @@ fn has_explicit_non_music_site(page_norm: &str) -> bool {
             &["-", "–", "—", "|", "·", "•", "/"]
         };
         seps.iter()
-            .any(|sep| page_norm.ends_with(&format!(" {sep} {site}")))
-            || page_norm.ends_with(&format!(" on {site}"))
-            || (*site != "x" && *site != "twitter" && page_norm.ends_with(&format!(" {site}")))
+            .any(|sep| strip_sep_suffix(page_norm, sep, site).is_some())
+            || strip_on_suffix(page_norm, site).is_some()
+            || (*site != "x" && *site != "twitter" && ends_with_space_tail(page_norm, site))
     })
 }
 
@@ -295,9 +308,11 @@ fn is_non_music_site_title(page_norm: &str) -> bool {
         .iter()
         .filter(|&&site| site != "x")
         .any(|site| {
-            [" - ", " – ", " — ", " | ", " • ", " · ", ": "]
-                .iter()
-                .any(|sep| base.starts_with(&format!("{site}{sep}")))
+            base.strip_prefix(site).is_some_and(|rest| {
+                [" - ", " – ", " — ", " | ", " • ", " · ", ": "]
+                    .iter()
+                    .any(|sep| rest.starts_with(sep))
+            })
         })
     {
         return true;
@@ -391,13 +406,11 @@ fn strip_platform_for_correlation(page_norm: &str) -> &str {
     ];
     for brand in PLATFORM_SUFFIXES {
         for sep in ["-", "–", "—", "|", "·", "•", "/"] {
-            let suffix = format!(" {sep} {brand}");
-            if let Some(stem) = page_norm.strip_suffix(&suffix) {
+            if let Some(stem) = strip_sep_suffix(page_norm, sep, brand) {
                 return stem.trim_end();
             }
         }
-        let on_suffix = format!(" on {brand}");
-        if let Some(stem) = page_norm.strip_suffix(&on_suffix) {
+        if let Some(stem) = strip_on_suffix(page_norm, brand) {
             return stem.trim_end();
         }
     }
@@ -411,8 +424,11 @@ fn matches_playing_pattern(page_norm: &str, title_norm: &str, artist_norm: &str)
     let candidates = [page_norm, strip_notification_count(page_norm)];
     for cand in candidates {
         for sep in [" • ", " · "] {
-            let prefix = format!("{title_norm}{sep}{artist_norm}");
-            if let Some(rest) = cand.strip_prefix(&prefix) {
+            if let Some(rest) = cand
+                .strip_prefix(title_norm)
+                .and_then(|s| s.strip_prefix(sep))
+                .and_then(|s| s.strip_prefix(artist_norm))
+            {
                 if rest.is_empty()
                     || rest.starts_with(", ")
                     || rest.starts_with(" & ")
@@ -423,20 +439,29 @@ fn matches_playing_pattern(page_norm: &str, title_norm: &str, artist_norm: &str)
                 }
             }
         }
-        let sc_play = format!("▶ {title_norm} by {artist_norm}");
-        if let Some(rest) = cand.strip_prefix(&sc_play) {
+        if let Some(rest) = cand
+            .strip_prefix("▶ ")
+            .and_then(|s| s.strip_prefix(title_norm))
+            .and_then(|s| s.strip_prefix(" by "))
+            .and_then(|s| s.strip_prefix(artist_norm))
+        {
             if rest.is_empty() || rest.chars().next().is_some_and(|c| !c.is_alphanumeric()) {
                 return true;
             }
         }
-        let sc_plain = format!("{title_norm} by {artist_norm}");
-        if let Some(rest) = cand.strip_prefix(&sc_plain) {
+        if let Some(rest) = cand
+            .strip_prefix(title_norm)
+            .and_then(|s| s.strip_prefix(" by "))
+            .and_then(|s| s.strip_prefix(artist_norm))
+        {
             if rest.is_empty() || rest.starts_with(" | ") || rest.starts_with(" - ") {
                 return true;
             }
         }
-        let sc_title = format!("▶ {title_norm}");
-        if let Some(rest) = cand.strip_prefix(&sc_title) {
+        if let Some(rest) = cand
+            .strip_prefix("▶ ")
+            .and_then(|s| s.strip_prefix(title_norm))
+        {
             if (rest.is_empty() || rest.chars().next().is_some_and(|c| !c.is_alphanumeric()))
                 && contains_word_bounded(rest, artist_norm)
             {
@@ -665,16 +690,21 @@ fn browser_window_titles(app: &str) -> Vec<String> {
         _ => return Vec::new(),
     };
     let mut titles = Vec::new();
+    let mut pid_match: HashMap<u32, bool> = HashMap::new();
     unsafe {
         let mut curr =
             FindWindowExW(HWND::default(), HWND::default(), None, None).unwrap_or_default();
         while !curr.is_invalid() {
             if IsWindowVisible(curr).as_bool() {
-                let mut pid = 0;
-                let _ = GetWindowThreadProcessId(curr, Some(&mut pid));
-                if pid != 0 && crate::volume::process_name(pid).eq_ignore_ascii_case(target_exe) {
-                    let len = GetWindowTextLengthW(curr);
-                    if len > 0 {
+                let len = GetWindowTextLengthW(curr);
+                if len > 0 {
+                    let mut pid = 0;
+                    let _ = GetWindowThreadProcessId(curr, Some(&mut pid));
+                    let matches = pid != 0
+                        && *pid_match.entry(pid).or_insert_with(|| {
+                            crate::volume::process_name(pid).eq_ignore_ascii_case(target_exe)
+                        });
+                    if matches {
                         let mut buf = vec![0u16; len as usize + 1];
                         let copied = GetWindowTextW(curr, &mut buf);
                         if copied > 0 {
@@ -746,9 +776,9 @@ pub fn choose(candidates: &[Candidate], followed: &str, only: &str) -> Option<us
         .or_else(|| find(&|_| true))
 }
 
-pub fn get_media_session(
+fn get_media_session_with_meta(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
-) -> windows::core::Result<Option<GlobalSystemMediaTransportControlsSession>> {
+) -> windows::core::Result<Option<(GlobalSystemMediaTransportControlsSession, String, bool)>> {
     let current = manager
         .GetCurrentSession()
         .ok()
@@ -781,8 +811,20 @@ pub fn get_media_session(
         FOLLOWED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         return Ok(None);
     };
-    *FOLLOWED.lock().unwrap_or_else(|e| e.into_inner()) = candidates[index].app_id.clone();
-    Ok(sessions.into_iter().nth(index))
+    let app_id = candidates[index].app_id.clone();
+    let playing = candidates[index].playing;
+    *FOLLOWED.lock().unwrap_or_else(|e| e.into_inner()) = app_id.clone();
+    Ok(sessions
+        .into_iter()
+        .nth(index)
+        .map(|s| (s, app_id, playing)))
+}
+
+#[allow(dead_code)]
+pub fn get_media_session(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+) -> windows::core::Result<Option<GlobalSystemMediaTransportControlsSession>> {
+    Ok(get_media_session_with_meta(manager)?.map(|(s, _, _)| s))
 }
 
 /// The session currently on screen, for the transport buttons and the scrubber.
@@ -845,10 +887,82 @@ fn cover_only(img: image::DynamicImage) -> image::DynamicImage {
     img.crop_imm(left, top, cw, ch)
 }
 
+#[derive(PartialEq, Eq, Debug)]
+struct MediaDigest {
+    title: String,
+    album: String,
+    artist: String,
+    playing: bool,
+    app: String,
+    lyrics_allowed: bool,
+    duration: i64,
+    pos_tenths: i64,
+}
+
+fn media_digest(m: &Media) -> MediaDigest {
+    MediaDigest {
+        title: m.title.clone(),
+        album: m.album.clone(),
+        artist: m.artist.clone(),
+        playing: m.playing,
+        app: m.app.clone(),
+        lyrics_allowed: m.lyrics_allowed,
+        duration: m.duration,
+        pos_tenths: (m.pos_secs * 10.).round() as i64,
+    }
+}
+
+fn should_send_snapshot(last_sent: &mut Option<MediaDigest>, media: &Media) -> bool {
+    let digest = media_digest(media);
+    if media.artwork.is_some() || last_sent.as_ref() != Some(&digest) {
+        *last_sent = Some(digest);
+        true
+    } else {
+        false
+    }
+}
+
+enum Command {
+    Seek(i64),
+    PlayPause,
+    Next,
+    Prev,
+}
+
+static CMD_TX: Mutex<Option<Sender<Command>>> = Mutex::new(None);
+
+fn run_command(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+    cmd: Command,
+) -> windows::core::Result<()> {
+    if let Some(session) = followed_session(manager)? {
+        match cmd {
+            Command::Seek(seconds) => {
+                session
+                    .TryChangePlaybackPositionAsync(seconds.max(0) * 10_000_000)?
+                    .get()?;
+            }
+            Command::PlayPause => {
+                session.TryTogglePlayPauseAsync()?.get()?;
+            }
+            Command::Next => {
+                session.TrySkipNextAsync()?.get()?;
+            }
+            Command::Prev => {
+                session.TrySkipPreviousAsync()?.get()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn start() -> Receiver<Media> {
     let (tx, rx) = mpsc::channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    *CMD_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd_tx);
     thread::spawn(move || {
         let mut last = String::new();
+        let mut last_sent: Option<MediaDigest> = None;
         let mut sticky_lyrics_key: Option<String> = None;
         let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
         loop {
@@ -868,17 +982,11 @@ pub fn start() -> Receiver<Media> {
                 let Some(manager) = &manager else {
                     return Ok(default_media());
                 };
-                let session = match get_media_session(manager)? {
-                    Some(s) => s,
+                let (session, app_id, playing) = match get_media_session_with_meta(manager)? {
+                    Some(meta) => meta,
                     None => return Ok(default_media()),
                 };
                 let props = session.TryGetMediaPropertiesAsync()?.get()?;
-                let playing = session
-                    .GetPlaybackInfo()
-                    .ok()
-                    .and_then(|info| info.PlaybackStatus().ok())
-                    .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                    .unwrap_or(false);
                 let (pos_secs, duration) = if let Ok(timeline) = session.GetTimelineProperties() {
                     let mut pos = timeline
                         .Position()
@@ -921,12 +1029,7 @@ pub fn start() -> Receiver<Media> {
                     artwork: None,
                     pos_secs,
                     duration,
-                    app: session
-                        .SourceAppUserModelId()
-                        .ok()
-                        .and_then(|id| app_key(&id.to_string()))
-                        .unwrap_or_default()
-                        .to_string(),
+                    app: app_key(&app_id).unwrap_or_default().to_string(),
                     lyrics_allowed: false,
                 };
                 let key = format!("{}\0{}\0{}", media.title, media.album, media.artist);
@@ -987,72 +1090,58 @@ pub fn start() -> Receiver<Media> {
             );
             let is_playing = media.playing;
             last = format!("{}\0{}\0{}", media.title, media.album, media.artist);
-            if tx.send(media).is_err() {
+            if should_send_snapshot(&mut last_sent, &media) && tx.send(media).is_err() {
                 break;
             }
             let sleep_dur = if is_playing {
                 Duration::from_millis(1000)
             } else {
-                Duration::from_millis(1500)
+                Duration::from_millis(2500)
             };
-            thread::sleep(sleep_dur);
+            match cmd_rx.recv_timeout(sleep_dur) {
+                Ok(first_cmd) => {
+                    if let Some(mgr) = &manager {
+                        if run_command(mgr, first_cmd).is_err() {
+                            manager = None;
+                        }
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            if let Some(mgr) = &manager {
+                                if run_command(mgr, next_cmd).is_err() {
+                                    manager = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
     });
     rx
 }
 
+fn send_command(cmd: Command) {
+    if let Some(tx) = CMD_TX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(cmd);
+    }
+}
+
 pub fn seek(seconds: i64) {
-    thread::spawn(move || {
-        let _ = (|| -> windows::core::Result<()> {
-            let manager =
-                GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
-            if let Some(session) = followed_session(&manager)? {
-                session
-                    .TryChangePlaybackPositionAsync(seconds.max(0) * 10_000_000)?
-                    .get()?;
-            }
-            Ok(())
-        })();
-    });
+    send_command(Command::Seek(seconds));
 }
 
 pub fn play_pause() {
-    thread::spawn(move || {
-        let _ = (|| -> windows::core::Result<()> {
-            let manager =
-                GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
-            if let Some(session) = followed_session(&manager)? {
-                session.TryTogglePlayPauseAsync()?.get()?;
-            }
-            Ok(())
-        })();
-    });
+    send_command(Command::PlayPause);
 }
 
 pub fn next() {
-    thread::spawn(move || {
-        let _ = (|| -> windows::core::Result<()> {
-            let manager =
-                GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
-            if let Some(session) = followed_session(&manager)? {
-                session.TrySkipNextAsync()?.get()?;
-            }
-            Ok(())
-        })();
-    });
+    send_command(Command::Next);
 }
 
 pub fn prev() {
-    thread::spawn(move || {
-        let _ = (|| -> windows::core::Result<()> {
-            let manager =
-                GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
-            if let Some(session) = followed_session(&manager)? {
-                session.TrySkipPreviousAsync()?.get()?;
-            }
-            Ok(())
-        })();
-    });
+    send_command(Command::Prev);
 }
 
 #[cfg(test)]
@@ -2198,5 +2287,41 @@ mod leak {
             after_new - before,
             after_reuse - after_new
         );
+    }
+
+    #[test]
+    fn media_snapshot_dedupes_idle_and_unchanged_polls() {
+        let mut last_sent = None;
+        let idle = default_media();
+        assert!(should_send_snapshot(&mut last_sent, &idle));
+        assert!(!should_send_snapshot(&mut last_sent, &idle));
+
+        let mut track = Media {
+            title: "Song".into(),
+            album: "Album".into(),
+            artist: "Artist".into(),
+            playing: false,
+            artwork: Some(vec![0x112233; 4]),
+            pos_secs: 12.0,
+            duration: 200,
+            app: "spotify".into(),
+            lyrics_allowed: true,
+        };
+        assert!(should_send_snapshot(&mut last_sent, &track));
+
+        // Subsequent poll for the same paused track carries artwork: None and must dedupe.
+        track.artwork = None;
+        assert!(!should_send_snapshot(&mut last_sent, &track));
+
+        // Playback toggle, position progress, and lyrics_allowed flips must emit.
+        track.playing = true;
+        assert!(should_send_snapshot(&mut last_sent, &track));
+        assert!(!should_send_snapshot(&mut last_sent, &track));
+
+        track.pos_secs = 13.0;
+        assert!(should_send_snapshot(&mut last_sent, &track));
+
+        track.lyrics_allowed = false;
+        assert!(should_send_snapshot(&mut last_sent, &track));
     }
 }

@@ -157,7 +157,7 @@ impl Settings {
             .unwrap_or_default()
     }
     pub fn save(self) {
-        crate::tasks::write_data("settings.txt", &self.format());
+        crate::tasks::write_data_async("settings.txt", self.format());
     }
 }
 

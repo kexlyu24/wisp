@@ -36,6 +36,100 @@ pub fn write_data(name: &str, contents: &str) {
     }
 }
 
+/// Coalesces a batch of `(filename, contents)` writes so each filename is written once with its
+/// newest contents, preserving the order of last update.
+fn coalesce_write_pairs(batch: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::with_capacity(batch.len());
+    for (name, contents) in batch {
+        if let Some(pos) = out.iter().position(|(n, _)| *n == name) {
+            out.remove(pos);
+        }
+        out.push((name, contents));
+    }
+    out
+}
+
+#[cfg(not(test))]
+mod async_writer {
+    use super::{coalesce_write_pairs, write_data};
+    use std::sync::{mpsc, OnceLock};
+    use std::time::Duration;
+
+    enum Cmd {
+        Write(&'static str, String),
+        Flush(mpsc::Sender<()>),
+    }
+
+    static TX: OnceLock<mpsc::Sender<Cmd>> = OnceLock::new();
+
+    fn sender() -> &'static mpsc::Sender<Cmd> {
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Cmd>();
+            std::thread::Builder::new()
+                .name("wisp-data-writer".into())
+                .spawn(move || {
+                    while let Ok(first) = rx.recv() {
+                        let mut writes = Vec::new();
+                        let mut flushes = Vec::new();
+                        match first {
+                            Cmd::Write(n, c) => writes.push((n, c)),
+                            Cmd::Flush(ack) => flushes.push(ack),
+                        }
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                Cmd::Write(n, c) => writes.push((n, c)),
+                                Cmd::Flush(ack) => flushes.push(ack),
+                            }
+                        }
+                        for (name, contents) in coalesce_write_pairs(writes) {
+                            write_data(name, &contents);
+                        }
+                        for ack in flushes {
+                            let _ = ack.send(());
+                        }
+                    }
+                })
+                .ok();
+            tx
+        })
+    }
+
+    pub(super) fn enqueue(name: &'static str, contents: String) {
+        if sender().send(Cmd::Write(name, contents)).is_err() {
+            crate::diagnostics::error("storage", "Background data writer unavailable");
+        }
+    }
+
+    pub(super) fn flush() {
+        let Some(tx) = TX.get() else { return };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send(Cmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+/// Queues a small app-data file write onto a persistent background thread (coalescing rapid saves
+/// to the same filename) so UI interactions never stall on disk I/O. Synchronous in unit tests.
+pub fn write_data_async(name: &'static str, contents: String) {
+    #[cfg(test)]
+    {
+        write_data(name, &contents);
+    }
+    #[cfg(not(test))]
+    {
+        async_writer::enqueue(name, contents);
+    }
+}
+
+/// Waits briefly for any queued background `write_data_async` saves to reach disk before exit.
+pub fn flush_data_writes() {
+    #[cfg(not(test))]
+    {
+        async_writer::flush();
+    }
+}
+
 /// `todos.txt`: one task per line as `<0|1>\t<text>`.
 fn todos_path() -> Option<PathBuf> {
     data_path("todos.txt")
@@ -71,7 +165,7 @@ pub fn load_todos() -> Vec<Todo> {
 }
 
 pub fn save_todos(items: &[Todo]) {
-    write_data("todos.txt", &format_todos(items));
+    write_data_async("todos.txt", format_todos(items));
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -170,20 +264,59 @@ pub fn load_quick_items() -> Vec<QuickItem> {
 }
 
 pub fn save_quick_items(items: &[QuickItem]) {
-    write_data("quick_access.txt", &format_quick_items(items));
+    write_data_async("quick_access.txt", format_quick_items(items));
+}
+
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if hb.len() < n {
+        return false;
+    }
+    hb.windows(n).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
+fn quick_item_matches(item: &QuickItem, q_lower: &str, ascii: bool) -> bool {
+    if ascii {
+        let nb = q_lower.as_bytes();
+        contains_ascii_icase(&item.name, nb) || contains_ascii_icase(&item.command, nb)
+    } else {
+        item.name.to_lowercase().contains(q_lower) || item.command.to_lowercase().contains(q_lower)
+    }
 }
 
 pub fn filter_quick_items<'a>(items: &'a [QuickItem], query: &str) -> Vec<&'a QuickItem> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return items.iter().collect();
     }
+    let q = trimmed.to_lowercase();
+    let ascii = q.is_ascii();
     items
         .iter()
-        .filter(|item| {
-            item.name.to_lowercase().contains(&q) || item.command.to_lowercase().contains(&q)
-        })
+        .filter(|item| quick_item_matches(item, &q, ascii))
         .collect()
+}
+
+/// Counts how many quick items match `query` without allocating a result `Vec`.
+pub fn filter_quick_items_count(items: &[QuickItem], query: &str) -> usize {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return items.len();
+    }
+    let q = trimmed.to_lowercase();
+    let ascii = q.is_ascii();
+    items
+        .iter()
+        .filter(|item| quick_item_matches(item, &q, ascii))
+        .count()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,7 +464,7 @@ pub fn load_schedules() -> Vec<Schedule> {
 }
 
 pub fn save_schedules(items: &[Schedule]) {
-    write_data("calendar.txt", &format_schedules(items));
+    write_data_async("calendar.txt", format_schedules(items));
 }
 
 pub fn is_leap_year(year: i32) -> bool {
@@ -365,6 +498,42 @@ pub fn first_weekday_of_month(year: i32, month: u32) -> u32 {
     let y = if month < 3 { year - 1 } else { year };
     let dow = (y + y / 4 - y / 100 + y / 400 + t[(month - 1) as usize] + 1) % 7;
     ((dow + 6) % 7) as u32
+}
+
+fn format_ym_prefix(year: i32, month: u32) -> Option<[u8; 8]> {
+    if !(0..=9999).contains(&year) || month > 99 {
+        return None;
+    }
+    let y = year as u32;
+    Some([
+        b'0' + (y / 1000) as u8,
+        b'0' + ((y / 100) % 10) as u8,
+        b'0' + ((y / 10) % 10) as u8,
+        b'0' + (y % 10) as u8,
+        b'-',
+        b'0' + (month / 10) as u8,
+        b'0' + (month % 10) as u8,
+        b'-',
+    ])
+}
+
+fn format_ymd_bytes(year: i32, month: u32, day: u32) -> Option<[u8; 10]> {
+    if day > 99 {
+        return None;
+    }
+    let p = format_ym_prefix(year, month)?;
+    Some([
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        p[5],
+        p[6],
+        p[7],
+        b'0' + (day / 10) as u8,
+        b'0' + (day % 10) as u8,
+    ])
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -434,9 +603,51 @@ impl CalendarState {
         self.schedules.iter().filter(|s| s.date == d).collect()
     }
 
+    /// Allocation-free count of schedules on the currently selected date.
+    pub fn selected_schedule_count(&self) -> usize {
+        if let Some(buf) =
+            format_ymd_bytes(self.selected_year, self.selected_month, self.selected_day)
+        {
+            self.schedules
+                .iter()
+                .filter(|s| s.date.as_bytes() == &buf[..])
+                .count()
+        } else {
+            let d = self.selected_date_str();
+            self.schedules.iter().filter(|s| s.date == d).count()
+        }
+    }
+
+    /// Bitmask of days (`1u32 << day`, for `day` in `1..=31`) in `(year, month)` that have at least
+    /// one schedule, computed in a single allocation-free pass over `self.schedules`.
+    pub fn month_schedule_mask(&self, year: i32, month: u32) -> u32 {
+        let Some(prefix) = format_ym_prefix(year, month) else {
+            return 0;
+        };
+        let mut mask = 0u32;
+        for s in &self.schedules {
+            let b = s.date.as_bytes();
+            if b.len() == 10 && b[..8] == prefix {
+                let (d0, d1) = (b[8], b[9]);
+                if d0.is_ascii_digit() && d1.is_ascii_digit() {
+                    let day = ((d0 - b'0') as u32) * 10 + ((d1 - b'0') as u32);
+                    if (1..=31).contains(&day) {
+                        mask |= 1u32 << day;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    #[allow(dead_code)]
     pub fn month_has_schedule(&self, year: i32, month: u32, day: u32) -> bool {
-        let d = format!("{:04}-{:02}-{:02}", year, month, day);
-        self.schedules.iter().any(|s| s.date == d)
+        if (1..=31).contains(&day) {
+            (self.month_schedule_mask(year, month) & (1u32 << day)) != 0
+        } else {
+            let d = format!("{:04}-{:02}-{:02}", year, month, day);
+            self.schedules.iter().any(|s| s.date == d)
+        }
     }
 
     pub fn add_schedule(
@@ -1039,5 +1250,56 @@ mod tests {
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].name, "code.exe");
         assert_eq!(single[0].command, "code.exe");
+
+        // Zero-alloc count helper matches filter_quick_items().len()
+        assert_eq!(filter_quick_items_count(&defaults, ""), defaults.len());
+        assert_eq!(filter_quick_items_count(&defaults, "   "), defaults.len());
+        assert_eq!(filter_quick_items_count(&defaults, "NOTE"), 1);
+        assert_eq!(filter_quick_items_count(&defaults, "calc"), 1);
+        assert_eq!(filter_quick_items_count(&defaults, "zzz_missing"), 0);
+    }
+
+    #[test]
+    fn test_calendar_count_and_month_mask() {
+        let mut cal = CalendarState::new(2026, 11, 5, vec![]);
+        assert_eq!(cal.selected_schedule_count(), 0);
+        assert_eq!(cal.month_schedule_mask(2026, 11), 0);
+
+        cal.add_schedule("09:00", "", "Standup", "");
+        cal.add_schedule("14:00", "", "Review", "");
+        cal.select_date(2026, 11, 20);
+        cal.add_schedule("", "", "Deadline", "");
+        cal.select_date(2026, 12, 1);
+        cal.add_schedule("10:00", "", "Next Month", "");
+
+        cal.select_date(2026, 11, 5);
+        assert_eq!(cal.selected_schedule_count(), 2);
+        let mask = cal.month_schedule_mask(2026, 11);
+        assert_ne!(mask & (1u32 << 5), 0);
+        assert_ne!(mask & (1u32 << 20), 0);
+        assert_eq!(mask & (1u32 << 1), 0);
+        assert_eq!(mask & (1u32 << 6), 0);
+        assert!(cal.month_has_schedule(2026, 11, 5));
+        assert!(cal.month_has_schedule(2026, 11, 20));
+        assert!(!cal.month_has_schedule(2026, 11, 6));
+    }
+
+    #[test]
+    fn test_coalesce_write_pairs_keeps_newest_per_file() {
+        let batch = vec![
+            ("settings.txt", "v1".to_string()),
+            ("todos.txt", "t1".to_string()),
+            ("settings.txt", "v2".to_string()),
+            ("todos.txt", "t2".to_string()),
+            ("shelf.txt", "s1".to_string()),
+        ];
+        assert_eq!(
+            coalesce_write_pairs(batch),
+            vec![
+                ("settings.txt", "v2".to_string()),
+                ("todos.txt", "t2".to_string()),
+                ("shelf.txt", "s1".to_string()),
+            ]
+        );
     }
 }

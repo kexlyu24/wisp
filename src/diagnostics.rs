@@ -6,8 +6,72 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
-static LOCK: Mutex<()> = Mutex::new(());
+static LOGGER: Mutex<LogState> = Mutex::new(LogState::new());
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+struct LogState {
+    file: Option<fs::File>,
+    size: u64,
+}
+impl LogState {
+    const fn new() -> Self {
+        Self {
+            file: None,
+            size: 0,
+        }
+    }
+    fn write_to(
+        &mut self,
+        root: &Path,
+        record: &str,
+        limit: u64,
+        flush: bool,
+    ) -> std::io::Result<()> {
+        let path = root.join("wisp.log");
+        if self.file.is_none() {
+            fs::create_dir_all(root)?;
+            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.file = Some(file);
+        }
+        if self.size.saturating_add(record.len() as u64) > limit {
+            // Close the active handle before renaming `wisp.log` on Windows.
+            self.file = None;
+            rotate(root, &path)?;
+            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.file = Some(file);
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        if let Err(e) = file.write_all(record.as_bytes()) {
+            self.file = None;
+            return Err(e);
+        }
+        self.size = self.size.saturating_add(record.len() as u64);
+        if flush {
+            let _ = file.flush();
+        }
+        Ok(())
+    }
+}
+fn rotate(root: &Path, path: &Path) -> std::io::Result<()> {
+    let oldest = root.join("wisp.log.3");
+    if oldest.exists() {
+        fs::remove_file(oldest)?;
+    }
+    for n in (1..=2).rev() {
+        let from = root.join(format!("wisp.log.{n}"));
+        if from.exists() {
+            fs::rename(from, root.join(format!("wisp.log.{}", n + 1)))?;
+        }
+    }
+    if path.exists() {
+        fs::rename(path, root.join("wisp.log.1"))?;
+    }
+    Ok(())
+}
 #[repr(C)]
 #[derive(Default)]
 struct Time {
@@ -48,27 +112,9 @@ fn line(level: &str, component: &str, message: &str) -> String {
         clean
     )
 }
+#[cfg(test)]
 fn append(root: &Path, record: &str, limit: u64) -> std::io::Result<()> {
-    fs::create_dir_all(root)?;
-    let path = root.join("wisp.log");
-    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) + record.len() as u64 > limit {
-        let oldest = root.join("wisp.log.3");
-        if oldest.exists() {
-            fs::remove_file(oldest)?;
-        }
-        for n in (1..=2).rev() {
-            let from = root.join(format!("wisp.log.{n}"));
-            if from.exists() {
-                fs::rename(from, root.join(format!("wisp.log.{}", n + 1)))?;
-            }
-        }
-        if path.exists() {
-            fs::rename(&path, root.join("wisp.log.1"))?;
-        }
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(record.as_bytes())?;
-    file.flush()
+    LogState::new().write_to(root, record, limit, true)
 }
 pub fn init() {
     if let Some(root) = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Wisp")) {
@@ -86,8 +132,11 @@ pub fn init() {
 pub fn log(level: &str, component: &str, message: &str) {
     let Some(root) = ROOT.get() else { return };
     // A poisoned/busy logger must never deadlock panic handling or block other workers.
-    let Ok(_guard) = LOCK.try_lock() else { return };
-    let _ = append(root, &line(level, component, message), MAX_BYTES);
+    let Ok(mut state) = LOGGER.try_lock() else {
+        return;
+    };
+    let flush = level == "ERROR" || level == "WARN";
+    let _ = state.write_to(root, &line(level, component, message), MAX_BYTES, flush);
 }
 pub fn read_text(path: impl AsRef<Path>) -> Option<String> {
     match fs::read_to_string(path) {
@@ -171,6 +220,31 @@ mod tests {
         }
         assert!(root.join("wisp.log.3").exists());
         assert!(!root.join("wisp.log.4").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn persistent_logger_reuses_handle_tracks_size_and_rotates() {
+        let root = std::env::temp_dir().join(format!("wisp-log-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut logger = LogState::new();
+        logger.write_to(&root, "12345\n", 14, false).unwrap();
+        assert_eq!(logger.size, 6);
+        assert!(logger.file.is_some());
+        logger.write_to(&root, "67890\n", 14, false).unwrap();
+        assert_eq!(logger.size, 12);
+        // Next write exceeds 14 bytes -> closes handle, rotates wisp.log -> wisp.log.1, opens new.
+        logger.write_to(&root, "abcde\n", 14, true).unwrap();
+        assert_eq!(logger.size, 6);
+        drop(logger);
+        assert_eq!(
+            fs::read_to_string(root.join("wisp.log.1")).unwrap(),
+            "12345\n67890\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("wisp.log")).unwrap(),
+            "abcde\n"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

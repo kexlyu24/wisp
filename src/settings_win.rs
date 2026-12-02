@@ -16,8 +16,7 @@ use crate::{
     Paint, Point, PostMessageW, Rect, RegisterClassExW, ReleaseCapture, SelectObject, SendMessageW,
     SetBkMode, SetCapture, SetForegroundWindow, SetTextColor, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, Size, State, SystemParametersInfoW, TrackMouseEvent, UpdateLayeredWindow,
-    WindowClass, BLUE, GREEN, PACE_MOTION, SECONDARY, SETTING_ROWS, TERTIARY, WHITE,
-    WM_SETTINGS_IMPORT_BG,
+    WindowClass, BLUE, GREEN, SECONDARY, SETTING_ROWS, TERTIARY, WHITE, WM_SETTINGS_IMPORT_BG,
 };
 
 #[repr(C)]
@@ -135,6 +134,8 @@ pub struct SettingsWindow {
     blur_th_t: f64,
     blur_th_v: f64,
     pos: Option<(i32, i32)>,
+    dirty: std::cell::Cell<bool>,
+    notes_cache: std::cell::RefCell<(String, Vec<String>)>,
 }
 
 impl SettingsWindow {
@@ -188,7 +189,17 @@ impl SettingsWindow {
             blur_th_t: 0.,
             blur_th_v: 0.,
             pos: None,
+            dirty: std::cell::Cell::new(false),
+            notes_cache: std::cell::RefCell::new((String::new(), Vec::new())),
         }
+    }
+
+    pub fn request_paint(&self) {
+        self.dirty.set(true);
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.replace(false)
     }
 
     pub fn is_open(&self) -> bool {
@@ -715,7 +726,7 @@ impl SettingsWindow {
         Self::paint(state);
         ShowWindow(win_hwnd, 5);
         SetForegroundWindow(win_hwnd);
-        state.pace.store(PACE_MOTION, Ordering::Relaxed);
+        state.wake_motion();
         if !state.main_hwnd.is_null() {
             InvalidateRect(state.main_hwnd, std::ptr::null(), 0);
         }
@@ -738,7 +749,7 @@ impl SettingsWindow {
             state.settings_win.hide();
         } else {
             state.settings_win.begin_hide();
-            state.pace.store(PACE_MOTION, Ordering::Relaxed);
+            state.wake_motion();
         }
     }
 
@@ -815,7 +826,7 @@ impl SettingsWindow {
     fn hit_context(state: &State) -> HitContext {
         HitContext {
             section: state.settings_win.section,
-            has_custom_image: state.bg_custom_pixels.is_some(),
+            has_custom_image: state.has_custom_image(),
             bg_style: state.settings.bg_style,
             update_action_enabled: state.updater.action_enabled(),
             update_downloading: state.updater.phase == updater::Phase::Downloading,
@@ -853,12 +864,19 @@ impl SettingsWindow {
             }
             h if (HIT_BG_STYLE_BASE..HIT_BG_STYLE_BASE + 5).contains(&h) => {
                 let style = (h - HIT_BG_STYLE_BASE) as u32;
-                if style == 4 && state.bg_custom_pixels.is_none() {
+                if style == 4 && !state.has_custom_image() {
                     if !state.smoke && !main_hwnd.is_null() {
                         PostMessageW(main_hwnd, WM_SETTINGS_IMPORT_BG, 0, 0);
                     }
                 } else {
                     state.settings.bg_style = style;
+                    if style == 4 {
+                        if state.bg_custom_pixels.is_none() && state.bg_custom_exists {
+                            state.reload_custom_bg();
+                        }
+                    } else {
+                        state.unload_custom_bg_cache();
+                    }
                     state.apply_settings();
                     if !state.smoke {
                         state.settings.save();
@@ -871,8 +889,8 @@ impl SettingsWindow {
             h if (HIT_BG_OPACITY_BASE..HIT_BG_OPACITY_BASE + 4).contains(&h) => {
                 let opacities = [70, 80, 90, 100];
                 state.settings.bg_opacity = opacities[(h - HIT_BG_OPACITY_BASE) as usize];
-                if state.bg_custom_pixels.is_some() {
-                    state.reload_custom_bg();
+                if state.has_custom_image() && state.settings.bg_style == 4 {
+                    state.redim_custom_bg();
                 }
                 state.apply_settings();
                 if !state.smoke {
@@ -898,7 +916,7 @@ impl SettingsWindow {
                     1 => 0,
                     _ => 2,
                 };
-                if state.bg_custom_pixels.is_some() {
+                if state.has_custom_image() && state.settings.bg_style == 4 {
                     state.reload_custom_bg();
                 }
                 state.apply_settings();
@@ -938,14 +956,15 @@ impl SettingsWindow {
             }
             _ => {}
         }
-        state.pace.store(PACE_MOTION, Ordering::Relaxed);
+        state.wake_motion();
         if state.settings_win.is_open() && !state.settings_win.hwnd.is_null() {
-            Self::paint(state);
+            state.settings_win.request_paint();
         }
     }
 
     pub unsafe fn paint(state: &State) {
         let sw = &state.settings_win;
+        sw.dirty.set(false);
         if sw.hwnd.is_null() || sw.pixels.is_null() {
             return;
         }
@@ -971,11 +990,13 @@ impl SettingsWindow {
             buf.extend(text.encode_utf16());
             SelectObject(sw.dc, state.fonts[font_idx]);
             SetTextColor(sw.dc, color);
+            let left = px(x);
+            let top = px(y);
             let rect = Rect {
-                left: px(x),
-                top: px(y),
-                right: px(x + w),
-                bottom: px(y + h),
+                left,
+                top,
+                right: left + px(w),
+                bottom: top + px(h),
             };
             let flags = TEXT_DRAW_FLAGS | if center { 1 } else { 0 };
             cached_text_into(
@@ -1421,7 +1442,7 @@ impl SettingsWindow {
                     );
                 }
 
-                let has_img = state.bg_custom_pixels.is_some();
+                let has_img = state.has_custom_image();
                 let layout = appearance_layout(has_img, state.settings.bg_style);
                 r.round(
                     CONTENT_X,
@@ -1669,20 +1690,24 @@ impl SettingsWindow {
                 );
                 let body_y = UPD_CARD_Y + UPD_AUTO_H;
                 let downloading = u.phase == updater::Phase::Downloading;
-                let notes_vec: Vec<String> = if !downloading {
-                    u.release
-                        .as_ref()
-                        .map(|rel| {
-                            update_note_lines(&rel.notes)
+                let notes_len = if !downloading {
+                    if let Some(rel) = u.release.as_ref() {
+                        let mut cache = sw.notes_cache.borrow_mut();
+                        if cache.0 != rel.notes {
+                            cache.0 = rel.notes.clone();
+                            cache.1 = update_note_lines(&rel.notes)
                                 .into_iter()
                                 .take(UPD_NOTE_LINES)
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                                .collect();
+                        }
+                        cache.1.len()
+                    } else {
+                        0
+                    }
                 } else {
-                    Vec::new()
+                    0
                 };
-                let (card1_h, log_card_y) = updates_card_heights(downloading, notes_vec.len());
+                let (card1_h, log_card_y) = updates_card_heights(downloading, notes_len);
 
                 r.round(
                     CONTENT_X,
@@ -1874,7 +1899,7 @@ impl SettingsWindow {
                         UPD_CANCEL_H,
                         true,
                     );
-                } else if !notes_vec.is_empty() {
+                } else if notes_len > 0 {
                     r.round(
                         CONTENT_X + 14.,
                         cy_off(extra_y - 1.),
@@ -1883,7 +1908,8 @@ impl SettingsWindow {
                         0.,
                         cf(ROW_SEP),
                     );
-                    for (i, line) in notes_vec.iter().enumerate() {
+                    let cache = sw.notes_cache.borrow();
+                    for (i, line) in cache.1.iter().enumerate() {
                         draw_c_text(
                             3,
                             line,
@@ -1949,6 +1975,7 @@ impl SettingsWindow {
             1.,
             rgb(42, 42, 46),
         );
+        r.flush();
 
         let open_a = sw.open_t.clamp(0., 1.);
         let slide_px = ((1. - open_a) * 10. * scale).round() as i32;
@@ -2136,19 +2163,19 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if s.settings.bg_blur != next {
                     s.settings.bg_blur = next;
                     s.apply_settings();
+                    s.wake_motion();
                     if !s.main_hwnd.is_null() {
                         InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                     }
-                    SettingsWindow::paint(s);
+                    s.settings_win.request_paint();
                 }
                 return 0;
             }
             let hit = hit_test(SettingsWindow::hit_context(s), x, y);
             if s.settings_win.hover != hit {
                 s.settings_win.hover = hit;
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
-                SettingsWindow::paint(s);
+                s.wake_motion();
+                s.settings_win.request_paint();
             }
             0
         }
@@ -2163,9 +2190,8 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 changed = true;
             }
             if changed {
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
-                SettingsWindow::paint(s);
+                s.wake_motion();
+                s.settings_win.request_paint();
             }
             0
         }
@@ -2187,21 +2213,19 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 SetCapture(hwnd);
                 s.settings.bg_blur = blur_from_x(x);
                 s.apply_settings();
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
                 return 0;
             }
             s.settings_win.pressed = hit;
             if hit != HIT_NONE {
                 SetCapture(hwnd);
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
             }
-            SettingsWindow::paint(s);
+            s.settings_win.request_paint();
             0
         }
         0x0202 => {
@@ -2210,10 +2234,9 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                     s.settings_win.blur_drag = false;
                     s.settings_win.pressed = HIT_NONE;
                     ReleaseCapture();
-                    s.pace
-                        .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                    s.wake_motion();
                     if s.settings_win.is_open() {
-                        SettingsWindow::paint(s);
+                        s.settings_win.request_paint();
                     }
                 }
                 return 0;
@@ -2229,19 +2252,18 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 s.settings_win.pressed = HIT_NONE;
                 s.settings_win.hover = hit;
                 ReleaseCapture();
-                if s.bg_custom_pixels.is_some() {
+                if s.has_custom_image() && s.settings.bg_style == 4 {
                     s.reload_custom_bg();
                 }
                 s.apply_settings();
                 if !s.smoke {
                     s.settings.save();
                 }
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
                 return 0;
             }
             let prev_hover = s.settings_win.hover;
@@ -2251,13 +2273,12 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 ReleaseCapture();
             }
             if pressed != HIT_NONE || prev_hover != hit {
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
             }
             if hit != HIT_NONE && hit == pressed {
                 SettingsWindow::handle_click(s, hit);
             } else if s.settings_win.is_open() {
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
             }
             0
         }
@@ -2267,26 +2288,24 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 s.settings_win.blur_drag = false;
                 s.settings_win.pressed = HIT_NONE;
                 s.settings_win.hover = HIT_NONE;
-                if s.bg_custom_pixels.is_some() {
+                if s.has_custom_image() && s.settings.bg_style == 4 {
                     s.reload_custom_bg();
                 }
                 s.apply_settings();
                 if !s.smoke {
                     s.settings.save();
                 }
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 if !s.main_hwnd.is_null() {
                     InvalidateRect(s.main_hwnd, std::ptr::null(), 0);
                 }
-                SettingsWindow::paint(s);
+                s.settings_win.request_paint();
             } else if s.settings_win.pressed != HIT_NONE || s.settings_win.hover != HIT_NONE {
                 s.settings_win.pressed = HIT_NONE;
                 s.settings_win.hover = HIT_NONE;
-                s.pace
-                    .store(crate::PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+                s.wake_motion();
                 if s.settings_win.is_open() {
-                    SettingsWindow::paint(s);
+                    s.settings_win.request_paint();
                 }
             }
             0

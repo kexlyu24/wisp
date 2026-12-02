@@ -2,6 +2,23 @@
 
 All notable changes to Wisp in this development checkpoint are documented in this file.
 
+## [0.2.4] - 2026-12-02
+
+### Fixed
+- **Notch topmost Z-order on normal desktop** (by `@kexlyu24`, #54): restores explicit `HWND_TOPMOST` with `SWP_NOACTIVATE` during layout on normal desktop (`FullscreenMode::None` without an active modal dialog or tray menu), after startup `ShowWindow`, after returning from Exclusive/Borderless fullscreen or modal dialogs, and after Explorer restarts (`TaskbarCreated`), plus a lightweight 250 ms self-healing watchdog (`State::maintain_topmost`) if Windows strips `WS_EX_TOPMOST` or stacks a normal window over the notch. Borderless fullscreen games and Wisp's own file picker / tray menus continue to use `SWP_NOZORDER` so animations never poke game swapchains or jump over Wisp's dialogs.
+
+### Improved
+- **4-wave performance maintenance — idle pacing, background workers, rendering/HiDPI caches, and I/O** (by `@kexlyu24`, #55):
+  - **Frame pacing & background workers**: drops settled expanded panels, paused music (even with lyrics open), and hidden waveforms to `PACE_IDLE` (10 Hz); caps `PACE_AMBIENT` to ~30 Hz with a `WakeEvent` (<1 ms wake on user input); removes the 3-second working-set purge; deduplicates SMTC snapshots and routes transport commands through `media.rs`'s single worker; fixes Action Center notification waiting (`WaitForMultipleObjects` + 15 s fallback + prepared SQLite `Stmt` + shared `Arc<[u32]>` icons); throttles updater progress events.
+  - **UI-thread responsiveness & startup**: moves minimal-mode `BitBlt` checks (`CoverWorker` + reused `ScreenGrabber` + zero-alloc stack histogram), Windows Volume Mixer COM sessions (`AudioSessionVolumeAdapter` MTA worker + `Spotifast` 1.5–5 s backoff + `AppleMusic` 5 s cooldown), Quick Access icon extraction (`QuickIconCache` STA worker), custom background decode/blur/copy (`CustomBgWorker` + in-RAM opacity re-dimming + cache unloading), initial 30-item notification history loading, and `shelf.txt` loading off the UI thread.
+  - **Rendering pipeline & HiDPI memory**: adds borrowed zero-alloc `TextCache` lookups, persistent `TextScratch` DIB, tight `crop_ink_box` cropping with 4 MB / 512-entry LRU eviction, and stable animation box sizing; removes redundant per-frame `GdiFlush()` and per-primitive `GdipFlush()` calls in favor of a single `Renderer::flush()` per frame; moves frosted-glass capture to a persistent `BackdropWorker` with faster monomorphized blur and pre-upsample tinting; adds 4-slot `ArtCache`, 32-slot ABA-safe `NotifIconCache`, and coalesced `SettingsWindow` repaints.
+  - **I/O, lyrics HTTP & housekeeping**: keeps a persistent `wisp.log` handle with tracked byte count and 1-line browser-drop summaries; bounds WinRT lyrics requests to 8 s with instant `Cancel()` preemption on track changes and pre-LRC candidate filtering; caches tray icon `(light, size)` theme state and decoded PNGs; persists settings/tasks/calendar/quick-access/shelf asynchronously via a coalescing writer (`shelf_dirty` flag, flushed on exit); cleans up stale `updates/` (>24 h), orphaned `web-images/` (>24 h), and expired `#notfound` lyrics off-thread on startup.
+
+### Known limitations
+- Clients running `0.2.2` or `0.2.3` can auto-update directly to `0.2.4` via Settings → Updates (HTTPS + SHA-256). Clients on `0.2.1` or older still need to download the ZIP once to switch to the HTTPS + SHA-256 updater.
+- WhatsApp Web image drops are not supported (blob URLs / virtual-file data).
+- Apple Music's volume adapter only detects the app; it does not change the volume yet.
+
 ## [0.2.3] - 2026-11-30
 
 ### Added

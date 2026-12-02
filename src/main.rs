@@ -239,8 +239,15 @@ extern "system" {
     fn LoadLibraryW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn GetLocalTime(time: *mut Time);
-    fn GetCurrentProcess() -> *mut c_void;
-    fn SetProcessWorkingSetSize(process: *mut c_void, min: usize, max: usize) -> i32;
+    fn CreateEventW(
+        security: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> Handle;
+    fn SetEvent(handle: Handle) -> i32;
+    fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn CloseHandle(handle: Handle) -> i32;
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -616,10 +623,8 @@ unsafe fn diagnose_browser_formats(object: *mut IDataObject) {
             RegisterClipboardFormatW(wide("FileContents").as_ptr()) as u16,
         ),
     ];
-    diagnostics::info(
-        "shelf",
-        "Browser drag image/virtual-file format probe started; availability only",
-    );
+    let mut probed = 0usize;
+    let mut available = Vec::new();
     for (name, id) in formats {
         if id == 0 {
             continue;
@@ -632,6 +637,7 @@ unsafe fn diagnose_browser_formats(object: *mut IDataObject) {
                 &[-1]
             };
             for index in indices {
+                probed += 1;
                 let format = FormatEtc {
                     cf_format: id,
                     _pad: [0; 6],
@@ -640,14 +646,24 @@ unsafe fn diagnose_browser_formats(object: *mut IDataObject) {
                     lindex: *index,
                     tymed,
                 };
-                let hr = query(object.cast(), &format);
-                diagnostics::info("shelf",&format!("Drag format probe; format={name}; medium={medium}; index={index}; available={}; HRESULT=0x{:08X}",hr==0,hr as u32));
+                if query(object.cast(), &format) == 0 {
+                    if *index >= 0 {
+                        available.push(format!("{name}/{medium}[{index}]"));
+                    } else {
+                        available.push(format!("{name}/{medium}"));
+                    }
+                }
             }
         }
     }
+    let summary = if available.is_empty() {
+        "none".to_string()
+    } else {
+        available.join(",")
+    };
     diagnostics::info(
         "shelf",
-        "Browser drag format probe completed; no payload was read",
+        &format!("Browser drag format probe; probed={probed}; available={summary}"),
     );
 }
 unsafe fn extract_browser_image(object: *mut IDataObject) -> Option<String> {
@@ -1064,9 +1080,11 @@ struct State {
     renderer: Option<render::Renderer>,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pace: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    wake: std::sync::Arc<WakeEvent>,
     menu_active: bool,
     pub(crate) modal_dialog_open: bool,
     last_minute: u16,
+    last_caret_phase: i64,
     shelf_items: Vec<ShelfItem>,
     active_tab: usize,
     tab_from: usize,
@@ -1148,6 +1166,7 @@ struct State {
     lyric_follow_t: f64,
     lyric_follow_tv: f64,
     lyric_heights: std::cell::RefCell<Vec<f64>>,
+    lyric_tops: std::cell::RefCell<Vec<f64>>,
     lyric_hits: std::cell::RefCell<Vec<(f64, f64, usize)>>,
     play_pos: f64,
     panel_h: f64,
@@ -1156,6 +1175,8 @@ struct State {
     vol_level: f32,
     vol_muted: bool,
     vol_drag: bool,
+    vol_checked: Option<std::time::Instant>,
+    vol_refreshed: Option<std::time::Instant>,
     clyric_t: f64,
     clyric_tv: f64,
     lyric_w: f64,
@@ -1165,6 +1186,8 @@ struct State {
     last_sample: f64,
     dragging_out: bool,
     shelf_saved: String,
+    shelf_dirty: bool,
+    shelf_load_rx: Option<std::sync::mpsc::Receiver<(Vec<ShelfItem>, String)>>,
     tray: Option<tray::Tray>,
     shelf_scroll: f64,
     shelf_hover: i32,
@@ -1192,6 +1215,8 @@ struct State {
     drag_target: Option<usize>,
     ole_drag_target: Option<usize>,
     notify_rx: Option<std::sync::mpsc::Receiver<notify::Notice>>,
+    notify_history_rx: Option<std::sync::mpsc::Receiver<Vec<notify::Notice>>>,
+    notify_stop: Option<notify::StopHandle>,
     notices: std::collections::VecDeque<notify::Notice>,
     notice: Option<notify::Notice>,
     notice_until: Option<std::time::Instant>,
@@ -1221,11 +1246,19 @@ struct State {
     web_drop_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     web_drop_status: String,
     shelf_alert: Option<String>,
+    quick_icons: QuickIconCache,
+    bg_custom_exists: bool,
+    bg_custom_base: Option<(usize, usize, Vec<u32>)>,
     bg_custom_pixels: Option<(usize, usize, Vec<u32>)>,
-    /// Frosted glass: the blurred, tinted capture of what is behind the panel (DIB-sized, opaque),
-    /// made on a short-lived thread so the ~20 ms capture and blur never stall a frame.
-    backdrop: std::sync::Arc<std::sync::Mutex<Option<Vec<u32>>>>,
+    bg_custom_worker: Option<CustomBgWorker>,
+    bg_custom_gen: u64,
+    /// Frosted glass: the blurred, tinted capture `(bw, bh, pixels)` of what is behind the panel
+    /// (opaque), updated on a persistent worker thread reusing one capture DIB so frames never stall.
+    backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
     backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    backdrop_worker: Option<BackdropWorker>,
+    backdrop_last_h: usize,
     backdrop_at: Option<std::time::Instant>,
     autostart: bool,
     switch_t: [f64; 7],
@@ -1238,9 +1271,12 @@ struct State {
     cover_checked: std::time::Instant,
     cover_switched: std::time::Instant,
     cover_w: f64,
+    cover_worker: Option<CoverWorker>,
+    cover_in_flight: bool,
+    cover_gen: u64,
     fullscreen_mode: FullscreenMode,
     fullscreen_checked: Option<std::time::Instant>,
-    deep_idle_ticks: u32,
+    topmost_blocked_by: Hwnd,
 }
 impl State {
     unsafe fn new(hwnd: Hwnd, smoke: bool, drop_target: *mut DropTarget) -> Self {
@@ -1311,46 +1347,106 @@ impl State {
             (Some(tx), Some(rx))
         };
         let volume = volume::Volume::none();
-        let shelf_items = if smoke { Vec::new() } else { load_shelf() };
-        let shelf_saved = serialize_shelf(&shelf_items);
         let (vol_level, vol_muted) = volume.get().unwrap_or((-1., false));
         let loaded_settings = if smoke {
             settings::Settings::default()
         } else {
             settings::Settings::load()
         };
-        let mut bg_custom_pixels = None;
-        if !smoke {
-            if let Some(bg_path) = tasks::data_path("background.png") {
-                if bg_path.exists() {
-                    if let Some(path_str) = bg_path.to_str() {
-                        let h = (DIB_H * scale).ceil() as usize;
-                        bg_custom_pixels = prepare_custom_bg(
-                            path_str,
-                            stride,
-                            h,
-                            loaded_settings.bg_blur,
-                            loaded_settings.bg_pos,
-                            loaded_settings.bg_opacity,
-                        );
-                    }
+        let bg_custom_exists =
+            !smoke && tasks::data_path("background.png").is_some_and(|bg_path| bg_path.exists());
+        let (notify_rx, notify_history_rx, notify_stop) = if smoke || !loaded_settings.notifications
+        {
+            (None, None, None)
+        } else {
+            let (rx, hist_rx, stop) = notify::start_with_history(30);
+            (Some(rx), Some(hist_rx), Some(stop))
+        };
+        let receiver = if smoke {
+            std::sync::mpsc::channel().1
+        } else {
+            media::start()
+        };
+        let wake = std::sync::Arc::new(WakeEvent::new());
+        let shelf_load_rx = if smoke {
+            None
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake_shelf = wake.clone();
+            std::thread::Builder::new()
+                .name("wisp-shelf-load".into())
+                .spawn(move || {
+                    let items = load_shelf();
+                    let saved = serialize_shelf(&items);
+                    let referenced = collect_shelf_filenames(&items);
+                    let _ = tx.send((items, saved));
+                    wake_shelf.signal();
+                    run_startup_cleanup(&referenced);
+                })
+                .ok();
+            Some(rx)
+        };
+        let cover_worker = if smoke {
+            None
+        } else {
+            Some(CoverWorker::start(wake.clone()))
+        };
+        let quick_icons = if smoke {
+            QuickIconCache::disabled()
+        } else {
+            QuickIconCache::start(wake.clone())
+        };
+        let bg_custom_worker = if smoke {
+            None
+        } else {
+            Some(CustomBgWorker::start(wake.clone()))
+        };
+        let backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>> =
+            Default::default();
+        let backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let backdrop_worker = if smoke {
+            None
+        } else {
+            Some(BackdropWorker::start(
+                backdrop.clone(),
+                backdrop_busy.clone(),
+                backdrop_ready.clone(),
+                wake.clone(),
+            ))
+        };
+        let mut bg_custom_gen = 0u64;
+        if !smoke && bg_custom_exists && loaded_settings.bg_style == 4 {
+            if let (Some(worker), Some(bg_path)) =
+                (&bg_custom_worker, tasks::data_path("background.png"))
+            {
+                if let Some(path_str) = bg_path.to_str() {
+                    bg_custom_gen = 1;
+                    let h = (DIB_H * scale).ceil() as usize;
+                    let _ = worker.tx.send(CustomBgJob {
+                        path: path_str.to_string(),
+                        copy_to: None,
+                        target_w: stride,
+                        target_h: h,
+                        blur: loaded_settings.bg_blur,
+                        pos: loaded_settings.bg_pos,
+                        generation: bg_custom_gen,
+                        set_style_image: false,
+                    });
                 }
             }
         }
-        let (notif_history, max_order) = if smoke {
-            (Vec::new(), 0)
+        let quick_items = if smoke {
+            tasks::default_quick_items()
         } else {
-            notify::load_recent_with_order(30)
+            tasks::load_quick_items()
         };
-        let notify_rx = if smoke {
-            None
-        } else {
-            Some(notify::start(if max_order > 0 {
-                Some(max_order)
-            } else {
-                None
-            }))
-        };
+        if !smoke {
+            let icon_px = (30. * scale).round().max(1.) as usize;
+            for item in quick_items.iter().take(6) {
+                quick_icons.prefetch(&item.command, icon_px);
+            }
+        }
         Self {
             expanded: false,
             progress: 0.,
@@ -1371,7 +1467,7 @@ impl State {
                 artist: "Play music on Spotify".into(),
                 ..Default::default()
             },
-            receiver: media::start(),
+            receiver,
             hover: -1,
             pressed: -1,
             clock: std::time::Instant::now(),
@@ -1387,10 +1483,12 @@ impl State {
             renderer,
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             pace: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PACE_MOTION)),
+            wake,
             menu_active: false,
             modal_dialog_open: false,
             last_minute: now.minute,
-            shelf_items,
+            last_caret_phase: -1,
+            shelf_items: Vec::new(),
             active_tab: 0,
             tab_from: TAB_MUSIC,
             tab_to: TAB_MUSIC,
@@ -1409,11 +1507,7 @@ impl State {
             input_editors: [100, 80, 80, QUICK_CMD_LIMIT].map(todo_input::Editor::with_limit),
             todo_editing: false,
             todo_scroll: 0,
-            quick_items: if smoke {
-                tasks::default_quick_items()
-            } else {
-                tasks::load_quick_items()
-            },
+            quick_items,
             quick_input: String::new(),
             quick_editing: false,
             quick_scroll: 0,
@@ -1484,6 +1578,7 @@ impl State {
             lyric_follow_t: 0.,
             lyric_follow_tv: 0.,
             lyric_heights: std::cell::RefCell::new(Vec::new()),
+            lyric_tops: std::cell::RefCell::new(Vec::new()),
             lyric_hits: std::cell::RefCell::new(Vec::new()),
             play_pos: 0.,
             panel_h: EXP_H,
@@ -1492,6 +1587,8 @@ impl State {
             vol_level,
             vol_muted,
             vol_drag: false,
+            vol_checked: None,
+            vol_refreshed: None,
             clyric_t: 0.,
             clyric_tv: 0.,
             lyric_w: COL_W,
@@ -1500,7 +1597,9 @@ impl State {
             clyric_key: (-2, false),
             last_sample: -1.,
             dragging_out: false,
-            shelf_saved,
+            shelf_saved: String::new(),
+            shelf_dirty: false,
+            shelf_load_rx,
             tray: if smoke {
                 None
             } else {
@@ -1532,13 +1631,15 @@ impl State {
             drag_target: None,
             ole_drag_target: None,
             notify_rx,
+            notify_history_rx,
+            notify_stop,
             notices: std::collections::VecDeque::new(),
             notice: None,
             notice_until: None,
             notice_t: 0.,
             notice_v: 0.,
             notice_hover: false,
-            notif_history,
+            notif_history: Vec::new(),
             notif_scroll: 0,
             notif_scroll_pos: 0.,
             notif_scroll_vel: 0.,
@@ -1564,9 +1665,12 @@ impl State {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            cover_worker,
+            cover_in_flight: false,
+            cover_gen: 0,
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
-            deep_idle_ticks: 0,
+            topmost_blocked_by: null_mut(),
             settings: loaded_settings,
             main_hwnd: hwnd,
             settings_win: settings_win::SettingsWindow::new(),
@@ -1575,9 +1679,17 @@ impl State {
             web_drop_rx: None,
             web_drop_status: String::new(),
             shelf_alert: None,
-            bg_custom_pixels,
-            backdrop: Default::default(),
-            backdrop_busy: Default::default(),
+            quick_icons,
+            bg_custom_exists,
+            bg_custom_base: None,
+            bg_custom_pixels: None,
+            bg_custom_worker,
+            bg_custom_gen,
+            backdrop,
+            backdrop_busy,
+            backdrop_ready,
+            backdrop_worker,
+            backdrop_last_h: 0,
             backdrop_at: None,
         }
     }
@@ -1687,6 +1799,7 @@ impl State {
             return;
         }
         self.fullscreen_mode = next;
+        self.topmost_blocked_by = null_mut();
         match next {
             FullscreenMode::Exclusive => {
                 self.collapse_for_fullscreen();
@@ -1720,6 +1833,7 @@ impl State {
                     self.layout(hwnd);
                     if prev == FullscreenMode::Exclusive {
                         ShowWindow(hwnd, 4);
+                        ensure_topmost(hwnd);
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -1731,10 +1845,31 @@ impl State {
                         self.layout(hwnd);
                         ShowWindow(hwnd, 4);
                     }
+                    restore_topmost(hwnd, self.settings_win.hwnd());
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             }
         }
+    }
+    /// Self-heals topmost Z-order on normal desktop if Windows strips `WS_EX_TOPMOST` or
+    /// stacks a visible non-topmost window above the notch (e.g. after DWM/shell/fullscreen
+    /// transitions). Stops retrying if a higher OS band window cannot be crossed.
+    unsafe fn maintain_topmost(&mut self, hwnd: Hwnd) {
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            self.topmost_blocked_by = null_mut();
+            return;
+        }
+        let lost_flag = (GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TOPMOST) == 0;
+        let blocker = topmost_blocker(hwnd, self.settings_win.hwnd());
+        if !lost_flag && blocker.is_null() {
+            self.topmost_blocked_by = null_mut();
+            return;
+        }
+        if !lost_flag && blocker == self.topmost_blocked_by {
+            return;
+        }
+        restore_topmost(hwnd, self.settings_win.hwnd());
+        self.topmost_blocked_by = topmost_blocker(hwnd, self.settings_win.hwnd());
     }
     /// Polls primary-monitor fullscreen state every 250 ms so Exclusive fullscreen games hide Wisp
     /// completely and Windowed/Borderless fullscreen games keep Wisp visible as a click-through HUD.
@@ -1751,20 +1886,67 @@ impl State {
         self.fullscreen_checked = Some(now);
         let next = detect_fullscreen_mode(hwnd, self.settings_win.hwnd());
         self.apply_fullscreen_mode(hwnd, next);
+        if self.fullscreen_mode == FullscreenMode::None {
+            self.maintain_topmost(hwnd);
+        }
     }
-    /// Checks a few times a second whether the closed notch would cover another window (say, a maximized
-    /// browser's tabs). A change must be seen twice in a row, so windows passing by don't make it flicker.
+    /// Checks a few times a second on a persistent worker thread whether the closed notch would
+    /// cover another window (say, a maximized browser's tabs). A change must be seen twice in a
+    /// row, so windows passing by don't make it flicker.
     unsafe fn update_cover(&mut self, hwnd: Hwnd, now: std::time::Instant) {
         if self.smoke
             || !self.settings.minimal_when_covering
             || self.fullscreen_mode != FullscreenMode::None
         {
             self.covered = false;
+            self.cover_in_flight = false;
+            self.cover_gen = self.cover_gen.wrapping_add(1);
+            if let Some(w) = &self.cover_worker {
+                while w.rx.try_recv().is_ok() {}
+            }
             return;
         }
-        if now.duration_since(self.cover_checked) < std::time::Duration::from_millis(250) {
+        // Apply any completed background observation first (discarding stale generations).
+        let mut completed = None;
+        if let Some(w) = &self.cover_worker {
+            while let Ok(res) = w.rx.try_recv() {
+                if res.generation == self.cover_gen {
+                    self.cover_in_flight = false;
+                    completed = Some(res.covers);
+                }
+            }
+        }
+        if let Some(covers) = completed {
+            if !self.expanded && self.notice.is_none() {
+                let since = now.duration_since(self.cover_switched).as_secs_f64();
+                let next = cover_step(
+                    self.covered,
+                    &mut self.cover_pending,
+                    &mut self.cover_count,
+                    since,
+                    covers,
+                );
+                if next != self.covered {
+                    self.covered = next;
+                    self.cover_switched = now;
+                    if next {
+                        self.cover_w = self.col_base_w();
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+        }
+        if self.expanded || self.notice.is_some() {
             return;
         }
+        if self.cover_in_flight
+            || now.duration_since(self.cover_checked) < std::time::Duration::from_millis(250)
+        {
+            return;
+        }
+        let Some(worker) = &self.cover_worker else {
+            return;
+        };
         self.cover_checked = now;
         // While shrunk, check the widest the notch has been since (lyric lines change its width), so a
         // shorter line can't make the notch pop back out.
@@ -1787,63 +1969,50 @@ impl State {
         // or tab strip is one flat color, while tabs, text or icons reaching the notch are not. While the
         // notch is normal only thin strips just beside it are visible; once it is a sliver, the area under
         // it shows too, so it grows back only when that whole area is clear again.
-        if self.expanded || self.notice.is_some() {
-            return;
+        let (gap, strip, bottom) = (self.px(2.), self.px(14.), footprint.bottom);
+        let mut areas = Vec::with_capacity(5);
+        areas.push(Rect {
+            left: footprint.left - gap - strip,
+            top: 0,
+            right: footprint.left - gap,
+            bottom,
+        });
+        areas.push(Rect {
+            left: footprint.right + gap,
+            top: 0,
+            right: footprint.right + gap + strip,
+            bottom,
+        });
+        if self.covered && self.mini_t > 0.99 {
+            let mini = self.px(MINI_W) / 2 + self.px(8.);
+            areas.push(Rect {
+                left: footprint.left,
+                top: 0,
+                right: screen / 2 - mini,
+                bottom,
+            });
+            areas.push(Rect {
+                left: screen / 2 + mini,
+                top: 0,
+                right: footprint.right,
+                bottom,
+            });
+            areas.push(Rect {
+                left: screen / 2 - mini,
+                top: self.px(MINI_H) + gap,
+                right: screen / 2 + mini,
+                bottom,
+            });
         }
-        let covers = covers_window(hwnd, footprint) && {
-            let (gap, strip, bottom) = (self.px(2.), self.px(14.), footprint.bottom);
-            let mut areas = vec![
-                Rect {
-                    left: footprint.left - gap - strip,
-                    top: 0,
-                    right: footprint.left - gap,
-                    bottom,
-                },
-                Rect {
-                    left: footprint.right + gap,
-                    top: 0,
-                    right: footprint.right + gap + strip,
-                    bottom,
-                },
-            ];
-            if self.covered && self.mini_t > 0.99 {
-                let mini = self.px(MINI_W) / 2 + self.px(8.);
-                areas.push(Rect {
-                    left: footprint.left,
-                    top: 0,
-                    right: screen / 2 - mini,
-                    bottom,
-                });
-                areas.push(Rect {
-                    left: screen / 2 + mini,
-                    top: 0,
-                    right: footprint.right,
-                    bottom,
-                });
-                areas.push(Rect {
-                    left: screen / 2 - mini,
-                    top: self.px(MINI_H) + gap,
-                    right: screen / 2 + mini,
-                    bottom,
-                });
-            }
-            !screen_is_flat(&areas)
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        let job = CoverJob {
+            own: hwnd as usize,
+            footprint,
+            areas,
+            generation: self.cover_gen,
         };
-        let since = now.duration_since(self.cover_switched).as_secs_f64();
-        let next = cover_step(
-            self.covered,
-            &mut self.cover_pending,
-            &mut self.cover_count,
-            since,
-            covers,
-        );
-        if next != self.covered {
-            self.covered = next;
-            self.cover_switched = now;
-            if next {
-                self.cover_w = self.col_base_w();
-            }
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+        if worker.tx.send(job).is_ok() {
+            self.cover_in_flight = true;
         }
     }
     /// Index of the lyric line being sung (or evenly estimated from `play_pos / duration` for plain lyrics), -1 before the first synced line.
@@ -1923,6 +2092,7 @@ impl State {
                 self.lyrics_key.clear();
                 self.snap_lyric_scroll(-1.);
                 self.lyric_heights.borrow_mut().clear();
+                self.lyric_tops.borrow_mut().clear();
                 self.lyric_hits.borrow_mut().clear();
                 self.lyrics = lyrics::Status::Unsupported;
             }
@@ -1933,6 +2103,7 @@ impl State {
                 self.lyrics_key.clear();
                 self.snap_lyric_scroll(-1.);
                 self.lyric_heights.borrow_mut().clear();
+                self.lyric_tops.borrow_mut().clear();
                 self.lyric_hits.borrow_mut().clear();
                 self.lyrics = lyrics::Status::NotFound;
             }
@@ -1945,6 +2116,7 @@ impl State {
         self.lyrics_key = key;
         self.snap_lyric_scroll(-1.);
         self.lyric_heights.borrow_mut().clear();
+        self.lyric_tops.borrow_mut().clear();
         self.lyric_hits.borrow_mut().clear();
         self.lyrics = lyrics::Status::NotFound;
         if let Some(tx) = &self.lyrics_tx {
@@ -2738,7 +2910,7 @@ impl State {
             if y >= list_y {
                 let row = ((y - list_y) / AGENDA_ROW_H).floor() as usize;
                 let idx = self.cal_scroll + row;
-                if row < rows && idx < self.calendar.selected_schedules().len() {
+                if row < rows && idx < self.calendar.selected_schedule_count() {
                     return if x >= AGENDA_X + AGENDA_W - 24. {
                         5300 + idx as i32
                     } else {
@@ -3754,7 +3926,7 @@ impl State {
         let (closed_y, open_y) = (AGENDA_FIELD_Y + AGENDA_FIELD_H + 8., AGENDA_BTN_Y + 34.);
         let list_y = closed_y + (open_y - closed_y) * c;
         let rows = self.agenda_rows().1;
-        let sched_len = self.calendar.selected_schedules().len();
+        let sched_len = self.calendar.selected_schedule_count();
         let max_scroll = sched_len.saturating_sub(rows);
         self.cal_scroll = self.cal_scroll.min(max_scroll);
         m |= spring_to(
@@ -4173,7 +4345,7 @@ impl State {
             m |= self.quick_anim.card_hover.reset();
         } else {
             let filtered_len =
-                tasks::filter_quick_items(&self.quick_items, &self.quick_input).len();
+                tasks::filter_quick_items_count(&self.quick_items, &self.quick_input);
             let scroll_offset_y = self.quick_scroll_pos * QUICK_ROW_STEP;
             let unfiltered = self.quick_input.trim().is_empty();
             let card_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
@@ -4371,7 +4543,7 @@ impl State {
         false
     }
     fn clamp_quick_scroll(&mut self, snap: bool) {
-        let filtered_len = tasks::filter_quick_items(&self.quick_items, &self.quick_input).len();
+        let filtered_len = tasks::filter_quick_items_count(&self.quick_items, &self.quick_input);
         self.quick_scroll = self.quick_scroll.min(quick_max_scroll(filtered_len));
         if snap {
             self.quick_scroll_pos = self.quick_scroll as f64;
@@ -4469,6 +4641,28 @@ impl State {
     }
     /// Pulls new notifications, starts the next one when the notch is free, and retires finished ones.
     unsafe fn update_notices(&mut self, hwnd: Hwnd, now: std::time::Instant) {
+        let hist_event = self.notify_history_rx.as_ref().map(|rx| rx.try_recv());
+        match hist_event {
+            Some(Ok(history)) => {
+                self.notify_history_rx = None;
+                if self.settings.notifications && !history.is_empty() {
+                    self.notif_history.extend(history);
+                    if self.notif_history.len() > 50 {
+                        self.notif_history.truncate(50);
+                    }
+                    if self.fullscreen_mode != FullscreenMode::Exclusive
+                        && self.expanded
+                        && self.active_tab == TAB_NOTIF
+                    {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.notify_history_rx = None;
+            }
+            _ => {}
+        }
         if let Some(rx) = &self.notify_rx {
             let mut received = false;
             for notice in rx.try_iter() {
@@ -4577,28 +4771,54 @@ impl State {
             self.settings.save();
         }
         if !self.settings.notifications {
+            self.notify_stop = None;
+            self.notify_rx = None;
+            self.notify_history_rx = None;
             self.notices.clear();
             self.notice_until = None;
             self.notif_history.clear();
+        } else if !self.smoke && self.notify_rx.is_none() {
+            let (rx, stop) = notify::start(None);
+            self.notify_rx = Some(rx);
+            self.notify_stop = Some(stop);
         }
         if !hwnd.is_null() {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
+    pub(crate) fn has_custom_image(&self) -> bool {
+        self.bg_custom_exists || self.bg_custom_pixels.is_some()
+    }
     pub(crate) unsafe fn apply_imported_custom_bg(&mut self, file_path: &str, main_hwnd: Hwnd) {
         let h = (DIB_H * self.scale).ceil() as usize;
-        if let Some(prepared) = prepare_custom_bg(
+        if let Some(worker) = &self.bg_custom_worker {
+            self.bg_custom_gen = self.bg_custom_gen.wrapping_add(1);
+            let _ = worker.tx.send(CustomBgJob {
+                path: file_path.to_string(),
+                copy_to: tasks::data_path("background.png"),
+                target_w: self.stride,
+                target_h: h,
+                blur: self.settings.bg_blur,
+                pos: self.settings.bg_pos,
+                generation: self.bg_custom_gen,
+                set_style_image: true,
+            });
+            return;
+        }
+        if let Some((w, h, base)) = prepare_custom_bg_base(
             file_path,
             self.stride,
             h,
             self.settings.bg_blur,
             self.settings.bg_pos,
-            self.settings.bg_opacity,
         ) {
             if let Some(dest) = tasks::data_path("background.png") {
                 let _ = std::fs::copy(file_path, dest);
             }
-            self.bg_custom_pixels = Some(prepared);
+            let dimmed = dim_custom_bg(&base, self.settings.bg_opacity);
+            self.bg_custom_exists = true;
+            self.bg_custom_base = Some((w, h, base));
+            self.bg_custom_pixels = Some((w, h, dimmed));
             self.settings.bg_style = 4;
             self.apply_settings();
             if !self.smoke {
@@ -4608,6 +4828,40 @@ impl State {
                 InvalidateRect(main_hwnd, std::ptr::null(), 0);
             }
         }
+    }
+    unsafe fn poll_custom_bg(&mut self, hwnd: Hwnd) -> bool {
+        let mut latest = None;
+        if let Some(worker) = &self.bg_custom_worker {
+            while let Ok(res) = worker.rx.try_recv() {
+                if res.generation == self.bg_custom_gen {
+                    latest = Some(res);
+                }
+            }
+        }
+        let Some(res) = latest else {
+            return false;
+        };
+        let Some((w, h, base)) = res.base else {
+            return false;
+        };
+        if !res.set_style_image && self.settings.bg_style != 4 {
+            return false;
+        }
+        let dimmed = dim_custom_bg(&base, self.settings.bg_opacity);
+        self.bg_custom_base = Some((w, h, base));
+        self.bg_custom_pixels = Some((w, h, dimmed));
+        if res.set_style_image {
+            self.bg_custom_exists = true;
+            self.settings.bg_style = 4;
+            self.apply_settings();
+            if !self.smoke {
+                self.settings.save();
+            }
+        }
+        if self.fullscreen_mode != FullscreenMode::Exclusive && !hwnd.is_null() {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        true
     }
     fn clamp_notif_scroll(&mut self) {
         self.notif_scroll = self
@@ -4699,7 +4953,10 @@ impl State {
         if let Some(dest) = tasks::data_path("background.png") {
             let _ = std::fs::remove_file(dest);
         }
+        self.bg_custom_exists = false;
+        self.bg_custom_base = None;
         self.bg_custom_pixels = None;
+        self.bg_custom_gen = self.bg_custom_gen.wrapping_add(1);
         if self.settings.bg_style == 4 {
             // Back to the default look, pure black.
             self.settings.bg_style = 3;
@@ -4713,8 +4970,8 @@ impl State {
         }
     }
     /// Frosted glass: while the panel shows with a see-through style, capture what is behind it a
-    /// few times a second and blur it. Wisp's own window is not in the capture: a screen BitBlt
-    /// without CAPTUREBLT skips layered windows.
+    /// few times a second on a persistent worker thread (reusing one capture DIB) and blur it.
+    /// Wisp's own window is not in the capture: a screen BitBlt without CAPTUREBLT skips layered windows.
     unsafe fn update_backdrop(&mut self) {
         let style = self.settings.bg_style;
         let wanted = !self.smoke
@@ -4724,20 +4981,35 @@ impl State {
             && self.settings.bg_opacity < 100;
         use std::sync::atomic::Ordering;
         if !wanted {
-            if let Ok(mut b) = self.backdrop.lock() {
-                *b = None;
+            if self.backdrop_last_h != 0 || self.backdrop_at.is_some() {
+                if let Ok(mut b) = self.backdrop.lock() {
+                    *b = None;
+                }
+                self.backdrop_last_h = 0;
+                self.backdrop_at = None;
             }
-            self.backdrop_at = None;
             return;
         }
-        let recent = self
-            .backdrop_at
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+        let Some(worker) = &self.backdrop_worker else {
+            return;
+        };
+        let dib_h = (DIB_H * self.scale).ceil() as usize;
+        let active_h = ((self.panel_h.max(self.page_h(self.active_tab)) * self.scale).ceil()
+            as usize)
+            .clamp(16, dib_h);
+        // Round up to a multiple of 4 for exact quarter-size downsampling, capped at `dib_h`.
+        let h = ((active_h + 3) & !3).min(dib_h);
+        let grew = h > self.backdrop_last_h;
+        let recent = !grew
+            && self
+                .backdrop_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
         if recent || self.backdrop_busy.swap(true, Ordering::AcqRel) {
             return;
         }
         self.backdrop_at = Some(std::time::Instant::now());
-        let (w, h) = (self.stride, (DIB_H * self.scale).ceil() as usize);
+        self.backdrop_last_h = h;
+        let w = self.stride;
         let x0 = (GetSystemMetrics(0) - w as i32) / 2;
         let tint = self
             .renderer
@@ -4746,39 +5018,71 @@ impl State {
             .unwrap_or(rgb(210, 210, 215));
         let (color, blur) = (style_rgb(style, tint), self.settings.bg_blur);
         let alpha = self.settings.bg_opacity.clamp(50, 100) * 255 / 100;
-        let (out, busy) = (self.backdrop.clone(), self.backdrop_busy.clone());
-        std::thread::spawn(move || {
-            let area = Rect {
-                left: x0,
-                top: 0,
-                right: x0 + w as i32,
-                bottom: h as i32,
-            };
-            let shot = unsafe { grab_screen(&area) };
-            if shot.len() == w * h {
-                let glass = frost(&shot, w, h, blur, color, alpha);
-                if let Ok(mut b) = out.lock() {
-                    *b = Some(glass);
-                }
-            }
-            busy.store(false, Ordering::Release);
-        });
+        if worker
+            .tx
+            .send(BackdropJob {
+                x0,
+                w,
+                h,
+                blur,
+                color,
+                alpha,
+            })
+            .is_err()
+        {
+            self.backdrop_busy.store(false, Ordering::Release);
+        }
+    }
+    fn unload_custom_bg_cache(&mut self) {
+        if self.bg_custom_exists {
+            self.bg_custom_base = None;
+            self.bg_custom_pixels = None;
+            self.bg_custom_gen = self.bg_custom_gen.wrapping_add(1);
+        }
+    }
+    fn redim_custom_bg(&mut self) {
+        if let Some((w, h, base)) = &self.bg_custom_base {
+            let dimmed = dim_custom_bg(base, self.settings.bg_opacity);
+            self.bg_custom_pixels = Some((*w, *h, dimmed));
+        } else if self.bg_custom_exists && self.settings.bg_style == 4 {
+            self.reload_custom_bg();
+        }
     }
     fn reload_custom_bg(&mut self) {
-        if let Some(dest) = tasks::data_path("background.png") {
-            if dest.exists() {
-                if let Some(path_str) = dest.to_str() {
-                    let h = (DIB_H * self.scale).ceil() as usize;
-                    self.bg_custom_pixels = prepare_custom_bg(
-                        path_str,
-                        self.stride,
-                        h,
-                        self.settings.bg_blur,
-                        self.settings.bg_pos,
-                        self.settings.bg_opacity,
-                    );
-                }
-            }
+        let Some(dest) = tasks::data_path("background.png") else {
+            return;
+        };
+        if !dest.exists() {
+            return;
+        }
+        let Some(path_str) = dest.to_str() else {
+            return;
+        };
+        let h = (DIB_H * self.scale).ceil() as usize;
+        if let Some(worker) = &self.bg_custom_worker {
+            self.bg_custom_gen = self.bg_custom_gen.wrapping_add(1);
+            let _ = worker.tx.send(CustomBgJob {
+                path: path_str.to_string(),
+                copy_to: None,
+                target_w: self.stride,
+                target_h: h,
+                blur: self.settings.bg_blur,
+                pos: self.settings.bg_pos,
+                generation: self.bg_custom_gen,
+                set_style_image: false,
+            });
+            return;
+        }
+        if let Some((w, h, base)) = prepare_custom_bg_base(
+            path_str,
+            self.stride,
+            h,
+            self.settings.bg_blur,
+            self.settings.bg_pos,
+        ) {
+            let dimmed = dim_custom_bg(&base, self.settings.bg_opacity);
+            self.bg_custom_base = Some((w, h, base));
+            self.bg_custom_pixels = Some((w, h, dimmed));
         }
     }
     /// Settings that take effect outside the drawing code: motion and animations.
@@ -4905,6 +5209,7 @@ impl State {
         if self.shelf_items.len() <= 4 {
             self.shelf_scroll = 0.;
         }
+        self.shelf_dirty = true;
         self.shelf_hover = -1;
         self.shelf_remove_hover = -1;
         self.shelf_anim.card_hover.reset();
@@ -4932,6 +5237,7 @@ impl State {
         } else {
             self.shelf_items[folder_idx].size_str = format!("{} items", remaining);
         }
+        self.shelf_dirty = true;
         self.shelf_hover = -1;
         self.shelf_remove_hover = -1;
         self.shelf_anim.card_hover.reset();
@@ -5021,6 +5327,9 @@ impl State {
             }
         }
         self.ole_drag_target = None;
+        if added {
+            self.shelf_dirty = true;
+        }
         if added || !paths.is_empty() {
             self.active_tab = TAB_SHELF;
             if !self.expanded && self.fullscreen_mode == FullscreenMode::None {
@@ -5036,21 +5345,22 @@ impl State {
             }
         }
     }
+    pub(crate) fn wake_motion(&self) {
+        self.pace
+            .store(PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+        self.wake.signal();
+    }
     unsafe fn layout(&self, hwnd: Hwnd) {
         if self.fullscreen_mode == FullscreenMode::Exclusive {
             return;
         }
         let w = self.px(self.panel_w_now());
         let h = self.px(self.panel_h_now());
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            (GetSystemMetrics(0) - w) / 2,
-            0,
-            w,
-            h,
-            0x10 | 0x04,
+        let (after, flags) = layout_zorder(
+            self.fullscreen_mode,
+            self.modal_dialog_open || self.menu_active,
         );
+        SetWindowPos(hwnd, after, (GetSystemMetrics(0) - w) / 2, 0, w, h, flags);
     }
 }
 impl Drop for State {
@@ -5063,6 +5373,8 @@ impl Drop for State {
         }
         self.running
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.wake.signal();
+        self.notify_stop = None;
         self.renderer.take();
         unsafe {
             for font in self.fonts {
@@ -5459,6 +5771,10 @@ fn blend_color(c1: u32, c2: u32, t: f64) -> u32 {
     rgb(r, g, b)
 }
 fn create_shelf_item(path_str: &str) -> ShelfItem {
+    let meta = std::fs::metadata(path_str).ok();
+    create_shelf_item_from_meta(path_str, meta.as_ref())
+}
+fn create_shelf_item_from_meta(path_str: &str, meta: Option<&std::fs::Metadata>) -> ShelfItem {
     let p = std::path::Path::new(path_str);
     let name = p
         .file_name()
@@ -5470,11 +5786,10 @@ fn create_shelf_item(path_str: &str) -> ShelfItem {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let meta = std::fs::metadata(p);
-    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+    let is_dir = meta.map(|m| m.is_dir()).unwrap_or(false);
     let size_str = if is_dir {
         "Folder".to_string()
-    } else if let Ok(m) = meta {
+    } else if let Some(m) = meta {
         let len = m.len();
         if len < 1024 {
             format!("{} B", len)
@@ -5596,8 +5911,10 @@ fn load_shelf() -> Vec<ShelfItem> {
         .filter_map(|paths| {
             let mut alive: Vec<ShelfItem> = paths
                 .iter()
-                .filter(|p| std::path::Path::new(p).exists())
-                .map(|p| create_shelf_item(p))
+                .filter_map(|p| {
+                    let meta = std::fs::metadata(p).ok()?;
+                    Some(create_shelf_item_from_meta(p, Some(&meta)))
+                })
                 .collect();
             match alive.len() {
                 0 => None,
@@ -5606,6 +5923,109 @@ fn load_shelf() -> Vec<ShelfItem> {
             }
         })
         .collect()
+}
+/// Lowercased basenames of every file currently referenced on the shelf (standalone and in folders).
+fn collect_shelf_filenames(items: &[ShelfItem]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let mut record = |path: &str| {
+        if let Some(name) = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+        {
+            names.insert(name.to_ascii_lowercase());
+        }
+    };
+    for item in items {
+        if item.is_group() {
+            for child in &item.children {
+                record(&child.path);
+            }
+        } else {
+            record(&item.path);
+        }
+    }
+    names
+}
+fn is_entry_stale(
+    meta: &std::fs::Metadata,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|m| now.duration_since(m).ok())
+        .is_some_and(|age| age >= max_age)
+}
+/// Removes leftover staging folders/files in `%APPDATA%\Wisp\updates` older than `max_age`.
+fn prune_stale_updates_dir(
+    dir: &std::path::Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !is_entry_stale(&meta, now, max_age) {
+            continue;
+        }
+        let path = entry.path();
+        let ok = if meta.is_dir() {
+            std::fs::remove_dir_all(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
+}
+/// Removes unreferenced downloaded browser images in `%APPDATA%\Wisp\web-images` older than `max_age`.
+fn prune_orphaned_web_images(
+    dir: &std::path::Path,
+    referenced_names: &std::collections::HashSet<String>,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || !is_entry_stale(&meta, now, max_age) {
+            continue;
+        }
+        let path = entry.path();
+        let kept = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| referenced_names.contains(&n.to_ascii_lowercase()));
+        if !kept && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+/// Best-effort off-thread startup housekeeping: removes expired `#notfound` lyrics markers,
+/// leftover updater staging directories (>24 h), and orphaned browser-drop images (>24 h).
+fn run_startup_cleanup(referenced_shelf_names: &std::collections::HashSet<String>) {
+    const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    lyrics::prune_expired_cache();
+    if let Some(updates_dir) = tasks::data_path("updates") {
+        let _ = prune_stale_updates_dir(&updates_dir, now, STALE_AGE);
+    }
+    if let Some(web_dir) = tasks::data_path("web-images") {
+        let _ = prune_orphaned_web_images(&web_dir, referenced_shelf_names, now, STALE_AGE);
+    }
 }
 fn create_folder_item(children: Vec<ShelfItem>) -> ShelfItem {
     let count = children.len();
@@ -5854,6 +6274,56 @@ fn style_rgb(style: u32, tint: u32) -> (u32, u32, u32) {
         _ => (0, 0, 0),
     }
 }
+struct BackdropJob {
+    x0: i32,
+    w: usize,
+    h: usize,
+    blur: u32,
+    color: (u32, u32, u32),
+    alpha: u32,
+}
+struct BackdropWorker {
+    tx: std::sync::mpsc::Sender<BackdropJob>,
+}
+impl BackdropWorker {
+    fn start(
+        out: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
+        busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        wake: std::sync::Arc<WakeEvent>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<BackdropJob>();
+        std::thread::Builder::new()
+            .name("wisp-backdrop".into())
+            .spawn(move || unsafe {
+                let mut grabber = ScreenGrabber::new();
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let area = Rect {
+                        left: job.x0,
+                        top: 0,
+                        right: job.x0 + job.w as i32,
+                        bottom: job.h as i32,
+                    };
+                    if let Some(shot) = grabber.grab(area) {
+                        if shot.len() == job.w * job.h {
+                            let glass = frost(shot, job.w, job.h, job.blur, job.color, job.alpha);
+                            if let Ok(mut b) = out.lock() {
+                                *b = Some((job.w, job.h, glass));
+                            }
+                            ready.store(true, std::sync::atomic::Ordering::Release);
+                            wake.signal();
+                        }
+                    }
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .ok();
+        Self { tx }
+    }
+}
 /// Frosted glass from a screen capture `src` (w×h): blurred by `blur` px, on a quarter-size copy
 /// that looks the same at ~1/16 the cost, with the style colour laid over at `alpha` (0..=255).
 /// Returns opaque pixels.
@@ -5865,95 +6335,201 @@ fn frost(
     tint: (u32, u32, u32),
     alpha: u32,
 ) -> Vec<u32> {
-    let mix = |c: f32, t: u32| ((c * (255 - alpha) as f32 + (t * alpha) as f32) / 255.) as u32;
-    let compose = |c: [f32; 3]| {
-        0xff00_0000 | mix(c[0], tint.0) << 16 | mix(c[1], tint.1) << 8 | mix(c[2], tint.2)
-    };
-    let channels = |p: u32| {
-        [
-            ((p >> 16) & 255) as f32,
-            ((p >> 8) & 255) as f32,
-            (p & 255) as f32,
-        ]
-    };
+    let alpha = alpha.min(255);
+    if alpha == 255 {
+        return vec![0xff00_0000 | (tint.0 << 16) | (tint.1 << 8) | tint.2; w * h];
+    }
     if blur == 0 || w < 8 || h < 8 {
-        return src.iter().map(|&p| compose(channels(p))).collect();
+        let inv_a = 255 - alpha;
+        let (tr, tg, tb) = (tint.0 * alpha, tint.1 * alpha, tint.2 * alpha);
+        return src
+            .iter()
+            .map(|&p| {
+                let r = (((p >> 16) & 255) * inv_a + tr) / 255;
+                let g = (((p >> 8) & 255) * inv_a + tg) / 255;
+                let b = ((p & 255) * inv_a + tb) / 255;
+                0xff00_0000 | (r << 16) | (g << 8) | b
+            })
+            .collect();
     }
     let (sw, sh) = (w / 4, h / 4);
     let mut small = vec![[0f32; 3]; sw * sh];
     for y in 0..sh {
+        let sy = y * 4;
         for x in 0..sw {
-            let mut acc = [0f32; 3];
+            let sx = x * 4;
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
             for dy in 0..4 {
-                for &p in &src[(y * 4 + dy) * w + x * 4..][..4] {
-                    let c = channels(p);
-                    (0..3).for_each(|i| acc[i] += c[i]);
+                for &p in &src[(sy + dy) * w + sx..][..4] {
+                    r += (p >> 16) & 255;
+                    g += (p >> 8) & 255;
+                    b += p & 255;
                 }
             }
-            small[y * sw + x] = acc.map(|v| v / 16.);
+            small[y * sw + x] = [r as f32 * 0.0625, g as f32 * 0.0625, b as f32 * 0.0625];
         }
     }
-    // Three box passes approximate a gaussian.
+    // Three box passes approximate a gaussian, reusing one scratch line buffer across all passes.
     let r = ((blur as f32 / 4.).round() as usize).max(1);
+    let mut line = vec![[0f32; 3]; sw.max(sh)];
     for _ in 0..3 {
-        box_blur(&mut small, sw, sh, r);
+        box_blur(&mut small, sw, sh, r, &mut line);
     }
-    let mut out = vec![0u32; w * h];
+    // Affine tint commutes with bilinear interpolation, so apply it at 1/16 resolution first.
+    if alpha > 0 {
+        let inv_a = (255 - alpha) as f32 / 255.;
+        let add = [
+            (tint.0 * alpha) as f32 / 255.,
+            (tint.1 * alpha) as f32 / 255.,
+            (tint.2 * alpha) as f32 / 255.,
+        ];
+        for px in &mut small {
+            px[0] = px[0] * inv_a + add[0];
+            px[1] = px[1] * inv_a + add[1];
+            px[2] = px[2] * inv_a + add[2];
+        }
+    }
     let axis = |v: usize, n: usize| {
-        let f = ((v as f32 + 0.5) / 4. - 0.5).clamp(0., (n - 1) as f32);
+        let f = ((v as f32 + 0.5) * 0.25 - 0.5).clamp(0., (n - 1) as f32);
         let i = f as usize;
         (i, (i + 1).min(n - 1), f - i as f32)
     };
+    let x_lut: Vec<(usize, usize, f32)> = (0..w).map(|x| axis(x, sw)).collect();
+    let mut out = vec![0u32; w * h];
     for y in 0..h {
         let (y0, y1, ty) = axis(y, sh);
-        for x in 0..w {
-            let (x0, x1, tx) = axis(x, sw);
-            let (a, b, c, d) = (
-                small[y0 * sw + x0],
-                small[y0 * sw + x1],
-                small[y1 * sw + x0],
-                small[y1 * sw + x1],
-            );
-            let px: [f32; 3] = std::array::from_fn(|i| {
-                let top = a[i] + (b[i] - a[i]) * tx;
-                top + (c[i] + (d[i] - c[i]) * tx - top) * ty
-            });
-            out[y * w + x] = compose(px);
+        let row0 = &small[y0 * sw..y0 * sw + sw];
+        let row1 = &small[y1 * sw..y1 * sw + sw];
+        let dst_row = &mut out[y * w..y * w + w];
+        for (dst, &(x0, x1, tx)) in dst_row.iter_mut().zip(x_lut.iter()) {
+            let (a, b, c, d) = (row0[x0], row0[x1], row1[x0], row1[x1]);
+            let r_top = a[0] + (b[0] - a[0]) * tx;
+            let g_top = a[1] + (b[1] - a[1]) * tx;
+            let b_top = a[2] + (b[2] - a[2]) * tx;
+            let r = ((r_top + (c[0] + (d[0] - c[0]) * tx - r_top) * ty).max(0.) as u32).min(255);
+            let g = ((g_top + (c[1] + (d[1] - c[1]) * tx - g_top) * ty).max(0.) as u32).min(255);
+            let bl = ((b_top + (c[2] + (d[2] - c[2]) * tx - b_top) * ty).max(0.) as u32).min(255);
+            *dst = 0xff00_0000 | (r << 16) | (g << 8) | bl;
         }
     }
     out
 }
 /// One horizontal and one vertical box blur of radius `r`, clamping at the edges.
-fn box_blur(buf: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
-    let pass =
-        |buf: &mut [[f32; 3]], len: usize, lines: usize, at: &dyn Fn(usize, usize) -> usize| {
-            let mut line = vec![[0f32; 3]; len];
-            let n = (2 * r + 1) as f32;
-            for l in 0..lines {
-                (0..len).for_each(|i| line[i] = buf[at(l, i)]);
-                let mut sum = [0f32; 3];
-                for j in 0..=2 * r {
-                    let c = line[j.saturating_sub(r).min(len - 1)];
-                    (0..3).for_each(|k| sum[k] += c[k]);
-                }
-                for i in 0..len {
-                    buf[at(l, i)] = sum.map(|v| v / n);
-                    let add = line[(i + r + 1).min(len - 1)];
-                    let sub = line[i.saturating_sub(r)];
-                    (0..3).for_each(|k| sum[k] += add[k] - sub[k]);
-                }
-            }
-        };
-    pass(buf, w, h, &|l, i| l * w + i);
-    pass(buf, h, w, &|l, i| i * w + l);
+/// Monomorphized loops avoid per-pixel virtual calls and divide-by-radius overhead.
+fn box_blur(buf: &mut [[f32; 3]], w: usize, h: usize, r: usize, line: &mut [[f32; 3]]) {
+    let inv_n = 1. / (2 * r + 1) as f32;
+    // Horizontal pass
+    for y in 0..h {
+        let row_off = y * w;
+        line[..w].copy_from_slice(&buf[row_off..row_off + w]);
+        let mut sum = [0f32; 3];
+        for j in 0..=2 * r {
+            let c = line[j.saturating_sub(r).min(w - 1)];
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+        }
+        for x in 0..w {
+            buf[row_off + x] = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+            let add = line[(x + r + 1).min(w - 1)];
+            let sub = line[x.saturating_sub(r)];
+            sum[0] += add[0] - sub[0];
+            sum[1] += add[1] - sub[1];
+            sum[2] += add[2] - sub[2];
+        }
+    }
+    // Vertical pass
+    for x in 0..w {
+        for y in 0..h {
+            line[y] = buf[y * w + x];
+        }
+        let mut sum = [0f32; 3];
+        for j in 0..=2 * r {
+            let c = line[j.saturating_sub(r).min(h - 1)];
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+        }
+        for y in 0..h {
+            buf[y * w + x] = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+            let add = line[(y + r + 1).min(h - 1)];
+            let sub = line[y.saturating_sub(r)];
+            sum[0] += add[0] - sub[0];
+            sum[1] += add[1] - sub[1];
+            sum[2] += add[2] - sub[2];
+        }
+    }
 }
-fn prepare_custom_bg(
+struct CustomBgJob {
+    path: String,
+    copy_to: Option<std::path::PathBuf>,
+    target_w: usize,
+    target_h: usize,
+    blur: u32,
+    pos: u32,
+    generation: u64,
+    set_style_image: bool,
+}
+struct CustomBgResult {
+    generation: u64,
+    set_style_image: bool,
+    base: Option<(usize, usize, Vec<u32>)>,
+}
+struct CustomBgWorker {
+    tx: std::sync::mpsc::Sender<CustomBgJob>,
+    rx: std::sync::mpsc::Receiver<CustomBgResult>,
+}
+impl CustomBgWorker {
+    fn start(wake: std::sync::Arc<WakeEvent>) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<CustomBgJob>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<CustomBgResult>();
+        std::thread::Builder::new()
+            .name("wisp-custom-bg".into())
+            .spawn(move || {
+                while let Ok(mut job) = job_rx.recv() {
+                    // Coalesce rapid Framing/Blur changes to the newest queued job.
+                    while let Ok(newer) = job_rx.try_recv() {
+                        job = newer;
+                    }
+                    let base = prepare_custom_bg_base(
+                        &job.path,
+                        job.target_w,
+                        job.target_h,
+                        job.blur,
+                        job.pos,
+                    );
+                    if base.is_some() {
+                        if let Some(dest) = &job.copy_to {
+                            let _ = std::fs::copy(&job.path, dest);
+                        }
+                    }
+                    if res_tx
+                        .send(CustomBgResult {
+                            generation: job.generation,
+                            set_style_image: job.set_style_image,
+                            base,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    wake.signal();
+                }
+            })
+            .ok();
+        Self {
+            tx: job_tx,
+            rx: res_rx,
+        }
+    }
+}
+/// Decodes, crops, resizes, blurs, and dark-blends a custom background image at full opacity (100%).
+fn prepare_custom_bg_base(
     path: &str,
     target_w: usize,
     target_h: usize,
     blur_level: u32,
     pos: u32,
-    opacity: u32,
 ) -> Option<(usize, usize, Vec<u32>)> {
     let bytes = std::fs::read(path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?;
@@ -5997,27 +6573,332 @@ fn prepare_custom_bg(
     } else {
         resized.to_rgba8()
     };
-    // Opaque and dimmed by the opacity, so drawing a frame is a plain row copy.
-    let a = opacity.clamp(50, 100) * 255 / 100;
-
     let pixels: Vec<u32> = processed
         .pixels()
         .map(|p| {
             let r = ((p[0] as u32 * 40 + 14 * 60) / 100).min(255);
             let g = ((p[1] as u32 * 40 + 15 * 60) / 100).min(255);
             let b = ((p[2] as u32 * 40 + 18 * 60) / 100).min(255);
-            0xff00_0000 | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255)
+            0xff00_0000 | (r << 16) | (g << 8) | b
         })
         .collect();
     Some((target_w as usize, target_h as usize, pixels))
 }
-/// Rendered text, kept as 8-bit coverage masks. GDI text with SF Pro costs ~100 µs a string, which
-/// dominated every frame; a cached mask blends in a few µs. Keyed by font, flags, box size and text;
-/// entries unused for a few seconds are dropped, so the cache stays small (changing clocks and
-/// timers make a new entry every second).
+/// Scales an un-dimmed custom background base buffer by `opacity` (50–100%) in memory.
+fn dim_custom_bg(base: &[u32], opacity: u32) -> Vec<u32> {
+    let a = opacity.clamp(50, 100) * 255 / 100;
+    if a == 255 {
+        return base.to_vec();
+    }
+    base.iter()
+        .map(|&p| {
+            let r = ((p >> 16) & 255) * a / 255;
+            let g = ((p >> 8) & 255) * a / 255;
+            let b = (p & 255) * a / 255;
+            0xff00_0000 | (r << 16) | (g << 8) | b
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn prepare_custom_bg(
+    path: &str,
+    target_w: usize,
+    target_h: usize,
+    blur_level: u32,
+    pos: u32,
+    opacity: u32,
+) -> Option<(usize, usize, Vec<u32>)> {
+    let (w, h, base) = prepare_custom_bg_base(path, target_w, target_h, blur_level, pos)?;
+    Some((w, h, dim_custom_bg(&base, opacity)))
+}
+/// Rendered text, kept as tight-cropped 8-bit coverage masks. GDI text with SF Pro costs ~100 µs
+/// a string, which dominated every frame; a cached mask blends in a few µs. Keyed by font, flags,
+/// box size and text with zero-allocation borrowed lookup, a persistent scratch DIB, and a byte-
+/// budgeted LRU evictor so HiDPI memory stays compact without cache-clear cliffs.
+const TEXT_CACHE_MAX_ENTRIES: usize = 512;
+const TEXT_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+trait TextKeyLike {
+    fn key_parts(&self) -> (usize, u32, i32, i32, &[u16]);
+}
+impl PartialEq for dyn TextKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+impl Eq for dyn TextKeyLike + '_ {}
+impl std::hash::Hash for dyn TextKeyLike + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+struct TextKey {
+    font: usize,
+    flags: u32,
+    w: i32,
+    h: i32,
+    text: Box<[u16]>,
+}
+impl TextKeyLike for TextKey {
+    fn key_parts(&self) -> (usize, u32, i32, i32, &[u16]) {
+        (self.font, self.flags, self.w, self.h, &self.text)
+    }
+}
+impl PartialEq for TextKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+impl Eq for TextKey {}
+impl std::hash::Hash for TextKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+impl<'a> std::borrow::Borrow<dyn TextKeyLike + 'a> for TextKey {
+    fn borrow(&self) -> &(dyn TextKeyLike + 'a) {
+        self
+    }
+}
+struct TextKeyRef<'a> {
+    font: usize,
+    flags: u32,
+    w: i32,
+    h: i32,
+    text: &'a [u16],
+}
+impl TextKeyLike for TextKeyRef<'_> {
+    fn key_parts(&self) -> (usize, u32, i32, i32, &[u16]) {
+        (self.font, self.flags, self.w, self.h, self.text)
+    }
+}
+struct TextMask {
+    ink_x: i32,
+    ink_y: i32,
+    ink_w: i32,
+    ink_h: i32,
+    bytes: Vec<u8>,
+    used: u32,
+}
+/// Crops a white-on-black GDI DIB region `(0..w, 0..h)` to its tight non-zero ink bounding box.
+fn crop_ink_box(pixels: &[u32], stride: usize, w: i32, h: i32, used: u32) -> TextMask {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, -1i32, -1i32);
+    for y in 0..h {
+        let row = &pixels[y as usize * stride..y as usize * stride + w as usize];
+        for (x, &p) in row.iter().enumerate() {
+            if (p & 0x00ff_ffff) != 0 {
+                let xi = x as i32;
+                min_x = min_x.min(xi);
+                max_x = max_x.max(xi);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if max_x < min_x || max_y < min_y {
+        return TextMask {
+            ink_x: 0,
+            ink_y: 0,
+            ink_w: 0,
+            ink_h: 0,
+            bytes: Vec::new(),
+            used,
+        };
+    }
+    let ink_w = max_x - min_x + 1;
+    let ink_h = max_y - min_y + 1;
+    let mut bytes = Vec::with_capacity((ink_w * ink_h) as usize);
+    for y in min_y..=max_y {
+        let row = &pixels[y as usize * stride..];
+        for x in min_x..=max_x {
+            let p = row[x as usize];
+            bytes.push(((p >> 16) & 255).max((p >> 8) & 255).max(p & 255) as u8);
+        }
+    }
+    TextMask {
+        ink_x: min_x,
+        ink_y: min_y,
+        ink_w,
+        ink_h,
+        bytes,
+        used,
+    }
+}
+/// Persistent scratch DC and 32-bit DIB reused across `TextCache` misses (grows lazily).
+struct TextScratch {
+    dc: Handle,
+    bitmap: Handle,
+    original: Handle,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+impl Default for TextScratch {
+    fn default() -> Self {
+        Self {
+            dc: null_mut(),
+            bitmap: null_mut(),
+            original: null_mut(),
+            bits: null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+}
+impl TextScratch {
+    unsafe fn reset_surface(&mut self) {
+        if !self.dc.is_null() && !self.bitmap.is_null() {
+            SelectObject(self.dc, self.original);
+            DeleteObject(self.bitmap);
+        }
+        self.bitmap = null_mut();
+        self.original = null_mut();
+        self.bits = null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+    unsafe fn ensure(&mut self, w: i32, h: i32) -> bool {
+        if self.dc.is_null() {
+            self.dc = CreateCompatibleDC(null_mut());
+            if self.dc.is_null() {
+                return false;
+            }
+            SetBkMode(self.dc, 1);
+            SetTextColor(self.dc, 0xffffff);
+        }
+        if !self.bitmap.is_null() && !self.bits.is_null() && self.w >= w && self.h >= h {
+            return true;
+        }
+        let next_w = self.w.max(w).max(256);
+        let next_h = self.h.max(h).max(64);
+        self.reset_surface();
+        let info = BitmapInfo {
+            size: 40,
+            width: next_w,
+            height: -next_h,
+            planes: 1,
+            bits: 32,
+            compression: 0,
+            bytes: 0,
+            x: 0,
+            y: 0,
+            used: 0,
+            important: 0,
+        };
+        let mut raw = null_mut();
+        let bitmap = CreateDIBSection(self.dc, &info, 0, &mut raw, null_mut(), 0);
+        if bitmap.is_null() || raw.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            return false;
+        }
+        self.original = SelectObject(self.dc, bitmap);
+        self.bitmap = bitmap;
+        self.bits = raw as *mut u32;
+        self.w = next_w;
+        self.h = next_h;
+        true
+    }
+    /// White-on-black rendering of one text box into the persistent scratch DIB, cropped to ink.
+    unsafe fn render_mask(
+        &mut self,
+        font: Handle,
+        text: &[u16],
+        w: i32,
+        h: i32,
+        flags: u32,
+        used: u32,
+    ) -> TextMask {
+        if !self.ensure(w, h) {
+            return TextMask {
+                ink_x: 0,
+                ink_y: 0,
+                ink_w: 0,
+                ink_h: 0,
+                bytes: Vec::new(),
+                used,
+            };
+        }
+        let stride = self.w as usize;
+        for row in 0..h as usize {
+            std::slice::from_raw_parts_mut(self.bits.add(row * stride), w as usize).fill(0);
+        }
+        let old_font = SelectObject(self.dc, font);
+        IntersectClipRect(self.dc, 0, 0, w, h);
+        let mut box_rect = Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        DrawTextW(
+            self.dc,
+            text.as_ptr(),
+            text.len() as i32,
+            &mut box_rect,
+            flags,
+        );
+        SelectClipRgn(self.dc, null_mut());
+        SelectObject(self.dc, old_font);
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(self.bits as *const u32, stride * h as usize);
+        crop_ink_box(pixels, stride, w, h, used)
+    }
+}
+impl Drop for TextScratch {
+    fn drop(&mut self) {
+        unsafe {
+            self.reset_surface();
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+                self.dc = null_mut();
+            }
+        }
+    }
+}
 #[derive(Default)]
 struct TextCache {
-    masks: std::collections::HashMap<(usize, u32, i32, i32, Vec<u16>), (Vec<u8>, u32)>,
+    masks: std::collections::HashMap<TextKey, TextMask>,
+    total_bytes: usize,
+    scratch: TextScratch,
+}
+impl TextCache {
+    fn evict_if_needed(&mut self, incoming_bytes: usize, ticks: u32) {
+        if self.masks.len() < TEXT_CACHE_MAX_ENTRIES
+            && self.total_bytes + incoming_bytes <= TEXT_CACHE_MAX_BYTES
+        {
+            return;
+        }
+        // Pass 1: drop entries unused for ~300 ticks.
+        self.masks.retain(|_, m| ticks.wrapping_sub(m.used) < 300);
+        self.total_bytes = self.masks.values().map(|m| m.bytes.len()).sum();
+        if self.masks.len() < TEXT_CACHE_MAX_ENTRIES
+            && self.total_bytes + incoming_bytes <= TEXT_CACHE_MAX_BYTES
+        {
+            return;
+        }
+        // Pass 2: evict the older half by recency instead of wiping the entire cache at once.
+        let mut ages: Vec<u32> = self
+            .masks
+            .values()
+            .map(|m| ticks.wrapping_sub(m.used))
+            .collect();
+        if !ages.is_empty() {
+            let mid = ages.len() / 2;
+            let (_, median, _) = ages.select_nth_unstable(mid);
+            let cutoff = *median;
+            self.masks
+                .retain(|_, m| ticks.wrapping_sub(m.used) < cutoff);
+            self.total_bytes = self.masks.values().map(|m| m.bytes.len()).sum();
+        }
+        if self.masks.len() >= TEXT_CACHE_MAX_ENTRIES
+            || self.total_bytes + incoming_bytes > TEXT_CACHE_MAX_BYTES
+        {
+            self.masks.clear();
+            self.total_bytes = 0;
+        }
+    }
 }
 /// Draws `text` like `DrawTextW(dc, text, rect, flags)` with the DC's current font and text color,
 /// honoring the DC's clip box, into an arbitrary premultiplied BGRA surface using a cached grayscale mask.
@@ -6054,31 +6935,79 @@ unsafe fn cached_text_alpha_into(
     if text.is_empty() || w <= 0 || h <= 0 || w > 4096 || h > 2048 || opacity <= 0.001 {
         return;
     }
+    let mut clip = Rect::default();
+    if GetClipBox(dc, &mut clip) <= 1
+        || rect.right <= clip.left
+        || rect.left >= clip.right
+        || rect.bottom <= clip.top
+        || rect.top >= clip.bottom
+    {
+        return;
+    }
     let font = GetCurrentObject(dc, 6);
     let color = GetTextColor(dc);
-    let mut cache = text_cache.borrow_mut();
-    if cache.masks.len() > 192 {
-        cache
-            .masks
-            .retain(|_, (_, used)| ticks.wrapping_sub(*used) < 300);
-        if cache.masks.len() > 384 {
-            cache.masks.clear();
-        }
-    }
-    let key = (font as usize, flags, w, h, text.to_vec());
-    if !cache.masks.contains_key(&key) {
-        let mask = render_mask(font, text, w, h, flags);
-        cache.masks.insert(key.clone(), (mask, ticks));
-    }
-    let Some((mask, used)) = cache.masks.get_mut(&key) else {
-        return;
+    let mut cache_guard = text_cache.borrow_mut();
+    let cache = &mut *cache_guard;
+    let query = TextKeyRef {
+        font: font as usize,
+        flags,
+        w,
+        h,
+        text,
     };
-    *used = ticks;
-    let mut clip = Rect::default();
-    if GetClipBox(dc, &mut clip) == 0 {
+    if let Some(entry) = cache.masks.get_mut(&query as &dyn TextKeyLike) {
+        entry.used = ticks;
+        if entry.ink_w > 0 && entry.ink_h > 0 {
+            let ink_rect = Rect {
+                left: rect.left + entry.ink_x,
+                top: rect.top + entry.ink_y,
+                right: rect.left + entry.ink_x + entry.ink_w,
+                bottom: rect.top + entry.ink_y + entry.ink_h,
+            };
+            blend_mask_alpha_into(
+                pixels,
+                stride,
+                height,
+                &entry.bytes,
+                entry.ink_w,
+                ink_rect,
+                clip,
+                color,
+                opacity,
+            );
+        }
         return;
     }
-    blend_mask_alpha_into(pixels, stride, height, mask, w, rect, clip, color, opacity);
+    let mask = cache.scratch.render_mask(font, text, w, h, flags, ticks);
+    cache.evict_if_needed(mask.bytes.len(), ticks);
+    cache.total_bytes += mask.bytes.len();
+    let key = TextKey {
+        font: font as usize,
+        flags,
+        w,
+        h,
+        text: text.to_vec().into_boxed_slice(),
+    };
+    if mask.ink_w > 0 && mask.ink_h > 0 {
+        let ink_rect = Rect {
+            left: rect.left + mask.ink_x,
+            top: rect.top + mask.ink_y,
+            right: rect.left + mask.ink_x + mask.ink_w,
+            bottom: rect.top + mask.ink_y + mask.ink_h,
+        };
+        blend_mask_alpha_into(
+            pixels,
+            stride,
+            height,
+            &mask.bytes,
+            mask.ink_w,
+            ink_rect,
+            clip,
+            color,
+            opacity,
+        );
+    }
+    cache.masks.insert(key, mask);
 }
 /// Draws `text` like `DrawTextW(dc, text, rect, flags)` with the DC's current font and text color,
 /// honoring the DC's clip box, alpha-blended at `opacity` from a cached grayscale mask.
@@ -6173,51 +7102,6 @@ unsafe fn blend_mask(
         opacity,
     );
 }
-/// White-on-black rendering of one text box; its red channel is the coverage GDI would blend with.
-unsafe fn render_mask(font: Handle, text: &[u16], w: i32, h: i32, flags: u32) -> Vec<u8> {
-    let dc = CreateCompatibleDC(null_mut());
-    let info = BitmapInfo {
-        size: 40,
-        width: w,
-        height: -h,
-        planes: 1,
-        bits: 32,
-        compression: 0,
-        bytes: 0,
-        x: 0,
-        y: 0,
-        used: 0,
-        important: 0,
-    };
-    let mut bits = null_mut();
-    let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
-    if bitmap.is_null() || bits.is_null() {
-        DeleteDC(dc);
-        return vec![0; (w * h) as usize];
-    }
-    let old_bitmap = SelectObject(dc, bitmap);
-    let old_font = SelectObject(dc, font);
-    SetBkMode(dc, 1);
-    SetTextColor(dc, 0xffffff);
-    let mut box_rect = Rect {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut box_rect, flags);
-    GdiFlush();
-    let pixels = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
-    let mask = pixels
-        .iter()
-        .map(|&p| (((p >> 16) & 255).max((p >> 8) & 255).max(p & 255)) as u8)
-        .collect();
-    SelectObject(dc, old_font);
-    SelectObject(dc, old_bitmap);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-    mask
-}
 unsafe fn text_opt(
     dc: Handle,
     s: &State,
@@ -6268,16 +7152,17 @@ unsafe fn text_align_opt(
     let (x, y) = (x + dx + extra_dx, y + dy);
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
+    let left = s.px(x);
+    let top = s.px(y);
     let rect = Rect {
-        left: s.px(x),
-        top: s.px(y),
-        right: s.px(x + w),
-        bottom: s.px(y + h),
+        left,
+        top,
+        right: left + s.px(w),
+        bottom: top + s.px(h),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
     buffer.extend(label.encode_utf16());
-    GdiFlush();
     cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 unsafe fn round_opt(
@@ -6296,7 +7181,6 @@ unsafe fn round_opt(
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    GdiFlush();
     let r_ref = s.renderer.as_ref().unwrap();
     if opacity >= 0.999 {
         r_ref.round(x, y, w, h, r, color);
@@ -6316,7 +7200,6 @@ unsafe fn polygon_opt<const N: usize>(
     }
     let (dx, dy) = s.offset();
     let pts = points.map(|(x, y)| (x + dx + extra_dx, y + dy));
-    GdiFlush();
     let r_ref = s.renderer.as_ref().unwrap();
     if opacity >= 0.999 {
         r_ref.polygon(pts, color);
@@ -6351,7 +7234,6 @@ unsafe fn round_alpha_opt(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     s.renderer
         .as_ref()
         .unwrap()
@@ -6373,7 +7255,6 @@ unsafe fn stroke_round_alpha_opt(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     s.renderer.as_ref().unwrap().stroke_round_alpha(
         x + dx + extra_dx,
         y + dy,
@@ -6413,7 +7294,6 @@ unsafe fn ring_alpha_opt(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     s.renderer.as_ref().unwrap().ring_alpha(
         cx + dx + extra_dx,
         cy + dy,
@@ -6436,7 +7316,6 @@ unsafe fn polygon_alpha_opt<const N: usize>(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     s.renderer.as_ref().unwrap().polygon_alpha(
         points.map(|(x, y)| (x + dx + extra_dx, y + dy)),
         color,
@@ -6602,7 +7481,6 @@ unsafe fn transport_opt(
     let (cx, cy) = (cx + dx + extra_dx, cy + dy);
     let sc = scale.clamp(0.75, 1.25);
     let p = |x: f64, y: f64| (cx + x * sc, cy + y * sc);
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     let poly3 = |pts: [(f64, f64); 3]| {
         if opacity >= 0.999 {
@@ -6653,7 +7531,6 @@ unsafe fn draw_file_icon_opt(
     }
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     let rr = |rx: f64, ry: f64, rw: f64, rh: f64, rad: f64, col: u32| {
         if opacity >= 0.999 {
@@ -6990,7 +7867,6 @@ unsafe fn waveform(s: &State, x: f64, cy: f64, max_h: f64, color: u32, opacity: 
         return;
     }
     let t = s.clock.elapsed().as_secs_f64();
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     for i in 0..4 {
         let k = if s.reduced_motion {
@@ -7261,7 +8137,28 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
             dx,
         )
     };
-    let (lines, is_synced): (Vec<&str>, bool) = match &s.lyrics {
+    enum LyricLines<'a> {
+        Synced(&'a [lyrics::Line]),
+        Plain(&'a [String]),
+    }
+    impl<'a> LyricLines<'a> {
+        fn len(&self) -> usize {
+            match self {
+                Self::Synced(v) => v.len(),
+                Self::Plain(v) => v.len(),
+            }
+        }
+        fn text(&self, i: usize) -> &str {
+            match self {
+                Self::Synced(v) => &v[i].text,
+                Self::Plain(v) => &v[i],
+            }
+        }
+        fn is_synced(&self) -> bool {
+            matches!(self, Self::Synced(_))
+        }
+    }
+    let lines = match &s.lyrics {
         lyrics::Status::Unsupported => return message("Lyrics aren't shown for this site"),
         _ if s.lyrics_key.is_empty() => return message("Play a song on Spotify to see lyrics"),
         lyrics::Status::Loading => return message("Loading lyrics…"),
@@ -7269,49 +8166,54 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         lyrics::Status::Plain(lines) if lines.is_empty() => {
             return message("Lyrics for this song aren't time-synced")
         }
-        lyrics::Status::Plain(lines) => (lines.iter().map(String::as_str).collect(), false),
+        lyrics::Status::Plain(lines) => LyricLines::Plain(lines),
         lyrics::Status::Instrumental => return message("Instrumental"),
         lyrics::Status::NotFound => return message("No lyrics found on LRCLIB · Click to retry"),
         lyrics::Status::Failed => return message("Couldn't reach LRCLIB · Click to retry"),
-        lyrics::Status::Synced(lines) => (lines.iter().map(|l| l.text.as_str()).collect(), true),
+        lyrics::Status::Synced(lines) => LyricLines::Synced(lines),
     };
+    let is_synced = lines.is_synced();
     let n = lines.len();
     let width = MEDIA_R - MEDIA_X;
     {
         let mut heights = s.lyric_heights.borrow_mut();
-        if heights.len() != n {
+        let mut tops = s.lyric_tops.borrow_mut();
+        if heights.len() != n || tops.len() != n {
             heights.clear();
+            tops.clear();
             SelectObject(dc, s.fonts[6]);
-            for line in &lines {
-                if line.is_empty() {
-                    heights.push(22.);
-                    continue;
-                }
-                let wide: Vec<u16> = line.encode_utf16().collect();
-                let mut rect = Rect {
-                    left: 0,
-                    top: 0,
-                    right: s.px(width),
-                    bottom: 0,
+            let mut buf = s.text_buffer.borrow_mut();
+            let mut acc = 0.;
+            for i in 0..n {
+                let line = lines.text(i);
+                tops.push(acc);
+                let h = if line.is_empty() {
+                    22.
+                } else {
+                    buf.clear();
+                    buf.extend(line.encode_utf16());
+                    let mut rect = Rect {
+                        left: 0,
+                        top: 0,
+                        right: s.px(width),
+                        bottom: 0,
+                    };
+                    DrawTextW(
+                        dc,
+                        buf.as_ptr(),
+                        buf.len() as i32,
+                        &mut rect,
+                        0x400 | 0x10 | 0x800,
+                    );
+                    (rect.bottom as f64 / s.scale).max(24.)
                 };
-                DrawTextW(
-                    dc,
-                    wide.as_ptr(),
-                    wide.len() as i32,
-                    &mut rect,
-                    0x400 | 0x10 | 0x800,
-                );
-                heights.push((rect.bottom as f64 / s.scale).max(24.));
+                heights.push(h);
+                acc += h + 12.;
             }
         }
     }
     let heights = s.lyric_heights.borrow();
-    let mut tops = Vec::with_capacity(n);
-    let mut acc = 0.;
-    for h in heights.iter() {
-        tops.push(acc);
-        acc += h + 12.;
-    }
+    let tops = s.lyric_tops.borrow();
     let view_sc = s.lyric_view_scroll;
     let active_sc = s.lyric_scroll;
     let base = view_sc.max(0.);
@@ -7336,7 +8238,9 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
     hits.clear();
     let t = s.clock.elapsed().as_secs_f64();
     let base_alpha = 0.3 + 0.25 * s.lyric_follow_t;
-    for (i, line) in lines.iter().enumerate() {
+    let width_px = s.px(width);
+    for i in 0..n {
+        let line = lines.text(i);
         let y = anchor + tops[i] - off;
         let h = heights[i];
         if y + h < top - 40. || y > bottom + 40. {
@@ -7366,15 +8270,18 @@ unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f64, bottom: 
         } else {
             SelectObject(dc, s.fonts[6]);
             SetTextColor(dc, WHITE);
-            let wide: Vec<u16> = line.encode_utf16().collect();
+            let mut buf = s.text_buffer.borrow_mut();
+            buf.clear();
+            buf.extend(line.encode_utf16());
+            let left = s.px(MEDIA_X + dx);
+            let rect_top = s.px(y + oy);
             let rect = Rect {
-                left: s.px(MEDIA_X + dx),
-                top: s.px(y + oy),
-                right: s.px(MEDIA_R + dx),
-                bottom: s.px(y + h + oy + 4.),
+                left,
+                top: rect_top,
+                right: left + width_px,
+                bottom: rect_top + s.px(h + 4.),
             };
-            GdiFlush();
-            cached_text(dc, s, &wide, rect, 0x10 | 0x800, lo);
+            cached_text(dc, s, &buf, rect, 0x10 | 0x800, lo);
         }
         if is_synced && y + h > top && y < bottom {
             hits.push((y.max(top), (y + h + 6.).min(bottom), i));
@@ -7419,8 +8326,13 @@ unsafe fn draw_calendar_month_grid(
     if o <= 0.005 {
         return;
     }
+    const DAY_LABELS: [&str; 31] = [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+        "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+    ];
     let days = tasks::days_in_month(year, month) as i32;
     let first = tasks::first_weekday_of_month(year, month) as i32;
+    let event_mask = s.calendar.month_schedule_mask(year, month);
     for day in 1..=days {
         let cell = first + day - 1;
         let (c, r) = ((cell % 7) as f64, (cell / 7) as f64);
@@ -7430,7 +8342,7 @@ unsafe fn draw_calendar_month_grid(
         let is_selected = day == s.calendar.selected_day as i32
             && month == s.calendar.selected_month
             && year == s.calendar.selected_year;
-        let has_event = s.calendar.month_has_schedule(year, month, day as u32);
+        let has_event = (event_mask & (1u32 << day as u32)) != 0;
 
         if is_today {
             pill_alpha_opt(s, x + col / 2. - 10., y, 20., 20., RED, o, dx);
@@ -7449,7 +8361,7 @@ unsafe fn draw_calendar_month_grid(
             dc,
             s,
             if is_today || is_selected { 3 } else { 2 },
-            &day.to_string(),
+            DAY_LABELS[(day - 1) as usize],
             text_color,
             x,
             y,
@@ -8265,7 +9177,6 @@ unsafe fn ring_opt(
         return;
     }
     let (dx, dy) = s.offset();
-    GdiFlush();
     let r_ref = s.renderer.as_ref().unwrap();
     if opacity >= 0.999 {
         r_ref.ring(cx + dx + extra_dx, cy + dy, r, w, start, sweep, color);
@@ -8284,7 +9195,9 @@ unsafe fn ring_opt(
 }
 unsafe fn text_width(dc: Handle, s: &State, font: usize, label: &str) -> f64 {
     SelectObject(dc, s.fonts[font]);
-    let wide: Vec<u16> = label.encode_utf16().collect();
+    let mut wide = s.text_buffer.borrow_mut();
+    wide.clear();
+    wide.extend(label.encode_utf16());
     let mut size = Size { x: 0, y: 0 };
     GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size);
     size.x as f64 / s.scale
@@ -8306,16 +9219,16 @@ unsafe fn collapsed_text(
     }
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
+    let left = s.px(x);
     let rect = Rect {
-        left: s.px(x),
+        left,
         top: 0,
-        right: s.px(x + w),
+        right: left + s.px(w),
         bottom: s.px(COL_H),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
     buffer.extend(label.encode_utf16());
-    GdiFlush();
     cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 /// One lyric line centered in the collapsed notch, offset vertically by `dy`; an empty line shows three dots.
@@ -8324,7 +9237,6 @@ unsafe fn collapsed_line(dc: Handle, s: &State, text: &str, x: f64, w: f64, dy: 
         return;
     }
     if text.is_empty() {
-        GdiFlush();
         let r = s.renderer.as_ref().unwrap();
         for k in 0..3 {
             r.round_alpha(
@@ -8341,16 +9253,17 @@ unsafe fn collapsed_line(dc: Handle, s: &State, text: &str, x: f64, w: f64, dy: 
     }
     SelectObject(dc, s.fonts[7]);
     SetTextColor(dc, WHITE);
+    let left = s.px(x);
+    let top = s.px(dy);
     let rect = Rect {
-        left: s.px(x),
-        top: s.px(dy),
-        right: s.px(x + w),
-        bottom: s.px(COL_H + dy),
+        left,
+        top,
+        right: left + s.px(w),
+        bottom: top + s.px(COL_H),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
     buffer.extend(text.encode_utf16());
-    GdiFlush();
     cached_text(dc, s, &buffer, rect, 0x8825, opacity);
 }
 fn mmss(secs: f64) -> String {
@@ -9099,59 +10012,175 @@ unsafe fn load_quick_icon(command: &str, size: usize) -> Vec<u32> {
     }
     vec![]
 }
+enum QuickIconState {
+    Loading,
+    Ready(Option<std::sync::Arc<[u32]>>),
+}
+enum QuickIconLookup {
+    Loading,
+    Ready(Option<std::sync::Arc<[u32]>>),
+}
+struct QuickIconCache {
+    map: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, (usize, QuickIconState)>>,
+    >,
+    tx: Option<std::sync::mpsc::Sender<(String, usize)>>,
+    ready_rx: Option<std::sync::mpsc::Receiver<()>>,
+}
+impl QuickIconCache {
+    fn disabled() -> Self {
+        Self {
+            map: Default::default(),
+            tx: None,
+            ready_rx: None,
+        }
+    }
+    fn start(wake: std::sync::Arc<WakeEvent>) -> Self {
+        let map: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<String, (usize, QuickIconState)>>,
+        > = Default::default();
+        let worker_map = map.clone();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<(String, usize)>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("wisp-quick-icons".into())
+            .spawn(move || unsafe {
+                let ole_ok = OleInitialize(null_mut()) >= 0;
+                while let Ok((command, size)) = req_rx.recv() {
+                    let pixels = load_quick_icon(&command, size);
+                    let ready = if pixels.len() == size * size {
+                        Some(std::sync::Arc::<[u32]>::from(pixels))
+                    } else {
+                        None
+                    };
+                    if let Ok(mut guard) = worker_map.lock() {
+                        if let Some(entry) = guard.get_mut(&command) {
+                            if entry.0 == size {
+                                entry.1 = QuickIconState::Ready(ready);
+                            }
+                        }
+                    }
+                    if ready_tx.send(()).is_err() {
+                        break;
+                    }
+                    wake.signal();
+                }
+                if ole_ok {
+                    OleUninitialize();
+                }
+            })
+            .ok();
+        Self {
+            map,
+            tx: Some(req_tx),
+            ready_rx: Some(ready_rx),
+        }
+    }
+    fn prefetch(&self, command: &str, size: usize) {
+        let _ = self.get_or_request(command, size);
+    }
+    fn get_or_request(&self, command: &str, size: usize) -> QuickIconLookup {
+        let Ok(mut guard) = self.map.lock() else {
+            return QuickIconLookup::Ready(None);
+        };
+        if let Some((cached_size, state)) = guard.get(command) {
+            if *cached_size == size {
+                return match state {
+                    QuickIconState::Loading => QuickIconLookup::Loading,
+                    QuickIconState::Ready(px) => QuickIconLookup::Ready(px.clone()),
+                };
+            }
+        }
+        let Some(tx) = &self.tx else {
+            return QuickIconLookup::Ready(None);
+        };
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        let owned = command.to_string();
+        guard.insert(owned.clone(), (size, QuickIconState::Loading));
+        let _ = tx.send((owned, size));
+        QuickIconLookup::Loading
+    }
+    fn poll_ready(&self) -> bool {
+        let Some(rx) = &self.ready_rx else {
+            return false;
+        };
+        let mut any = false;
+        while rx.try_recv().is_ok() {
+            any = true;
+        }
+        any
+    }
+}
 unsafe fn draw_quick_icon(s: &State, command: &str, x: f64, y: f64, opacity: f64, extra_dx: f64) {
     let opacity = opacity.clamp(0., 1.);
     if opacity <= 0. {
         return;
     }
-    thread_local! {
-        static CACHE: std::cell::RefCell<std::collections::HashMap<(String, usize), Vec<u32>>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
-    }
     let size = (30. * s.scale).round().max(1.) as usize;
+    let pixels = match s.quick_icons.get_or_request(command, size) {
+        QuickIconLookup::Ready(Some(px)) => px,
+        QuickIconLookup::Ready(None) => return,
+        QuickIconLookup::Loading => {
+            round_opt(
+                s,
+                x,
+                y,
+                30.,
+                30.,
+                7.,
+                rgb(42, 42, 46),
+                opacity * 0.7,
+                extra_dx,
+            );
+            return;
+        }
+    };
+    if pixels.len() != size * size {
+        return;
+    }
     let (ox, oy) = s.offset();
     let left = ((x + ox + extra_dx) * s.scale).round() as i32;
     let top = ((y + oy) * s.scale).round() as i32;
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let key = (command.to_string(), size);
-        if !cache.contains_key(&key) {
-            if cache.len() >= 256 {
-                cache.clear();
-            }
-            cache.insert(key.clone(), load_quick_icon(command, size));
+    let op = (opacity * 255.).round() as u32;
+    if op == 0 {
+        return;
+    }
+    let max_y = (DIB_H * s.scale).ceil() as i32;
+    for dy in 0..size {
+        let py = top + dy as i32;
+        if py < 0 || py >= max_y {
+            continue;
         }
-        let pixels = &cache[&key];
-        if pixels.len() != size * size {
-            return;
-        }
-        let max_y = (DIB_H * s.scale).ceil() as i32;
-        for dy in 0..size {
-            let py = top + dy as i32;
-            if py < 0 || py >= max_y {
+        let row_dst = s.pixels.add(py as usize * s.stride);
+        let row_src = dy * size;
+        for dx in 0..size {
+            let px = left + dx as i32;
+            if px < 0 || px as usize >= s.stride {
                 continue;
             }
-            for dx in 0..size {
-                let px = left + dx as i32;
-                if px < 0 || px as usize >= s.stride {
-                    continue;
-                }
-                let src = pixels[dy * size + dx];
-                let a = src >> 24;
-                if a == 0 {
-                    continue;
-                }
-                let alpha = (a as f64 * opacity) as u32;
-                let dst = s.pixels.add(py as usize * s.stride + px as usize);
-                let d = *dst;
-                let mix = |shift: u32| -> u32 {
-                    let v = ((src >> shift) & 255) as f64 * opacity;
-                    ((v as u32) + (((d >> shift) & 255) * (255 - alpha) + 127) / 255).min(255)
-                };
-                *dst = 0xff000000 | mix(16) << 16 | mix(8) << 8 | mix(0);
+            let src = pixels[row_src + dx];
+            let a = src >> 24;
+            if a == 0 {
+                continue;
             }
+            let alpha = (a * op + 127) / 255;
+            if alpha == 0 {
+                continue;
+            }
+            let inv = 255 - alpha;
+            let dst = row_dst.add(px as usize);
+            let d = *dst;
+            let sr = (((src >> 16) & 255) * op + 127) / 255;
+            let sg = (((src >> 8) & 255) * op + 127) / 255;
+            let sb = ((src & 255) * op + 127) / 255;
+            let r = (sr + (((d >> 16) & 255) * inv + 127) / 255).min(255);
+            let g = (sg + (((d >> 8) & 255) * inv + 127) / 255).min(255);
+            let b = (sb + ((d & 255) * inv + 127) / 255).min(255);
+            *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
         }
-    });
+    }
 }
 /// Non-overlapping fade and subtle vertical slide for the Quick Access grid <-> "+ Add" composer transition.
 /// Returns `(grid_opacity, grid_dy, form_opacity, form_dy)` for `t` in `0.0..=1.0`.
@@ -9786,10 +10815,10 @@ unsafe fn draw_notif_card_content(
     };
 
     let mut drawn = false;
-    if let Some(pixels) = notice.icon.as_deref() {
+    if let Some(pixels) = notice.icon.as_ref() {
         if let Some(r) = s.renderer.as_ref() {
             let (ox, oy) = s.offset();
-            drawn = r.draw_icon_slice(
+            drawn = r.draw_icon_arc(
                 pixels,
                 icon_x + ox + extra_dx,
                 icon_y + oy,
@@ -10339,7 +11368,6 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let mut r = Rect::default();
     GetClientRect(hwnd, &mut r);
     let dc = s.dc;
-    GdiFlush();
     let tint = s
         .renderer
         .as_ref()
@@ -10358,33 +11386,39 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     };
     let solid = dim(0xff00_0000 | (bg_r << 16) | (bg_g << 8) | bg_b);
     let (width, height) = (r.right as usize, r.bottom as usize);
-    let backdrop = s.backdrop.lock().ok();
-    let source = if bg_style == 4 {
-        s.bg_custom_pixels.as_ref().map(|(w, h, v)| (*w, *h, v))
-    } else {
-        let dib_h = (DIB_H * s.scale).ceil() as usize;
-        backdrop
-            .as_ref()
-            .and_then(|b| b.as_ref())
-            .map(|v| (s.stride, dib_h, v))
+    let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
+        // Both are captured for the centred DIB width; the window is centred too.
+        let ox = (bw - width) / 2;
+        for y in 0..height {
+            let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
+            let start = y.min(bh - 1) * bw + ox;
+            row.copy_from_slice(&src[start..start + width]);
+            if k < 256 {
+                row.iter_mut().for_each(|px| *px = dim(*px));
+            }
+        }
     };
-    match source {
-        Some((bw, bh, src)) if bw >= width && bh > 0 => {
-            // Both are captured for the full, centred DIB; the window is centred too.
-            let ox = (bw - width) / 2;
-            for y in 0..height {
-                let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
-                let start = y.min(bh - 1) * bw + ox;
-                row.copy_from_slice(&src[start..start + width]);
-                if k < 256 {
-                    row.iter_mut().for_each(|px| *px = dim(*px));
+    let mut copied_bg = false;
+    if bg_style == 4 {
+        if let Some((bw, bh, src)) = s.bg_custom_pixels.as_ref() {
+            if *bw >= width && *bh > 0 {
+                copy_bg_rows(*bw, *bh, src);
+                copied_bg = true;
+            }
+        }
+    } else if bg_style <= 2 && s.settings.bg_opacity < 100 {
+        if let Ok(guard) = s.backdrop.lock() {
+            if let Some((bw, bh, src)) = guard.as_ref() {
+                if *bw >= width && *bh > 0 {
+                    copy_bg_rows(*bw, *bh, src);
+                    copied_bg = true;
                 }
             }
         }
-        _ => {
-            for y in 0..height {
-                std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(solid);
-            }
+    }
+    if !copied_bg {
+        for y in 0..height {
+            std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(solid);
         }
     }
     SetBkMode(dc, 1);
@@ -10680,7 +11714,6 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         );
         let ring_o = timer_o * (1. - play_t);
         if ring_o > 0.001 {
-            GdiFlush();
             let r = s.renderer.as_ref().unwrap();
             r.ring_alpha(24., COL_H / 2., 8., 2.2, 0., 360., color, 0.3 * ring_o);
             let f = s.pomo.fraction(now);
@@ -10698,7 +11731,9 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     if s.expanded {
         shelf_alert_view(dc, s);
     }
-    GdiFlush();
+    if let Some(ren) = s.renderer.as_ref() {
+        ren.flush();
+    }
     let width = r.right as usize;
     let height = r.bottom as usize;
     // The bottom corners open up as the notch grows, like the hardware notch flowing into a panel.
@@ -10785,7 +11820,6 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
     } else {
         10.
     };
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     if !r.icon(16., icon_y, NOTICE_ICON, radius, o) {
         if o >= 0.999 {
@@ -10885,16 +11919,20 @@ unsafe fn line_text(
     }
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
+    let left = s.px(x);
+    let top = s.px(y);
     let rect = Rect {
-        left: s.px(x),
-        top: s.px(y),
-        right: s.px(x + w),
-        bottom: s.px(y + h),
+        left,
+        top,
+        right: left + s.px(w),
+        bottom: top + s.px(h),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
-    buffer.extend(label.chars().take(400).collect::<String>().encode_utf16());
-    GdiFlush();
+    let mut tmp = [0u16; 2];
+    for ch in label.chars().take(400) {
+        buffer.extend_from_slice(ch.encode_utf16(&mut tmp));
+    }
     cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
@@ -10911,23 +11949,24 @@ unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
         (now.hour + 11) % 12 + 1
     };
     let time = format!("{}:{:02}", hour, now.minute);
+    // Keep a fixed centered box width so expand/collapse width animations hit TextCache 100%.
+    let clock_w = 96.;
+    let left = s.px((s.panel_w_now() - clock_w) * 0.5);
     let rect = Rect {
-        left: 0,
+        left,
         top: 0,
-        right: s.px(s.panel_w_now()),
+        right: left + s.px(clock_w),
         bottom: s.px(COL_H),
     };
     let mut buffer = s.text_buffer.borrow_mut();
     buffer.clear();
     buffer.extend(time.encode_utf16());
-    GdiFlush();
     cached_text(dc, s, &buffer, rect, 0x8825, opacity);
 }
 unsafe fn artwork(s: &State, x: f64, y: f64, size: f64, radius: f64, opacity: f64) {
     if opacity <= 0.001 {
         return;
     }
-    GdiFlush();
     let r = s.renderer.as_ref().unwrap();
     if !r.artwork(x, y, size, radius, opacity) {
         if opacity >= 0.999 {
@@ -11149,6 +12188,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
             if let Some(path) = picked {
                 s.apply_imported_custom_bg(&path, hwnd);
             }
+            if s.fullscreen_mode == FullscreenMode::None {
+                ensure_topmost(hwnd);
+            }
             if s.settings_win.is_open() {
                 settings_win::SettingsWindow::paint(s);
             }
@@ -11173,6 +12215,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 SetForegroundWindow(hwnd);
                 SetFocus(hwnd);
+            }
+            if s.fullscreen_mode == FullscreenMode::None {
+                ensure_topmost(hwnd);
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
@@ -11203,8 +12248,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
         }
         // Input (keyboard, mouse, mouse leave, OLE drag) wakes the frame thread from its idle pace at once.
         if (0x100..=0x20e).contains(&msg) || msg == 0x2a3 || (0x8004..=0x8007).contains(&msg) {
-            s.pace
-                .store(PACE_MOTION, std::sync::atomic::Ordering::Relaxed);
+            s.wake_motion();
         }
         match msg {
             0x0021 => return 3,
@@ -11258,27 +12302,90 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.expanded = true;
                     s.layout(hwnd);
                 }
-                let updater_changed = s.updater.poll();
-                if updater_changed && s.fullscreen_mode != FullscreenMode::Exclusive {
+                let custom_bg_changed = s.poll_custom_bg(hwnd);
+                if s.quick_icons.poll_ready()
+                    && s.fullscreen_mode != FullscreenMode::Exclusive
+                    && s.expanded
+                    && s.active_tab == TAB_QUICK
+                {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+                let shelf_event = s.shelf_load_rx.as_ref().map(|rx| rx.try_recv());
+                match shelf_event {
+                    Some(Ok((loaded, saved))) => {
+                        s.shelf_load_rx = None;
+                        if s.shelf_items.is_empty() {
+                            s.shelf_items = loaded;
+                            s.shelf_saved = saved;
+                        } else {
+                            // User dropped items before startup load completed: keep both and
+                            // leave `shelf_saved` at disk state so auto-save persists the merge.
+                            s.shelf_saved = saved;
+                            s.shelf_dirty = true;
+                            let mut existing_paths = std::collections::HashSet::new();
+                            for item in &s.shelf_items {
+                                if item.is_group() {
+                                    for c in &item.children {
+                                        existing_paths.insert(c.path.clone());
+                                    }
+                                } else {
+                                    existing_paths.insert(item.path.clone());
+                                }
+                            }
+                            for item in loaded {
+                                let dup = if item.is_group() {
+                                    item.children
+                                        .iter()
+                                        .all(|c| existing_paths.contains(&c.path))
+                                } else {
+                                    existing_paths.contains(&item.path)
+                                };
+                                if !dup {
+                                    s.shelf_items.push(item);
+                                }
+                            }
+                        }
+                        if s.fullscreen_mode != FullscreenMode::Exclusive
+                            && s.expanded
+                            && s.active_tab == TAB_SHELF
+                        {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                    Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                        s.shelf_load_rx = None;
+                    }
+                    _ => {}
+                }
+                let updater_changed = s.updater.poll();
                 s.ticks += 1;
                 while let Ok(mut media) = s.receiver.try_recv() {
                     if !s.smoke {
                         let new_track =
                             media.title != s.media.title || media.artist != s.media.artist;
+                        let artwork_changed;
                         if media.title == s.media.title
                             && media.artist == s.media.artist
                             && media.album == s.media.album
                             && media.artwork.is_none()
                         {
                             media.artwork = s.media.artwork.take();
+                            artwork_changed = false;
                         } else {
                             s.renderer
                                 .as_mut()
                                 .unwrap()
                                 .set_artwork(media.artwork.as_deref());
+                            artwork_changed = true;
                         }
+                        let visual_changed = artwork_changed
+                            || new_track
+                            || media.album != s.media.album
+                            || media.playing != s.media.playing
+                            || media.app != s.media.app
+                            || media.lyrics_allowed != s.media.lyrics_allowed
+                            || media.duration != s.media.duration
+                            || (media.pos_secs - s.media.pos_secs).abs() > 0.05;
                         s.media = media;
                         // Ease toward each fresh sample instead of jumping, unless it is a new track or a seek.
                         // Some players repeat a stale position while playing; those repeats are ignored so
@@ -11296,7 +12403,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             }
                         }
                         s.request_lyrics();
-                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                        if visual_changed && s.fullscreen_mode != FullscreenMode::Exclusive {
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                         }
                     }
@@ -11311,36 +12418,51 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.lyrics = reply.status;
                         s.reset_lyric_manual();
                         s.lyric_heights.borrow_mut().clear();
+                        s.lyric_tops.borrow_mut().clear();
                         if s.fullscreen_mode != FullscreenMode::Exclusive {
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                         }
                     }
                 }
-                if !s.smoke
-                    && s.expanded
-                    && s.active_tab == TAB_MUSIC
-                    && !s.vol_drag
-                    && s.ticks % 20 == 0
-                {
-                    // The player's audio session appears once it starts playing, so look again every ~2 s or immediately when missing.
-                    if s.ticks % 120 == 0
-                        || s.volume.app() != s.media.app
-                        || (s.volume.is_supported() && s.vol_level < 0. && !s.media.app.is_empty())
-                    {
-                        let app = s.media.app.clone();
-                        s.volume.refresh(&app);
-                    }
-                    let (level, muted) = s.volume.get().unwrap_or((-1., false));
-                    if level != s.vol_level || muted != s.vol_muted {
-                        s.vol_level = level;
-                        s.vol_muted = muted;
-                        if s.fullscreen_mode != FullscreenMode::Exclusive {
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                if !s.smoke && s.expanded && s.active_tab == TAB_MUSIC && !s.vol_drag {
+                    let check_due = s.vol_checked.map_or(true, |t| {
+                        now.duration_since(t) >= std::time::Duration::from_millis(350)
+                    });
+                    if check_due {
+                        s.vol_checked = Some(now);
+                        // Re-check audio sessions every ~2 s (or immediately on player change),
+                        // independent of monitor refresh rate.
+                        let refresh_due = s.vol_refreshed.map_or(true, |t| {
+                            now.duration_since(t) >= std::time::Duration::from_secs(2)
+                        });
+                        let app_changed = !s.volume.app().eq_ignore_ascii_case(&s.media.app);
+                        if app_changed
+                            || refresh_due
+                            || (s.volume.is_supported()
+                                && s.vol_level < 0.
+                                && !s.media.app.is_empty()
+                                && s.vol_refreshed.map_or(true, |t| {
+                                    now.duration_since(t) >= std::time::Duration::from_secs(1)
+                                }))
+                        {
+                            s.vol_refreshed = Some(now);
+                            let app = s.media.app.clone();
+                            s.volume.refresh(&app);
+                        }
+                        let (level, muted) = s.volume.get().unwrap_or((-1., false));
+                        if level != s.vol_level || muted != s.vol_muted {
+                            s.vol_level = level;
+                            s.vol_muted = muted;
+                            if s.fullscreen_mode != FullscreenMode::Exclusive {
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
                         }
                     }
                 } else if (!s.expanded || s.active_tab != TAB_MUSIC) && !s.volume.app().is_empty() {
                     s.volume.disconnect();
                     s.vol_level = -1.;
+                    s.vol_checked = None;
+                    s.vol_refreshed = None;
                 }
                 if s.collapsed_lyrics_active() {
                     let key = (s.lyric_target() as i64, s.timer_t > 0.5);
@@ -11363,10 +12485,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         s.lyric_w_target = (2. * side + text_w).clamp(COL_W, MAX_LYRIC_W);
                     }
                 }
-                if !s.smoke && s.ticks % 30 == 0 {
+                if !s.smoke && s.shelf_dirty && s.shelf_load_rx.is_none() {
+                    s.shelf_dirty = false;
                     let data = serialize_shelf(&s.shelf_items);
                     if data != s.shelf_saved {
-                        tasks::write_data("shelf.txt", &data);
+                        tasks::write_data_async("shelf.txt", data.clone());
                         s.shelf_saved = data;
                     }
                 }
@@ -11414,15 +12537,25 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
-                if (s.todo_editing || s.cal_editing || s.quick_editing || s.quick_add_mode)
-                    && s.ticks % 15 == 0
-                    && s.fullscreen_mode != FullscreenMode::Exclusive
-                {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                let editing_any =
+                    s.todo_editing || s.cal_editing || s.quick_editing || s.quick_add_mode;
+                if editing_any {
+                    let phase = (now.duration_since(s.clock).as_millis() / 500) as i64;
+                    if phase != s.last_caret_phase {
+                        s.last_caret_phase = phase;
+                        if s.fullscreen_mode != FullscreenMode::Exclusive {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                } else {
+                    s.last_caret_phase = -1;
                 }
                 s.update_notices(hwnd, now);
                 s.update_cover(hwnd, now);
                 s.update_backdrop();
+                let backdrop_changed = s
+                    .backdrop_ready
+                    .swap(false, std::sync::atomic::Ordering::AcqRel);
                 let prev_p = s.progress;
                 let prev_w = s.panel_w;
                 let prev_play = s.play_progress;
@@ -11434,9 +12567,13 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let prev_mini = s.mini_t;
                 let prev_tab = s.tab_t;
                 let prev_lt = s.lyrics_t;
+                let prev_ls = s.lyric_scroll;
+                let prev_lvs = s.lyric_view_scroll;
+                let prev_lft = s.lyric_follow_t;
                 let was_settings_visible = s.settings_win.is_visible();
                 let animating = s.advance(dt);
                 let settings_sw_moving = s.settings_win_moving;
+                let settings_dirty = s.settings_win.take_dirty();
                 let resized = s.progress != prev_p
                     || s.panel_w != prev_w
                     || s.play_progress != prev_play
@@ -11446,22 +12583,29 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.clyric_t != prev_ct
                     || s.notice_t != prev_nt
                     || s.mini_t != prev_mini;
-                if animating && s.fullscreen_mode != FullscreenMode::Exclusive {
-                    if resized {
+                if (animating || backdrop_changed) && s.fullscreen_mode != FullscreenMode::Exclusive
+                {
+                    if animating && resized {
                         s.layout(hwnd);
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 if (s.settings_win.is_visible() || was_settings_visible)
-                    && (settings_sw_moving || updater_changed)
+                    && (settings_sw_moving
+                        || settings_dirty
+                        || updater_changed
+                        || custom_bg_changed)
                     && s.settings_win.is_visible()
                 {
                     settings_win::SettingsWindow::paint(s);
                 }
                 // How fast the frame thread runs next (see the thread in main): vsync-locked while the notch
-                // itself moves, a cheaper timer at the display rate while only the waveform or a lyric line
-                // moves (or the panel is open), and ~10 ticks a second when nothing does.
+                // or lyrics/UI springs move, ~30 Hz while a visible waveform or download bar updates,
+                // and 10 Hz (woken immediately on input via `WakeEvent`) when visually steady.
                 let exclusive_hidden = s.fullscreen_mode == FullscreenMode::Exclusive;
+                let lyrics_moving = s.lyric_scroll != prev_ls
+                    || s.lyric_view_scroll != prev_lvs
+                    || s.lyric_follow_t != prev_lft;
                 let motion = if exclusive_hidden {
                     settings_sw_moving
                 } else {
@@ -11470,6 +12614,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || settings_sw_moving
                         || s.header_hover_moving
                         || s.ui_animating
+                        || lyrics_moving
                         || s.tab_t != prev_tab
                         || s.lyrics_t != prev_lt
                         || s.is_dragging
@@ -11477,18 +12622,20 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.quick_drag.is_some_and(|d| d.active)
                         || s.quick_settling.is_some()
                 };
+                let visual_ambient = ambient_visual_active(
+                    s.expanded,
+                    s.active_tab,
+                    s.media.playing,
+                    s.reduced_motion,
+                    s.collapsed_fade(),
+                    s.timer_t,
+                );
+                let downloading_visible =
+                    s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading;
                 let ambient = if exclusive_hidden {
-                    s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading
+                    downloading_visible
                 } else {
-                    animating
-                        || s.expanded
-                        || s.media.playing
-                        || s.notice.is_some()
-                        || !s.notices.is_empty()
-                        || s.alert_until.is_some()
-                        || s.lyric_manual_until.is_some()
-                        || (s.settings_win.is_open()
-                            && s.updater.phase == updater::Phase::Downloading)
+                    animating || visual_ambient || downloading_visible
                 };
                 let pace_target = if motion {
                     PACE_MOTION
@@ -11499,16 +12646,6 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 };
                 s.pace
                     .store(pace_target, std::sync::atomic::Ordering::Relaxed);
-                if pace_target == PACE_IDLE {
-                    s.deep_idle_ticks = s.deep_idle_ticks.saturating_add(1);
-                    if s.deep_idle_ticks == 30 {
-                        unsafe {
-                            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-                        }
-                    }
-                } else {
-                    s.deep_idle_ticks = 0;
-                }
                 if !s.usable() {
                     s.hover = -1;
                     s.pressed = -1;
@@ -11526,21 +12663,20 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.is_dragging = false;
                     ReleaseCapture();
                 }
-                let mut now_time = Time::default();
-                GetLocalTime(&mut now_time);
-                let minute_changed = now_time.minute != s.last_minute;
-                if minute_changed {
-                    s.last_minute = now_time.minute;
-                }
+                let minute_changed = if !s.expanded && !s.media.playing {
+                    let mut now_time = Time::default();
+                    GetLocalTime(&mut now_time);
+                    if now_time.minute != s.last_minute {
+                        s.last_minute = now_time.minute;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 if s.fullscreen_mode != FullscreenMode::Exclusive
-                    && ((!s.expanded
-                        && (s.media.playing || s.play_progress > 0.)
-                        && !s.reduced_motion)
-                        || (s.expanded
-                            && s.active_tab == TAB_MUSIC
-                            && (s.media.playing || s.lyrics_on)
-                            && !s.reduced_motion)
-                        || (!s.expanded && !s.media.playing && minute_changed))
+                    && (visual_ambient || (!s.expanded && !s.media.playing && minute_changed))
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -12255,6 +13391,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                                     return 0;
                                 }
                                 s.shelf_items.clear();
+                                s.shelf_dirty = true;
                                 s.active_folder = None;
                                 s.shelf_scroll = 0.;
                                 s.shelf_hover = -1;
@@ -12377,6 +13514,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         }
                         if let Some(idx) = removed_idx {
                             s.shelf_items.remove(idx);
+                            s.shelf_dirty = true;
                             if s.shelf_items.len() <= 4 {
                                 s.shelf_scroll = 0.;
                             }
@@ -12507,12 +13645,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 if msg == 0x020a
                     && s.usable()
                     && s.active_tab == TAB_CAL
-                    && s.calendar.selected_schedules().len() > cal_rows
+                    && s.calendar.selected_schedule_count() > cal_rows
                 {
                     let max_scroll = s
                         .calendar
-                        .selected_schedules()
-                        .len()
+                        .selected_schedule_count()
                         .saturating_sub(cal_rows);
                     s.cal_scroll = if delta < 0. {
                         (s.cal_scroll + 1).min(max_scroll)
@@ -12597,7 +13734,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     && y >= 80.
                 {
                     let filtered_len =
-                        tasks::filter_quick_items(&s.quick_items, &s.quick_input).len();
+                        tasks::filter_quick_items_count(&s.quick_items, &s.quick_input);
                     let max_scroll = quick_max_scroll(filtered_len);
                     if max_scroll > 0 {
                         s.quick_scroll = if delta < 0. {
@@ -13007,6 +14144,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 if let Some(tray) = &s.tray {
                     tray.add();
                 }
+                if s.fullscreen_mode == FullscreenMode::None {
+                    restore_topmost(hwnd, s.settings_win.hwnd());
+                }
                 return 0;
             }
             0x7e | 0x2e0 => {
@@ -13016,6 +14156,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 return 0;
             }
             2 => {
+                if !s.smoke && s.shelf_dirty && s.shelf_load_rx.is_none() {
+                    s.shelf_dirty = false;
+                    let data = serialize_shelf(&s.shelf_items);
+                    if data != s.shelf_saved {
+                        tasks::write_data_async("shelf.txt", data.clone());
+                        s.shelf_saved = data;
+                    }
+                }
                 s.settings_win.destroy();
                 s.tray = None;
                 RevokeDragDrop(hwnd);
@@ -13031,7 +14179,68 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
 /// Frame-thread pace, chosen by the UI thread at the end of each tick.
 const PACE_IDLE: u8 = 0;
 const PACE_AMBIENT: u8 = 1;
-pub(crate) const PACE_MOTION: u8 = 2;
+const PACE_MOTION: u8 = 2;
+/// Ambient animation cadence (~30 Hz) for steady waveform / scrubber / download bar updates.
+const AMBIENT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// True when a continuous ambient visual (playing waveform or Music scrubber) is currently visible
+/// and needs steady `PACE_AMBIENT` repaints even after all springs have settled.
+fn ambient_visual_active(
+    expanded: bool,
+    active_tab: usize,
+    media_playing: bool,
+    reduced_motion: bool,
+    collapsed_fade: f64,
+    timer_t: f64,
+) -> bool {
+    if !media_playing || reduced_motion {
+        return false;
+    }
+    if expanded {
+        active_tab == TAB_MUSIC
+    } else {
+        collapsed_fade > 0.001 && timer_t < 0.999
+    }
+}
+
+/// Auto-reset Win32 event used to wake the frame thread immediately on UI input without locks.
+struct WakeEvent(Handle);
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+impl WakeEvent {
+    unsafe fn new() -> Self {
+        Self(CreateEventW(null_mut(), 0, 0, std::ptr::null()))
+    }
+    #[cfg(test)]
+    fn null() -> Self {
+        Self(null_mut())
+    }
+    fn signal(&self) {
+        if !self.0.is_null() {
+            unsafe {
+                SetEvent(self.0);
+            }
+        }
+    }
+    fn wait(&self, ms: u32) {
+        if !self.0.is_null() {
+            unsafe {
+                WaitForSingleObject(self.0, ms);
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        }
+    }
+}
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
 #[link(name = "user32")]
 extern "system" {
     fn GetDC(hwnd: Hwnd) -> Handle;
@@ -13072,18 +14281,47 @@ struct ForegroundInfo {
     style: u32,
     ex_style: u32,
 }
+const HWND_TOPMOST: isize = -1;
+const HWND_NOTOPMOST: isize = -2;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+
+fn layout_zorder(mode: FullscreenMode, modal_or_menu: bool) -> (Hwnd, u32) {
+    if mode == FullscreenMode::None && !modal_or_menu {
+        (HWND_TOPMOST as Hwnd, SWP_NOACTIVATE)
+    } else {
+        (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+    }
+}
+
 fn is_desktop_or_shell_class(class: &str) -> bool {
     matches!(
         class,
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
     )
 }
+fn is_topmost_ignored_class(class: &str) -> bool {
+    is_desktop_or_shell_class(class)
+        || matches!(
+            class,
+            "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "ForegroundStaging"
+                | "MultitaskingViewFrame"
+                | "TaskListThumbnailWnd"
+                | "Shell_InputSwitchTopLevelWindow"
+        )
+}
 fn classify_fullscreen_mode(info: &ForegroundInfo) -> FullscreenMode {
     const QUNS_BUSY: u32 = 2;
     const QUNS_RUNNING_D3D_FULL_SCREEN: u32 = 3;
     const QUNS_PRESENTATION_MODE: u32 = 4;
     const WS_CAPTION: u32 = 0x00C0_0000;
-    const WS_EX_TOPMOST: u32 = 0x0000_0008;
 
     if info.is_own || info.is_desktop_or_shell || !info.visible_and_unminimized {
         return FullscreenMode::None;
@@ -13187,11 +14425,90 @@ unsafe fn detect_fullscreen_mode(own: Hwnd, settings_hwnd: Hwnd) -> FullscreenMo
 }
 unsafe fn set_click_through(hwnd: Hwnd, enable: bool) {
     let ex = GetWindowLongPtrW(hwnd, -20) as u32;
-    let next = if enable { ex | 0x20 } else { ex & !0x20 };
+    let next = if enable {
+        ex | WS_EX_TRANSPARENT
+    } else {
+        ex & !WS_EX_TRANSPARENT
+    };
     if next != ex {
         SetWindowLongPtrW(hwnd, -20, next as isize);
-        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, 0x0037);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
+}
+/// Places `hwnd` in the `HWND_TOPMOST` Z-order band without moving, resizing, or stealing focus.
+unsafe fn ensure_topmost(hwnd: Hwnd) {
+    if !hwnd.is_null() {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST as Hwnd,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+/// Returns the first visible non-topmost desktop window currently stacked above `hwnd`
+/// (`GW_HWNDPREV`), or null if none is found.
+unsafe fn topmost_blocker(hwnd: Hwnd, settings_hwnd: Hwnd) -> Hwnd {
+    if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+        return null_mut();
+    }
+    let mut w = GetWindow(hwnd, 3);
+    while !w.is_null() {
+        if w != settings_hwnd
+            && IsWindowVisible(w) != 0
+            && IsIconic(w) == 0
+            && (GetWindowLongPtrW(w, -20) as u32 & (WS_EX_TOPMOST | WS_EX_TRANSPARENT)) == 0
+            && !cloaked(w)
+        {
+            let mut r = Rect::default();
+            GetWindowRect(w, &mut r);
+            if r.right > r.left && r.bottom > r.top {
+                let mut name = [0u16; 64];
+                let len = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+                let class = String::from_utf16_lossy(&name[..len]);
+                if !is_topmost_ignored_class(&class) {
+                    return w;
+                }
+            }
+        }
+        w = GetWindow(w, 3);
+    }
+    null_mut()
+}
+/// Re-asserts `HWND_TOPMOST` without stealing focus. If a visible non-topmost window remains
+/// above `hwnd` after a plain `HWND_TOPMOST` call (Windows 11 DWM Z-order desync), cycles
+/// `HWND_NOTOPMOST` -> `HWND_TOPMOST` synchronously to force a Z-order refresh.
+unsafe fn restore_topmost(hwnd: Hwnd, settings_hwnd: Hwnd) {
+    if hwnd.is_null() {
+        return;
+    }
+    ensure_topmost(hwnd);
+    if !topmost_blocker(hwnd, settings_hwnd).is_null() {
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST as Hwnd,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        ensure_topmost(hwnd);
+    }
+}
+fn eq_wide_ascii(wide: &[u16], ascii: &[u8]) -> bool {
+    wide.len() == ascii.len() && wide.iter().zip(ascii.iter()).all(|(&w, &a)| w == a as u16)
 }
 /// True when the topmost real window under `footprint` (screen pixels) is an app window rather than
 /// the desktop: something would sit behind the closed notch. Click-through overlays are ignored.
@@ -13202,7 +14519,6 @@ unsafe fn covers_window(own: Hwnd, footprint: Rect) -> bool {
             && IsWindowVisible(w) != 0
             && IsIconic(w) == 0
             && GetWindowLongPtrW(w, -20) as u32 & 0x20 == 0
-            && !cloaked(w)
         {
             let mut r = Rect::default();
             GetWindowRect(w, &mut r);
@@ -13212,11 +14528,12 @@ unsafe fn covers_window(own: Hwnd, footprint: Rect) -> bool {
                 && r.right > footprint.left
                 && r.top < footprint.bottom
                 && r.bottom > footprint.top
+                && !cloaked(w)
             {
                 let mut name = [0u16; 64];
                 let len = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
-                let class = String::from_utf16_lossy(&name[..len]);
-                return class != "Progman" && class != "WorkerW";
+                let class = &name[..len];
+                return !eq_wide_ascii(class, b"Progman") && !eq_wide_ascii(class, b"WorkerW");
             }
         }
         w = GetWindow(w, 2);
@@ -13237,61 +14554,198 @@ extern "system" {
         rop: u32,
     ) -> i32;
 }
-/// Screen pixels of `a` (BGRX rows). Wisp's own window isn't included: a BitBlt without CAPTUREBLT
-/// skips layered windows.
-unsafe fn grab_screen(a: &Rect) -> Vec<u32> {
-    let (w, h) = (a.right - a.left, a.bottom - a.top);
-    if w <= 0 || h <= 0 {
-        return Vec::new();
-    }
-    let screen = GetDC(null_mut());
-    let dc = CreateCompatibleDC(screen);
-    let info = BitmapInfo {
-        size: 40,
-        width: w,
-        height: -h,
-        planes: 1,
-        bits: 32,
-        compression: 0,
-        bytes: 0,
-        x: 0,
-        y: 0,
-        used: 0,
-        important: 0,
-    };
-    let mut bits = null_mut();
-    let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
-    let mut pixels = Vec::new();
-    if !bitmap.is_null() && !bits.is_null() {
-        let old = SelectObject(dc, bitmap);
-        BitBlt(dc, 0, 0, w, h, screen, a.left, a.top, 0x00CC0020);
-        GdiFlush();
-        pixels.extend_from_slice(std::slice::from_raw_parts(
-            bits as *const u32,
-            (w * h) as usize,
-        ));
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-    }
-    DeleteDC(dc);
-    ReleaseDC(null_mut(), screen);
-    pixels
+/// Reusable GDI DIB capture surface for background screen grabs (single allocation across polls).
+struct ScreenGrabber {
+    dc: Handle,
+    bitmap: Handle,
+    original: Handle,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
 }
-/// True when the screen pixels in `areas` (screen pixels) are all one flat color, give or take
-/// antialiasing noise: nothing but an empty title bar or tab strip.
-unsafe fn screen_is_flat(areas: &[Rect]) -> bool {
-    // Each area is judged on its own: pooling them would let a few letters in a small strip vanish
-    // into a big empty area, so the notch would shrink while normal and grow back once shrunk.
-    let mut flat = true;
-    for a in areas {
-        let pixels = grab_screen(a);
-        if !is_flat(&pixels) {
-            flat = false;
-            break;
+impl ScreenGrabber {
+    fn new() -> Self {
+        Self {
+            dc: null_mut(),
+            bitmap: null_mut(),
+            original: null_mut(),
+            bits: null_mut(),
+            w: 0,
+            h: 0,
         }
     }
-
-    flat
+    unsafe fn reset_surface(&mut self) {
+        if !self.dc.is_null() && !self.bitmap.is_null() {
+            SelectObject(self.dc, self.original);
+            DeleteObject(self.bitmap);
+        }
+        self.bitmap = null_mut();
+        self.original = null_mut();
+        self.bits = null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+    /// Captures screen rectangle `area` into the reused DIB (BGRX rows, skipping layered windows).
+    unsafe fn grab(&mut self, area: Rect) -> Option<&[u32]> {
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        if self.dc.is_null() {
+            self.dc = CreateCompatibleDC(screen);
+        }
+        if self.dc.is_null() {
+            ReleaseDC(null_mut(), screen);
+            return None;
+        }
+        if self.w != w || self.h != h || self.bitmap.is_null() {
+            self.reset_surface();
+            let info = BitmapInfo {
+                size: 40,
+                width: w,
+                height: -h,
+                planes: 1,
+                bits: 32,
+                compression: 0,
+                bytes: 0,
+                x: 0,
+                y: 0,
+                used: 0,
+                important: 0,
+            };
+            let mut raw = null_mut();
+            let bitmap = CreateDIBSection(self.dc, &info, 0, &mut raw, null_mut(), 0);
+            if bitmap.is_null() || raw.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                ReleaseDC(null_mut(), screen);
+                return None;
+            }
+            self.original = SelectObject(self.dc, bitmap);
+            self.bitmap = bitmap;
+            self.bits = raw as *mut u32;
+            self.w = w;
+            self.h = h;
+        }
+        let ok = BitBlt(self.dc, 0, 0, w, h, screen, area.left, area.top, 0x00CC0020) != 0;
+        GdiFlush();
+        ReleaseDC(null_mut(), screen);
+        if !ok {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(self.bits, (w * h) as usize))
+    }
+}
+impl Drop for ScreenGrabber {
+    fn drop(&mut self) {
+        unsafe {
+            self.reset_surface();
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+                self.dc = null_mut();
+            }
+        }
+    }
+}
+struct CoverJob {
+    own: usize,
+    footprint: Rect,
+    areas: Vec<Rect>,
+    generation: u64,
+}
+struct CoverResult {
+    generation: u64,
+    covers: bool,
+}
+struct CoverWorker {
+    tx: std::sync::mpsc::Sender<CoverJob>,
+    rx: std::sync::mpsc::Receiver<CoverResult>,
+}
+impl CoverWorker {
+    fn start(wake: std::sync::Arc<WakeEvent>) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<CoverJob>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<CoverResult>();
+        std::thread::Builder::new()
+            .name("wisp-cover-worker".into())
+            .spawn(move || unsafe {
+                let mut grabber = ScreenGrabber::new();
+                while let Ok(job) = job_rx.recv() {
+                    let covers = covers_window(job.own as Hwnd, job.footprint)
+                        && !screen_is_flat_with(&mut grabber, &job.areas);
+                    if res_tx
+                        .send(CoverResult {
+                            generation: job.generation,
+                            covers,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    wake.signal();
+                }
+            })
+            .ok();
+        Self {
+            tx: job_tx,
+            rx: res_rx,
+        }
+    }
+}
+/// Tight bounding box covering all non-empty rects in `areas`.
+fn areas_bounding_box(areas: &[Rect]) -> Option<Rect> {
+    let mut bbox: Option<Rect> = None;
+    for &a in areas {
+        if a.right <= a.left || a.bottom <= a.top {
+            continue;
+        }
+        bbox = Some(match bbox {
+            None => a,
+            Some(b) => Rect {
+                left: b.left.min(a.left),
+                top: b.top.min(a.top),
+                right: b.right.max(a.right),
+                bottom: b.bottom.max(a.bottom),
+            },
+        });
+    }
+    bbox
+}
+/// Screen pixels of `a` (BGRX rows). Wisp's own window isn't included: a BitBlt without CAPTUREBLT
+/// skips layered windows.
+#[allow(dead_code)]
+unsafe fn grab_screen(a: &Rect) -> Vec<u32> {
+    let mut grabber = ScreenGrabber::new();
+    grabber.grab(*a).map(|s| s.to_vec()).unwrap_or_default()
+}
+/// True when the screen pixels in each area of `areas` are all one flat color, give or take
+/// antialiasing noise, using a single bounding-box `BitBlt` into the reused `grabber`.
+unsafe fn screen_is_flat_with(grabber: &mut ScreenGrabber, areas: &[Rect]) -> bool {
+    let Some(bbox) = areas_bounding_box(areas) else {
+        return true;
+    };
+    let Some(buf) = grabber.grab(bbox) else {
+        return true;
+    };
+    let bbox_w = (bbox.right - bbox.left) as usize;
+    // Each area is judged on its own: pooling them would let a few letters in a small strip vanish
+    // into a big empty area, so the notch would shrink while normal and grow back once shrunk.
+    for &a in areas {
+        let (aw, ah) = (a.right - a.left, a.bottom - a.top);
+        if aw <= 0 || ah <= 0 {
+            continue;
+        }
+        let x0 = (a.left - bbox.left) as usize;
+        let y0 = (a.top - bbox.top) as usize;
+        if !is_flat_subrect(buf, bbox_w, x0, y0, aw as usize, ah as usize) {
+            return false;
+        }
+    }
+    true
 }
 /// Minimal-mode decision from one observation. Shrinking needs content seen twice (~0.5 s); growing
 /// back needs a clear area eight times in a row (~2 s); and after any switch the opposite one waits
@@ -13316,24 +14770,57 @@ fn cover_step(
         covered
     }
 }
-/// At least 97% of the pixels within a small distance of the most common color.
-fn is_flat(pixels: &[u32]) -> bool {
-    if pixels.is_empty() {
+/// At least 97% of the pixels in a subrectangle within a small distance of its most common color.
+/// Uses a stack 12-bit quantized table (exact match for `p & 0xf0f0f0`) with zero heap allocation.
+fn is_flat_subrect(buf: &[u32], buf_w: usize, x0: usize, y0: usize, w: usize, h: usize) -> bool {
+    let total = w.saturating_mul(h);
+    if total == 0 || buf_w == 0 {
         return true;
     }
-    let mut counts = std::collections::HashMap::new();
-    for &p in pixels {
-        *counts.entry(p & 0xf0f0f0).or_insert(0u32) += 1;
+    let mut counts = [0u32; 4096];
+    let mut max_count = 0u32;
+    let mut common_idx = 0usize;
+    for row in y0..y0 + h {
+        let start = row * buf_w + x0;
+        let Some(slice) = buf.get(start..start + w) else {
+            return true;
+        };
+        for &p in slice {
+            let idx = (((p >> 12) & 0xF00) | ((p >> 8) & 0x0F0) | ((p >> 4) & 0x00F)) as usize;
+            let c = counts[idx] + 1;
+            counts[idx] = c;
+            if c > max_count {
+                max_count = c;
+                common_idx = idx;
+            }
+        }
     }
-    let common = counts
-        .into_iter()
-        .max_by_key(|&(_, n)| n)
-        .map_or(0, |(c, _)| c);
-    let near = |p: u32| {
-        let d = |s: u32| ((p >> s) & 0xf0).abs_diff((common >> s) & 0xf0);
-        d(16) + d(8) + d(0) <= 48
-    };
-    pixels.iter().filter(|&&p| near(p)).count() * 100 >= pixels.len() * 97
+    let cr = ((common_idx >> 4) & 0xF0) as u32;
+    let cg = (common_idx & 0xF0) as u32;
+    let cb = ((common_idx << 4) & 0xF0) as u32;
+    let max_bad = total - (total * 97 + 99) / 100;
+    let mut bad = 0usize;
+    for row in y0..y0 + h {
+        let start = row * buf_w + x0;
+        let slice = &buf[start..start + w];
+        for &p in slice {
+            let dr = ((p >> 16) & 0xF0).abs_diff(cr);
+            let dg = ((p >> 8) & 0xF0).abs_diff(cg);
+            let db = (p & 0xF0).abs_diff(cb);
+            if dr + dg + db > 48 {
+                bad += 1;
+                if bad > max_bad {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+/// At least 97% of the pixels within a small distance of the most common color.
+#[allow(dead_code)]
+fn is_flat(pixels: &[u32]) -> bool {
+    is_flat_subrect(pixels, pixels.len(), 0, 0, pixels.len(), 1)
 }
 /// One frame at the primary display's refresh rate (60 Hz if Windows does not say).
 fn refresh_interval() -> std::time::Duration {
@@ -13520,11 +15007,13 @@ fn main() {
         if state.fullscreen_mode != FullscreenMode::Exclusive {
             state.layout(hwnd);
             ShowWindow(hwnd, 4);
+            ensure_topmost(hwnd);
         }
         updater::health_ready();
         diagnostics::info("app", "Native window initialized successfully");
         let running = state.running.clone();
         let pace = state.pace.clone();
+        let wake = state.wake.clone();
         let window = hwnd as usize;
         std::thread::spawn(move || {
             let library = LoadLibraryW(wide("dwmapi.dll").as_ptr());
@@ -13549,21 +15038,23 @@ fn main() {
                         let waited = flush() >= 0;
                         let elapsed = last.elapsed();
                         if !waited || elapsed < std::time::Duration::from_millis(4) {
-                            std::thread::sleep(frame.saturating_sub(elapsed));
+                            let rem = frame.saturating_sub(elapsed);
+                            if !rem.is_zero() {
+                                wake.wait(rem.as_millis().max(1) as u32);
+                            }
                         }
                     }
                     PACE_AMBIENT => {
-                        // Waveform and lyric glide: the display rate from a high-resolution timer. DwmFlush
-                        // costs noticeable CPU on some drivers, and these small motions do not need vsync lock.
-                        std::thread::sleep(frame.saturating_sub(last.elapsed()));
+                        // Steady ambient motion (~30 Hz): avoids 144-240 Hz full repaints while waking
+                        // immediately on user input via `wake`.
+                        let rem = AMBIENT_INTERVAL.saturating_sub(last.elapsed());
+                        if !rem.is_zero() {
+                            wake.wait(rem.as_millis().max(1) as u32);
+                        }
                     }
                     _ => {
-                        // Idle: ~10 ticks a second, checking every 50 ms so input wakes it straight away without CPU waste.
-                        while last.elapsed() < std::time::Duration::from_millis(100)
-                            && pace.load(std::sync::atomic::Ordering::Relaxed) == PACE_IDLE
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
+                        // Idle: 10 Hz tick, woken in <1 ms on input via `wake`.
+                        wake.wait(100);
                     }
                 }
                 last = std::time::Instant::now();
@@ -13579,6 +15070,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+    tasks::flush_data_writes();
     diagnostics::info("app", "Wisp stopped normally");
 }
 #[cfg(test)]
@@ -14066,9 +15558,11 @@ mod tests {
             renderer: None,
             running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pace: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PACE_MOTION)),
+            wake: std::sync::Arc::new(WakeEvent::null()),
             menu_active: false,
             modal_dialog_open: false,
             last_minute: 0,
+            last_caret_phase: -1,
             shelf_items: Vec::new(),
             active_tab: TAB_SHELF,
             tab_from: TAB_SHELF,
@@ -14146,6 +15640,7 @@ mod tests {
             lyric_follow_t: 0.,
             lyric_follow_tv: 0.,
             lyric_heights: std::cell::RefCell::new(Vec::new()),
+            lyric_tops: std::cell::RefCell::new(Vec::new()),
             lyric_hits: std::cell::RefCell::new(Vec::new()),
             play_pos: 0.,
             panel_h: EXP_H,
@@ -14154,6 +15649,8 @@ mod tests {
             vol_level: -1.,
             vol_muted: false,
             vol_drag: false,
+            vol_checked: None,
+            vol_refreshed: None,
             clyric_t: 0.,
             clyric_tv: 0.,
             lyric_w: COL_W,
@@ -14163,6 +15660,8 @@ mod tests {
             last_sample: -1.,
             dragging_out: false,
             shelf_saved: String::new(),
+            shelf_dirty: false,
+            shelf_load_rx: None,
             tray: None,
             shelf_scroll: 0.,
             shelf_hover: -1,
@@ -14190,6 +15689,8 @@ mod tests {
             drag_target: None,
             ole_drag_target: None,
             notify_rx: None,
+            notify_history_rx: None,
+            notify_stop: None,
             notices: std::collections::VecDeque::new(),
             notice: None,
             notice_until: None,
@@ -14222,9 +15723,12 @@ mod tests {
             cover_checked: std::time::Instant::now(),
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
+            cover_worker: None,
+            cover_in_flight: false,
+            cover_gen: 0,
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
-            deep_idle_ticks: 0,
+            topmost_blocked_by: null_mut(),
             settings: settings::Settings::default(),
             main_hwnd: null_mut(),
             settings_win: settings_win::SettingsWindow::new(),
@@ -14233,9 +15737,17 @@ mod tests {
             web_drop_rx: None,
             web_drop_status: String::new(),
             shelf_alert: None,
+            quick_icons: QuickIconCache::disabled(),
+            bg_custom_exists: false,
+            bg_custom_base: None,
             bg_custom_pixels: None,
+            bg_custom_worker: None,
+            bg_custom_gen: 0,
             backdrop: Default::default(),
             backdrop_busy: Default::default(),
+            backdrop_ready: Default::default(),
+            backdrop_worker: None,
+            backdrop_last_h: 0,
             backdrop_at: None,
         }
     }
@@ -16100,14 +17612,16 @@ mod tests {
             assert!(s.notice.is_none());
             assert!(s.notices.is_empty());
 
-            // Exclusive -> Borderless: restores visibility with WS_EX_TRANSPARENT active.
+            // Exclusive -> Borderless: restores visibility with WS_EX_TRANSPARENT and WS_EX_TOPMOST active.
             s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
             assert_ne!(IsWindowVisible(hwnd), 0);
-            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TRANSPARENT, 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
 
-            // Borderless -> None: strips WS_EX_TRANSPARENT immediately, remains visible.
+            // Borderless -> None: strips WS_EX_TRANSPARENT immediately, stays visible and topmost.
             s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
-            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TRANSPARENT, 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
             assert_ne!(IsWindowVisible(hwnd), 0);
 
             // None -> Exclusive -> None: hides and restores cleanly without click-through stuck.
@@ -16115,10 +17629,491 @@ mod tests {
             assert_eq!(IsWindowVisible(hwnd), 0);
             s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
             assert_ne!(IsWindowVisible(hwnd), 0);
-            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TRANSPARENT, 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
 
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn ambient_visual_active_gates_paused_hidden_and_inactive_tabs() {
+        // Playing music on the active Music page animates the waveform/scrubber.
+        assert!(ambient_visual_active(true, TAB_MUSIC, true, false, 0., 0.));
+        // Paused music never triggers ambient repaints, even on the Music page.
+        assert!(!ambient_visual_active(
+            true, TAB_MUSIC, false, false, 1., 0.
+        ));
+        // Expanded non-Music tabs do not show the waveform, so they drop to PACE_IDLE once settled.
+        for tab in [TAB_CAL, TAB_TODO, TAB_POMO, TAB_SHELF, TAB_QUICK, TAB_NOTIF] {
+            assert!(!ambient_visual_active(true, tab, true, false, 1., 0.));
+        }
+        // Collapsed playing notch only needs ambient repaints while the waveform is visible.
+        assert!(ambient_visual_active(false, TAB_MUSIC, true, false, 1., 0.));
+        assert!(!ambient_visual_active(
+            false, TAB_MUSIC, true, false, 0., 0.
+        ));
+        assert!(!ambient_visual_active(
+            false, TAB_MUSIC, true, false, 1., 1.
+        ));
+        // Reduced motion disables continuous ambient repaints in all states.
+        assert!(!ambient_visual_active(true, TAB_MUSIC, true, true, 1., 0.));
+        assert!(!ambient_visual_active(false, TAB_MUSIC, true, true, 1., 0.));
+    }
+
+    #[test]
+    fn areas_bounding_box_computes_tight_union_and_skips_empty() {
+        let empty = [
+            Rect {
+                left: 10,
+                top: 0,
+                right: 10,
+                bottom: 20,
+            },
+            Rect {
+                left: 5,
+                top: 10,
+                right: 2,
+                bottom: 5,
+            },
+        ];
+        assert!(areas_bounding_box(&empty).is_none());
+
+        let rects = [
+            Rect {
+                left: 100,
+                top: 0,
+                right: 114,
+                bottom: 36,
+            },
+            Rect {
+                left: 200,
+                top: 4,
+                right: 214,
+                bottom: 40,
+            },
+            Rect {
+                left: 50,
+                top: 10,
+                right: 50,
+                bottom: 20,
+            },
+        ];
+        let bbox = areas_bounding_box(&rects).unwrap();
+        assert_eq!(
+            (bbox.left, bbox.top, bbox.right, bbox.bottom),
+            (100, 0, 214, 40)
+        );
+    }
+
+    #[test]
+    fn is_flat_subrect_judges_subrect_independently_and_exact_threshold() {
+        // 20x10 pooled buffer: left 10x10 subrect is noisy, right 10x10 subrect is flat.
+        let mut buf = vec![0x0020_2020u32; 20 * 10];
+        for y in 0..10 {
+            for x in 0..10 {
+                buf[y * 20 + x] = if (x + y) % 2 == 0 {
+                    0x00f0_0000
+                } else {
+                    0x0000_f000
+                };
+            }
+        }
+        assert!(!is_flat_subrect(&buf, 20, 0, 0, 10, 10));
+        assert!(is_flat_subrect(&buf, 20, 10, 0, 10, 10));
+
+        // Exact 97% threshold on 100 pixels (10x10): 3 outliers pass, 4 outliers fail.
+        let mut exact = vec![0x0020_2020u32; 100];
+        for p in exact.iter_mut().take(3) {
+            *p = 0x00ff_ffff;
+        }
+        assert!(is_flat_subrect(&exact, 10, 0, 0, 10, 10));
+        exact[3] = 0x00ff_ffff;
+        assert!(!is_flat_subrect(&exact, 10, 0, 0, 10, 10));
+    }
+
+    #[test]
+    fn dim_custom_bg_scales_channels_and_preserves_full_opacity() {
+        let base = vec![0xff64_c832u32, 0xffff_ff00u32];
+        assert_eq!(dim_custom_bg(&base, 100), base);
+        assert_eq!(dim_custom_bg(&base, 150), base);
+
+        let half = dim_custom_bg(&base, 50);
+        assert_eq!(half.len(), 2);
+        // Opacity 50 -> a = 127; alpha stays 0xff and RGB halves smoothly.
+        assert_eq!(half[0] >> 24, 0xff);
+        assert_eq!((half[0] >> 16) & 255, 0x64 * 127 / 255);
+        assert_eq!((half[0] >> 8) & 255, 0xc8 * 127 / 255);
+        assert_eq!(half[0] & 255, 0x32 * 127 / 255);
+        // Below 50 clamps to 50.
+        assert_eq!(dim_custom_bg(&base, 10), half);
+    }
+
+    #[test]
+    fn custom_bg_cache_unload_and_redim_respects_disk_flag() {
+        let mut s = create_test_state();
+        let base = vec![0xff80_4020u32; 4];
+        s.settings.bg_style = 4;
+        s.settings.bg_opacity = 70;
+        s.bg_custom_exists = true;
+        s.bg_custom_base = Some((2, 2, base.clone()));
+        s.redim_custom_bg();
+        assert!(s.has_custom_image());
+        assert_eq!(
+            s.bg_custom_pixels.as_ref().map(|(_, _, v)| v.clone()),
+            Some(dim_custom_bg(&base, 70))
+        );
+
+        // Switching away from Image frees cached RAM while remembering the disk file exists.
+        s.unload_custom_bg_cache();
+        assert!(s.bg_custom_base.is_none());
+        assert!(s.bg_custom_pixels.is_none());
+        assert!(s.has_custom_image());
+
+        // Test-injected buffers without a backing file are preserved by unload_custom_bg_cache.
+        s.bg_custom_exists = false;
+        s.bg_custom_pixels = Some((2, 2, base));
+        s.unload_custom_bg_cache();
+        assert!(s.bg_custom_pixels.is_some());
+    }
+
+    #[test]
+    fn quick_icon_cache_disabled_never_blocks_or_allocates_worker() {
+        let cache = QuickIconCache::disabled();
+        assert!(matches!(
+            cache.get_or_request("notepad.exe", 30),
+            QuickIconLookup::Ready(None)
+        ));
+        assert!(!cache.poll_ready());
+    }
+
+    #[test]
+    fn crop_ink_box_tightly_bounds_nonzero_pixels_and_handles_blank() {
+        let blank = vec![0u32; 16 * 8];
+        let empty = crop_ink_box(&blank, 16, 10, 8, 5);
+        assert_eq!(
+            (empty.ink_x, empty.ink_y, empty.ink_w, empty.ink_h),
+            (0, 0, 0, 0)
+        );
+        assert!(empty.bytes.is_empty());
+
+        let mut buf = vec![0u32; 16 * 8];
+        // Stride 16, logical region 10x8; ink only at (3,2) and (5,4).
+        buf[2 * 16 + 3] = 0x0080_4020;
+        buf[4 * 16 + 5] = 0x0010_ff30;
+        // Outside logical width (col 12) must be ignored.
+        buf[0 * 16 + 12] = 0x00ff_ffff;
+        let cropped = crop_ink_box(&buf, 16, 10, 8, 7);
+        assert_eq!(
+            (cropped.ink_x, cropped.ink_y, cropped.ink_w, cropped.ink_h),
+            (3, 2, 3, 3)
+        );
+        assert_eq!(cropped.bytes.len(), 9);
+        assert_eq!(cropped.bytes[0], 0x80);
+        assert_eq!(cropped.bytes[8], 0xff);
+        assert_eq!(cropped.bytes[4], 0);
+        assert_eq!(cropped.used, 7);
+    }
+
+    #[test]
+    fn text_cache_borrowed_lookup_and_lru_eviction() {
+        let mut cache = TextCache::default();
+        let text: Vec<u16> = "Hello".encode_utf16().collect();
+        let key = TextKey {
+            font: 1,
+            flags: 0x8824,
+            w: 100,
+            h: 20,
+            text: text.clone().into_boxed_slice(),
+        };
+        cache.total_bytes += 12;
+        cache.masks.insert(
+            key,
+            TextMask {
+                ink_x: 0,
+                ink_y: 0,
+                ink_w: 4,
+                ink_h: 3,
+                bytes: vec![255; 12],
+                used: 10,
+            },
+        );
+        let q = TextKeyRef {
+            font: 1,
+            flags: 0x8824,
+            w: 100,
+            h: 20,
+            text: &text,
+        };
+        assert!(cache.masks.contains_key(&q as &dyn TextKeyLike));
+        cache.masks.get_mut(&q as &dyn TextKeyLike).unwrap().used = 500;
+
+        // Add an older entry and force stale eviction at tick 600.
+        let old_text: Vec<u16> = "Old".encode_utf16().collect();
+        cache.masks.insert(
+            TextKey {
+                font: 1,
+                flags: 0x8824,
+                w: 50,
+                h: 20,
+                text: old_text.into_boxed_slice(),
+            },
+            TextMask {
+                ink_x: 0,
+                ink_y: 0,
+                ink_w: 2,
+                ink_h: 2,
+                bytes: vec![128; 4],
+                used: 100,
+            },
+        );
+        cache.total_bytes += 4;
+        cache.evict_if_needed(TEXT_CACHE_MAX_BYTES, 600);
+        // After stale pass (600-100 >= 300 drops "Old"), huge incoming still clears to stay in budget.
+        assert!(cache.total_bytes <= TEXT_CACHE_MAX_BYTES);
+
+        // Fresh vs stale retention when within budget after stale drop:
+        let mut cache2 = TextCache::default();
+        for i in 0..=TEXT_CACHE_MAX_ENTRIES {
+            let t: Vec<u16> = format!("k{i}").encode_utf16().collect();
+            cache2.masks.insert(
+                TextKey {
+                    font: 1,
+                    flags: 0,
+                    w: 10,
+                    h: 10,
+                    text: t.into_boxed_slice(),
+                },
+                TextMask {
+                    ink_x: 0,
+                    ink_y: 0,
+                    ink_w: 2,
+                    ink_h: 2,
+                    bytes: vec![1; 4],
+                    used: i as u32,
+                },
+            );
+            cache2.total_bytes += 4;
+        }
+        cache2.evict_if_needed(4, (TEXT_CACHE_MAX_ENTRIES + 10) as u32);
+        // Newer entries survived LRU halving while oldest entries were evicted.
+        assert!(cache2.masks.len() < TEXT_CACHE_MAX_ENTRIES);
+        let newest: Vec<u16> = format!("k{TEXT_CACHE_MAX_ENTRIES}")
+            .encode_utf16()
+            .collect();
+        let newest_q = TextKeyRef {
+            font: 1,
+            flags: 0,
+            w: 10,
+            h: 10,
+            text: &newest,
+        };
+        assert!(cache2.masks.contains_key(&newest_q as &dyn TextKeyLike));
+    }
+
+    #[test]
+    fn frost_partial_tint_commutes_and_stays_opaque() {
+        let (w, h) = (32, 32);
+        let src = vec![0x00ff_ffffu32; w * h];
+        let sharp_half = frost(&src, w, h, 0, (0, 0, 0), 128);
+        assert!(sharp_half.iter().all(|&p| (p >> 24) == 0xff));
+        let r_sharp = (sharp_half[0] >> 16) & 255;
+        assert!((126..=128).contains(&r_sharp));
+
+        let soft_half = frost(&src, w, h, 12, (20, 40, 60), 128);
+        assert!(soft_half.iter().all(|&p| (p >> 24) == 0xff));
+        let p = soft_half[16 * w + 16];
+        let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+        // Roughly 0.5 * 255 + 0.5 * (20, 40, 60) -> ~(137, 147, 157)
+        assert!((134..=141).contains(&r));
+        assert!((144..=151).contains(&g));
+        assert!((154..=161).contains(&b));
+    }
+
+    #[test]
+    fn prune_stale_updates_and_orphaned_web_images_respects_age_and_refs() {
+        let root = std::env::temp_dir().join(format!("wisp-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let updates_dir = root.join("updates");
+        let stage = updates_dir.join("v0.2.3-123-1000");
+        let web_dir = root.join("web-images");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(stage.join("wisp-update.json"), "{}").unwrap();
+        let kept = web_dir.join("Kept-Image.png");
+        let orphan = web_dir.join("orphan-image.png");
+        std::fs::write(&kept, b"png").unwrap();
+        std::fs::write(&orphan, b"png").unwrap();
+
+        let shelf = vec![create_shelf_item(kept.to_str().unwrap())];
+        let refs = collect_shelf_filenames(&shelf);
+        assert!(refs.contains("kept-image.png"));
+
+        // Recent files/dirs must NOT be deleted when max_age is 2 hours ahead of creation.
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            prune_stale_updates_dir(&updates_dir, now, std::time::Duration::from_secs(7200)),
+            0
+        );
+        assert_eq!(
+            prune_orphaned_web_images(&web_dir, &refs, now, std::time::Duration::from_secs(7200)),
+            0
+        );
+        assert!(stage.exists());
+        assert!(orphan.exists());
+
+        // Once older than max_age, stale staging dir and unreferenced image are pruned while kept stays.
+        let future = now + std::time::Duration::from_secs(3600);
+        let age = std::time::Duration::from_secs(1800);
+        assert_eq!(prune_stale_updates_dir(&updates_dir, future, age), 1);
+        assert_eq!(prune_orphaned_web_images(&web_dir, &refs, future, age), 1);
+        assert!(!stage.exists());
+        assert!(!orphan.exists());
+        assert!(kept.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelf_dirty_flag_tracks_mutations() {
+        let mut s = create_test_state();
+        assert!(!s.shelf_dirty);
+        s.shelf_items.push(create_shelf_item("a.txt"));
+        s.shelf_items.push(create_shelf_item("b.txt"));
+        s.merge_items(1, 0);
+        assert!(s.shelf_dirty);
+        s.shelf_dirty = false;
+        s.remove_folder_child(0, 0);
+        assert!(s.shelf_dirty);
+    }
+
+    #[test]
+    fn notch_layout_and_watchdog_keep_topmost_above_normal_windows() {
+        // Pure Z-order policy: normal desktop re-asserts HWND_TOPMOST without activating;
+        // Borderless/Exclusive and active modal dialogs/tray menus keep SWP_NOZORDER.
+        assert_eq!(
+            layout_zorder(FullscreenMode::None, false),
+            (HWND_TOPMOST as Hwnd, SWP_NOACTIVATE)
+        );
+        assert_eq!(
+            layout_zorder(FullscreenMode::None, true),
+            (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+        );
+        assert_eq!(
+            layout_zorder(FullscreenMode::Borderless, false),
+            (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+        );
+        assert_eq!(
+            layout_zorder(FullscreenMode::Exclusive, false),
+            (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+        );
+
+        assert!(is_topmost_ignored_class("Shell_TrayWnd"));
+        assert!(is_topmost_ignored_class("Windows.UI.Core.CoreWindow"));
+        assert!(is_topmost_ignored_class("XamlExplorerHostIslandWindow"));
+        assert!(!is_topmost_ignored_class("Chrome_WidgetWin_1"));
+        assert!(!is_topmost_ignored_class("STATIC"));
+
+        unsafe {
+            let class = wide("STATIC");
+            let normal_hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                320,
+                200,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            let notch_hwnd = CreateWindowExW(
+                0x0800_0000 | 0x80 | WS_EX_TOPMOST,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                COL_W as i32,
+                COL_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!normal_hwnd.is_null() && !notch_hwnd.is_null());
+            ShowWindow(normal_hwnd, 4);
+            ShowWindow(notch_hwnd, 4);
+            ensure_topmost(notch_hwnd);
+
+            let mut s = create_test_state();
+            s.smoke = false;
+
+            assert_ne!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            assert!(topmost_blocker(notch_hwnd, null_mut()).is_null());
+
+            // Demote the notch behind a normal non-topmost window.
+            let demote = || {
+                SetWindowPos(
+                    notch_hwnd,
+                    HWND_NOTOPMOST as Hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                SetWindowPos(
+                    normal_hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            };
+
+            demote();
+            assert_eq!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            assert!(!topmost_blocker(notch_hwnd, null_mut()).is_null());
+            assert_ne!(topmost_blocker(notch_hwnd, normal_hwnd), normal_hwnd);
+
+            // Normal desktop layout() re-asserts HWND_TOPMOST immediately without activating.
+            s.fullscreen_mode = FullscreenMode::None;
+            s.layout(notch_hwnd);
+            assert_ne!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            assert!(topmost_blocker(notch_hwnd, null_mut()).is_null());
+
+            // Borderless mode layout() keeps SWP_NOZORDER so game swapchains are never poked.
+            demote();
+            s.fullscreen_mode = FullscreenMode::Borderless;
+            s.layout(notch_hwnd);
+            assert_eq!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+
+            // Active modal dialog or tray menu keeps SWP_NOZORDER so the notch won't cover them.
+            s.fullscreen_mode = FullscreenMode::None;
+            s.modal_dialog_open = true;
+            s.layout(notch_hwnd);
+            assert_eq!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            s.modal_dialog_open = false;
+            s.menu_active = true;
+            s.layout(notch_hwnd);
+            assert_eq!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            s.menu_active = false;
+
+            // Idle watchdog self-heals a demoted notch even without any resize/layout call.
+            s.maintain_topmost(notch_hwnd);
+            assert_ne!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            assert!(topmost_blocker(notch_hwnd, null_mut()).is_null());
+            assert!(s.topmost_blocked_by.is_null());
+
+            DestroyWindow(notch_hwnd);
+            DestroyWindow(normal_hwnd);
         }
     }
 }
