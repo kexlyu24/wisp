@@ -1278,7 +1278,7 @@ struct State {
     island_top_bridge_hold: bool,
     island_t: f64,
     island_v: f64,
-    island_focus_music: bool,
+    island_center_override: island::IslandCenterOverride,
     pomo_center_t: f64,
     pomo_center_v: f64,
     island_hover_suppress_until: Option<std::time::Instant>,
@@ -1733,7 +1733,7 @@ impl State {
                 0.
             },
             island_v: 0.,
-            island_focus_music: false,
+            island_center_override: island::IslandCenterOverride::Auto,
             pomo_center_t: 0.,
             pomo_center_v: 0.,
             island_hover_suppress_until: None,
@@ -1789,13 +1789,24 @@ impl State {
             EXP_H
         }
     }
+    /// True when synced (or loading) lyrics are enabled and playing, giving Lyrics top center
+    /// priority in Island mode over an active Pomodoro timer.
+    fn island_lyrics_priority(&self) -> bool {
+        self.settings.collapsed_lyrics
+            && self.lyrics_on
+            && self.media.playing
+            && matches!(
+                self.lyrics,
+                lyrics::Status::Synced(_) | lyrics::Status::Loading
+            )
+    }
     /// The collapsed notch shows the sung line while lyrics are switched on and a synced line is current.
-    /// In Island mode, an active Pomodoro timer occupies the center pill unless swapped to Music via the side bubble.
+    /// In Island mode, Lyrics takes priority over Pomodoro unless the user swaps to Pomodoro via the side bubble.
     fn collapsed_lyrics_active(&self) -> bool {
         self.settings.collapsed_lyrics
             && self.lyrics_on
             && self.media.playing
-            && !(self.is_island() && self.pomo.active() && !self.island_focus_music)
+            && !(self.is_island() && self.island_slots().center_pomo)
             && matches!(self.lyrics, lyrics::Status::Synced(_))
             && self.lyric_target() >= 0.
     }
@@ -2280,6 +2291,7 @@ impl State {
             4 => self.retry_lyrics(),
             5 => {
                 self.lyrics_on = !self.lyrics_on;
+                self.island_center_override = island::IslandCenterOverride::Auto;
                 if !self.lyrics_on {
                     self.reset_lyric_manual();
                 }
@@ -2327,7 +2339,8 @@ impl State {
             self.pomo.active(),
             self.media.playing,
             self.notif_unread && !self.notif_history.is_empty(),
-            self.island_focus_music,
+            self.island_lyrics_priority(),
+            self.island_center_override,
         )
     }
     fn island_geometry(&self) -> island::IslandGeometry {
@@ -3454,7 +3467,7 @@ impl State {
             )
         };
         if !self.is_island() || !self.pomo.active() || !self.media.playing {
-            self.island_focus_music = false;
+            self.island_center_override = island::IslandCenterOverride::Auto;
         }
         let island_goal = if self.is_island() { 1. } else { 0. };
         let island_animating = spring_to(
@@ -3467,12 +3480,12 @@ impl State {
             dt,
         );
         let slots = self.island_slots();
-        let pomo_center_goal =
-            if self.pomo.active() && !(self.is_island() && self.island_focus_music) {
-                1.
-            } else {
-                0.
-            };
+        let pomo_center_active = if self.is_island() {
+            slots.center_pomo
+        } else {
+            self.pomo.active()
+        };
+        let pomo_center_goal = if pomo_center_active { 1. } else { 0. };
         let pomo_center_animating = spring_to(
             &mut self.pomo_center_t,
             &mut self.pomo_center_v,
@@ -10125,7 +10138,8 @@ fn phase_label(phase: tasks::Phase) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum IslandClickAction {
     None,
-    ToggleFocusMusic,
+    FocusMusic,
+    FocusPomo,
     OpenTab(usize),
 }
 fn island_hover_should_expand(is_island: bool, hit: island::IslandHit) -> bool {
@@ -10142,11 +10156,11 @@ fn island_click_action(
             IslandClickAction::OpenTab(TAB_NOTIF)
         }
         island::IslandHit::LeftBubble(island::BubbleKind::Music)
-        | island::IslandHit::RightBubble(island::BubbleKind::Music)
-        | island::IslandHit::LeftBubble(island::BubbleKind::Pomo)
-        | island::IslandHit::RightBubble(island::BubbleKind::Pomo) => {
-            IslandClickAction::ToggleFocusMusic
+        | island::IslandHit::RightBubble(island::BubbleKind::Music) => {
+            IslandClickAction::FocusMusic
         }
+        island::IslandHit::LeftBubble(island::BubbleKind::Pomo)
+        | island::IslandHit::RightBubble(island::BubbleKind::Pomo) => IslandClickAction::FocusPomo,
         island::IslandHit::LeftBubble(island::BubbleKind::None)
         | island::IslandHit::RightBubble(island::BubbleKind::None)
         | island::IslandHit::Gap => IslandClickAction::None,
@@ -14509,15 +14523,24 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                                 s.bubble_r_kind,
                             );
                             match island_click_action(hit, s.island_slots(), s.active_tab) {
-                                IslandClickAction::ToggleFocusMusic => {
-                                    s.island_focus_music = !s.island_focus_music;
-                                    if s.island_focus_music
-                                        && s.settings.collapsed_lyrics
-                                        && !s.lyrics_on
-                                    {
+                                IslandClickAction::FocusMusic => {
+                                    s.island_center_override =
+                                        island::IslandCenterOverride::PreferMusic;
+                                    if s.settings.collapsed_lyrics && !s.lyrics_on {
                                         s.lyrics_on = true;
                                         s.request_lyrics();
                                     }
+                                    s.island_hover_suppress_until = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_millis(450),
+                                    );
+                                    s.bubble_hovered = 0;
+                                    s.wake_motion();
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
+                                IslandClickAction::FocusPomo => {
+                                    s.island_center_override =
+                                        island::IslandCenterOverride::PreferPomo;
                                     s.island_hover_suppress_until = Some(
                                         std::time::Instant::now()
                                             + std::time::Duration::from_millis(450),
@@ -16912,7 +16935,7 @@ mod tests {
             island_top_bridge_hold: false,
             island_t: 0.,
             island_v: 0.,
-            island_focus_music: false,
+            island_center_override: island::IslandCenterOverride::Auto,
             pomo_center_t: 0.,
             pomo_center_v: 0.,
             island_hover_suppress_until: None,
@@ -19512,36 +19535,37 @@ mod tests {
         for _ in 0..120 {
             s.advance(0.016);
         }
-        assert_eq!(s.bubble_r_kind, island::BubbleKind::Music);
+        // Synced lyrics active -> Lyrics takes priority in the center pill, Pomodoro moves to the right bubble.
+        assert_eq!(s.bubble_r_kind, island::BubbleKind::Pomo);
         assert_eq!(s.bubble_l_kind, island::BubbleKind::Notif);
         assert!(s.bubble_r_t > 0.99);
         assert!(s.bubble_l_t > 0.99);
-        assert!(s.pomo_center_t > 0.99);
-        assert!(!s.collapsed_lyrics_active());
+        assert!(s.pomo_center_t < 0.01);
+        assert!(s.collapsed_lyrics_active());
+        assert!(s.clyric_t > 0.99);
 
-        // Clicking the Music bubble swaps Music + Lyrics into the center pill and Pomodoro into the right bubble.
-        s.island_focus_music = true;
+        // Clicking the Pomodoro bubble overrides to Pomodoro in the center pill and Music in the right bubble.
+        s.island_center_override = island::IslandCenterOverride::PreferPomo;
+        assert!(!s.collapsed_lyrics_active());
+        for _ in 0..120 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.bubble_r_kind, island::BubbleKind::Music);
+        assert_eq!(s.bubble_l_kind, island::BubbleKind::Notif);
+        assert!(s.pomo_center_t > 0.99);
+        assert!(s.clyric_t < 0.01);
+
+        // Clicking the Music bubble swaps Lyrics back into the center pill and Pomodoro into the right bubble.
+        s.island_center_override = island::IslandCenterOverride::PreferMusic;
         assert!(s.collapsed_lyrics_active());
         for _ in 0..120 {
             s.advance(0.016);
         }
         assert_eq!(s.bubble_r_kind, island::BubbleKind::Pomo);
-        assert_eq!(s.bubble_l_kind, island::BubbleKind::Notif);
         assert!(s.pomo_center_t < 0.01);
         assert!(s.clyric_t > 0.99);
 
-        // Clicking the Pomodoro bubble swaps Pomodoro back to the center pill and Music back to the right bubble.
-        s.island_focus_music = false;
-        assert!(!s.collapsed_lyrics_active());
-        for _ in 0..120 {
-            s.advance(0.016);
-        }
-        assert_eq!(s.bubble_r_kind, island::BubbleKind::Music);
-        assert!(s.pomo_center_t > 0.99);
-        assert!(s.clyric_t < 0.01);
-
-        // Stopping music promotes Notif cleanly from left to right with no duplicate bubbles on any frame.
-        s.island_focus_music = true;
+        // Stopping music resets override to Auto and promotes Notif cleanly from left to right with no duplicates.
         s.media.playing = false;
         for _ in 0..120 {
             s.advance(0.016);
@@ -19556,7 +19580,7 @@ mod tests {
                 s.bubble_r_t
             );
         }
-        assert!(!s.island_focus_music);
+        assert_eq!(s.island_center_override, island::IslandCenterOverride::Auto);
         assert_eq!(s.bubble_r_kind, island::BubbleKind::Notif);
         assert!(s.bubble_r_t > 0.99);
         assert!(s.bubble_l_t < 0.01);
@@ -19608,8 +19632,24 @@ mod tests {
 
     #[test]
     fn island_click_routing_and_click_only_bubble_hover() {
-        let slots_pomo = island::resolve_island_slots(true, true, true, true, true, false);
-        let slots_music = island::resolve_island_slots(true, true, true, true, true, true);
+        let slots_pomo = island::resolve_island_slots(
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            island::IslandCenterOverride::Auto,
+        );
+        let slots_music = island::resolve_island_slots(
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            island::IslandCenterOverride::Auto,
+        );
         assert!(island_hover_should_expand(false, island::IslandHit::Gap));
         assert!(island_hover_should_expand(
             true,
@@ -19643,7 +19683,7 @@ mod tests {
                 slots_pomo,
                 TAB_CAL
             ),
-            IslandClickAction::ToggleFocusMusic
+            IslandClickAction::FocusMusic
         );
         assert_eq!(
             island_click_action(
@@ -19651,7 +19691,7 @@ mod tests {
                 slots_music,
                 TAB_CAL
             ),
-            IslandClickAction::ToggleFocusMusic
+            IslandClickAction::FocusPomo
         );
         assert_eq!(
             island_click_action(island::IslandHit::MainPill, slots_pomo, TAB_CAL),

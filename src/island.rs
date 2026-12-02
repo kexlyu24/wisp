@@ -17,6 +17,17 @@ pub(crate) enum BubbleKind {
     Notif,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum IslandCenterOverride {
+    /// Automatic priority: Synced Lyrics > Pomodoro > Music > Clock.
+    #[default]
+    Auto,
+    /// User clicked the Music bubble to swap Music/Lyrics into the center pill.
+    PreferMusic,
+    /// User clicked the Pomodoro bubble to swap Pomodoro into the center pill.
+    PreferPomo,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct IslandSlots {
     pub center_pomo: bool,
@@ -86,15 +97,17 @@ pub(crate) fn top_y(island_t: f64, mini_t: f64, progress: f64, notice_t: f64) ->
 
 /// Resolves which activity occupies the center pill and which secondary activities split into
 /// circular side bubbles (always filling the right bubble first, then the left).
-/// When both Pomodoro and Music are active in Island mode, `focus_music = true` swaps Music
-/// (and synced lyrics) into the center pill and moves Pomodoro into the right bubble.
+/// Default priority in Island mode is **Lyrics > Pomodoro > Music > Clock**: when synced lyrics
+/// are active (`lyrics_priority = true`), Music/Lyrics takes the center pill and Pomodoro moves
+/// into the right circular bubble; clicking the right bubble swaps via `center_override`.
 pub(crate) fn resolve_island_slots(
     is_island: bool,
     collapsed_clean: bool,
     pomo_active: bool,
     media_playing: bool,
     notif_unread: bool,
-    focus_music: bool,
+    lyrics_priority: bool,
+    center_override: IslandCenterOverride,
 ) -> IslandSlots {
     if !is_island {
         return IslandSlots {
@@ -104,9 +117,13 @@ pub(crate) fn resolve_island_slots(
             left: BubbleKind::None,
         };
     }
-    let swap_to_music = focus_music && pomo_active && media_playing;
-    let center_pomo = pomo_active && !swap_to_music;
-    let center_music = media_playing && (!pomo_active || swap_to_music);
+    let prefer_music = match center_override {
+        IslandCenterOverride::Auto => lyrics_priority,
+        IslandCenterOverride::PreferMusic => true,
+        IslandCenterOverride::PreferPomo => false,
+    };
+    let center_music = media_playing && (!pomo_active || prefer_music);
+    let center_pomo = pomo_active && !center_music;
     if !collapsed_clean {
         return IslandSlots {
             center_pomo,
@@ -118,7 +135,7 @@ pub(crate) fn resolve_island_slots(
     let mut secondary = [BubbleKind::None; 2];
     let mut count = 0usize;
     if pomo_active && media_playing {
-        secondary[count] = if swap_to_music {
+        secondary[count] = if center_music {
             BubbleKind::Pomo
         } else {
             BubbleKind::Music
@@ -429,55 +446,92 @@ mod tests {
 
     #[test]
     fn resolve_island_slots_right_first_and_promotion() {
+        let auto = IslandCenterOverride::Auto;
         // Classic Notch never spawns side bubbles.
-        let notch = resolve_island_slots(false, true, true, true, true, false);
+        let notch = resolve_island_slots(false, true, true, true, true, true, auto);
         assert_eq!(notch.right, BubbleKind::None);
         assert_eq!(notch.left, BubbleKind::None);
 
         // 1) Idle + Unread Notif -> Right bubble = Notif
-        let s1 = resolve_island_slots(true, true, false, false, true, false);
+        let s1 = resolve_island_slots(true, true, false, false, true, false, auto);
         assert!(!s1.center_pomo && !s1.center_music);
         assert_eq!(s1.right, BubbleKind::Notif);
         assert_eq!(s1.left, BubbleKind::None);
 
         // 2) Music + Unread Notif -> Center Music, Right bubble = Notif
-        let s2 = resolve_island_slots(true, true, false, true, true, false);
+        let s2 = resolve_island_slots(true, true, false, true, true, false, auto);
         assert!(!s2.center_pomo && s2.center_music);
         assert_eq!(s2.right, BubbleKind::Notif);
         assert_eq!(s2.left, BubbleKind::None);
 
         // 3) Pomodoro (running or paused) + Unread Notif -> Center Pomo, Right bubble = Notif
-        let s3 = resolve_island_slots(true, true, true, false, true, false);
+        let s3 = resolve_island_slots(true, true, true, false, true, false, auto);
         assert!(s3.center_pomo && !s3.center_music);
         assert_eq!(s3.right, BubbleKind::Notif);
         assert_eq!(s3.left, BubbleKind::None);
 
-        // 4) Pomodoro + Music -> Center Pomo, Right bubble = Music
-        let s4 = resolve_island_slots(true, true, true, true, false, false);
+        // 4) Pomodoro + Music (lyrics off) -> Center Pomo, Right bubble = Music
+        let s4 = resolve_island_slots(true, true, true, true, false, false, auto);
         assert!(s4.center_pomo && !s4.center_music);
         assert_eq!(s4.right, BubbleKind::Music);
         assert_eq!(s4.left, BubbleKind::None);
 
-        // 5) Pomodoro + Music + Unread Notif -> Right = Music, Left = Notif
-        let s5 = resolve_island_slots(true, true, true, true, true, false);
+        // 5) Pomodoro + Music (lyrics off) + Unread Notif -> Right = Music, Left = Notif
+        let s5 = resolve_island_slots(true, true, true, true, true, false, auto);
         assert!(s5.center_pomo && !s5.center_music);
         assert_eq!(s5.right, BubbleKind::Music);
         assert_eq!(s5.left, BubbleKind::Notif);
 
-        // 6) Clicking Music bubble swaps Music into center pill & Pomodoro into right bubble.
-        let swapped = resolve_island_slots(true, true, true, true, true, true);
-        assert!(!swapped.center_pomo && swapped.center_music);
-        assert_eq!(swapped.right, BubbleKind::Pomo);
-        assert_eq!(swapped.left, BubbleKind::Notif);
+        // 6) Pomodoro + Synced Lyrics active -> Lyrics wins center pill, Right = Pomo, Left = Notif
+        let lyrics_prio = resolve_island_slots(true, true, true, true, true, true, auto);
+        assert!(!lyrics_prio.center_pomo && lyrics_prio.center_music);
+        assert_eq!(lyrics_prio.right, BubbleKind::Pomo);
+        assert_eq!(lyrics_prio.left, BubbleKind::Notif);
+
+        // 7) Clicking Pomo bubble overrides back to Pomodoro in center & Music in right bubble.
+        let force_pomo = resolve_island_slots(
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            IslandCenterOverride::PreferPomo,
+        );
+        assert!(force_pomo.center_pomo && !force_pomo.center_music);
+        assert_eq!(force_pomo.right, BubbleKind::Music);
+        assert_eq!(force_pomo.left, BubbleKind::Notif);
+
+        // 8) Clicking Music bubble while lyrics off forces Music into center & Pomo into right bubble.
+        let force_music = resolve_island_slots(
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            IslandCenterOverride::PreferMusic,
+        );
+        assert!(!force_music.center_pomo && force_music.center_music);
+        assert_eq!(force_music.right, BubbleKind::Pomo);
+        assert_eq!(force_music.left, BubbleKind::Notif);
 
         // Promotion: when Music stops, Notif moves cleanly from Left to Right.
-        let promoted = resolve_island_slots(true, true, true, false, true, true);
+        let promoted = resolve_island_slots(
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            IslandCenterOverride::PreferMusic,
+        );
         assert!(promoted.center_pomo && !promoted.center_music);
         assert_eq!(promoted.right, BubbleKind::Notif);
         assert_eq!(promoted.left, BubbleKind::None);
 
         // Expanded / notice / minimal suppresses side bubbles.
-        let suppressed = resolve_island_slots(true, false, true, true, true, false);
+        let suppressed = resolve_island_slots(true, false, true, true, true, true, auto);
         assert_eq!(suppressed.right, BubbleKind::None);
         assert_eq!(suppressed.left, BubbleKind::None);
     }
