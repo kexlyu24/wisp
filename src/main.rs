@@ -19274,6 +19274,8 @@ mod tests {
     #[test]
     fn island_top_y_and_backdrop_origin_invalidation() {
         let mut s = create_test_state();
+        s.expanded = false;
+        s.progress = 0.0;
         s.settings.notch_style = 0;
         assert_eq!(s.top_y_now(), 0.0);
         s.settings.notch_style = 1;
@@ -19296,6 +19298,8 @@ mod tests {
     #[test]
     fn island_bubble_springs_promote_notif_from_left_to_right_without_duplicates() {
         let mut s = create_test_state();
+        s.expanded = false;
+        s.progress = 0.0;
         s.settings.notch_style = 1;
         s.pomo.toggle(std::time::Instant::now());
         s.media.playing = true;
@@ -19340,11 +19344,14 @@ mod tests {
 
         // Wide synced lyrics spring smoothly down to ISLAND_BUBBLE_MAX_LYRIC_W (no 1-frame snap) when a bubble activates.
         let mut s2 = create_test_state();
+        s2.expanded = false;
+        s2.progress = 0.0;
         s2.settings.notch_style = 1;
         s2.settings.collapsed_lyrics = true;
         s2.lyrics_on = true;
         s2.media.playing = true;
         s2.play_progress = 1.0;
+        s2.play_pos = 1.0;
         s2.clyric_t = 1.0;
         s2.lyrics = sample_synced_lyrics(3);
         s2.lyric_w_target = 600.0;
