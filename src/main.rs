@@ -165,6 +165,8 @@ extern "system" {
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn SetWindowDisplayAffinity(hwnd: Hwnd, affinity: u32) -> i32;
+    fn GetWindowDisplayAffinity(hwnd: Hwnd, affinity: *mut u32) -> i32;
     fn CreatePopupMenu() -> Handle;
     fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
     fn TrackPopupMenu(
@@ -1258,7 +1260,11 @@ struct State {
     backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_worker: Option<BackdropWorker>,
-    backdrop_last_h: usize,
+    backdrop_excluded: bool,
+    backdrop_exclusion_unsupported: bool,
+    backdrop_exclude_ready_at: Option<std::time::Instant>,
+    backdrop_has_frame: bool,
+    backdrop_params_dirty: bool,
     backdrop_at: Option<std::time::Instant>,
     autostart: bool,
     switch_t: [f64; 7],
@@ -1689,7 +1695,11 @@ impl State {
             backdrop_busy,
             backdrop_ready,
             backdrop_worker,
-            backdrop_last_h: 0,
+            backdrop_excluded: false,
+            backdrop_exclusion_unsupported: false,
+            backdrop_exclude_ready_at: None,
+            backdrop_has_frame: false,
+            backdrop_params_dirty: false,
             backdrop_at: None,
         }
     }
@@ -4969,47 +4979,121 @@ impl State {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
-    /// Frosted glass: while the panel shows with a see-through style, capture what is behind it a
-    /// few times a second on a persistent worker thread (reusing one capture DIB) and blur it.
-    /// Wisp's own window is not in the capture: a screen BitBlt without CAPTUREBLT skips layered windows.
-    unsafe fn update_backdrop(&mut self) {
+    /// Synchronizes `WDA_EXCLUDEFROMCAPTURE` with whether frosted-glass screen capture is needed.
+    /// Returns `true` only when capture exclusion is verified active via `GetWindowDisplayAffinity`.
+    unsafe fn sync_backdrop_exclusion(&mut self, hwnd: Hwnd) -> bool {
+        let want = needs_backdrop_capture(
+            self.smoke,
+            self.settings.bg_style,
+            self.settings.bg_opacity,
+            self.settings.bg_blur,
+        );
+        if hwnd.is_null() {
+            if !want {
+                self.backdrop_excluded = false;
+                self.backdrop_exclude_ready_at = None;
+            }
+            return self.backdrop_excluded;
+        }
+        if want {
+            if self.backdrop_excluded {
+                return true;
+            }
+            if self.backdrop_exclusion_unsupported || IsWindowVisible(hwnd) == 0 {
+                return false;
+            }
+            let ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+            let mut actual = 0u32;
+            let verified = ok
+                && GetWindowDisplayAffinity(hwnd, &mut actual) != 0
+                && actual == WDA_EXCLUDEFROMCAPTURE;
+            if verified {
+                self.backdrop_excluded = true;
+                self.backdrop_exclude_ready_at = Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(BACKDROP_EXCLUDE_SETTLE_MS),
+                );
+                return true;
+            }
+            // Reset to WDA_NONE so older Windows builds never fall back to WDA_MONITOR (black box).
+            SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            self.backdrop_exclusion_unsupported = true;
+            self.backdrop_excluded = false;
+            self.backdrop_exclude_ready_at = None;
+            diagnostics::info(
+                "backdrop",
+                "WDA_EXCLUDEFROMCAPTURE unavailable; using native translucent backdrop",
+            );
+            false
+        } else {
+            if self.backdrop_excluded {
+                SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                self.backdrop_excluded = false;
+                self.backdrop_exclude_ready_at = None;
+            }
+            false
+        }
+    }
+    /// Frosted glass: while the panel shows with a blurred translucent style (`blur > 0`, `opacity < 100`),
+    /// excludes Wisp from capture via `WDA_EXCLUDEFROMCAPTURE` so `BitBlt` only sees what is behind the
+    /// notch (preventing self-capture ghosting), reuses one fixed-size capture DIB, pauses screen grabs
+    /// during active spring motion so `DwmFlush` never stalls, and reuses the last shot on slider tweaks.
+    /// When `blur == 0` (or capture exclusion is unavailable), `paint()` uses native per-pixel alpha instead.
+    unsafe fn update_backdrop(&mut self, hwnd: Hwnd, in_motion: bool) {
+        let excluded = self.sync_backdrop_exclusion(hwnd);
         let style = self.settings.bg_style;
-        let wanted = !self.smoke
+        let wanted = excluded
             && self.fullscreen_mode == FullscreenMode::None
             && self.progress > 0.001
-            && style <= 2
-            && self.settings.bg_opacity < 100;
+            && needs_backdrop_capture(
+                self.smoke,
+                style,
+                self.settings.bg_opacity,
+                self.settings.bg_blur,
+            );
         use std::sync::atomic::Ordering;
         if !wanted {
-            if self.backdrop_last_h != 0 || self.backdrop_at.is_some() {
+            if self.backdrop_has_frame || self.backdrop_at.is_some() || self.backdrop_params_dirty {
                 if let Ok(mut b) = self.backdrop.lock() {
                     *b = None;
                 }
-                self.backdrop_last_h = 0;
+                self.backdrop_ready.store(false, Ordering::Release);
+                self.backdrop_has_frame = false;
+                self.backdrop_params_dirty = false;
                 self.backdrop_at = None;
             }
             return;
         }
+        let now = std::time::Instant::now();
+        if let Some(ready_at) = self.backdrop_exclude_ready_at {
+            if now < ready_at {
+                return;
+            }
+            self.backdrop_exclude_ready_at = None;
+        }
         let Some(worker) = &self.backdrop_worker else {
             return;
         };
-        let dib_h = (DIB_H * self.scale).ceil() as usize;
-        let active_h = ((self.panel_h.max(self.page_h(self.active_tab)) * self.scale).ceil()
-            as usize)
-            .clamp(16, dib_h);
-        // Round up to a multiple of 4 for exact quarter-size downsampling, capped at `dib_h`.
-        let h = ((active_h + 3) & !3).min(dib_h);
-        let grew = h > self.backdrop_last_h;
-        let recent = !grew
-            && self
-                .backdrop_at
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
-        if recent || self.backdrop_busy.swap(true, Ordering::AcqRel) {
+        let elapsed_ms = self
+            .backdrop_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let Some(capture_screen) = backdrop_capture_action(
+            self.backdrop_has_frame,
+            self.backdrop_params_dirty,
+            in_motion,
+            elapsed_ms,
+        ) else {
+            return;
+        };
+        if self.backdrop_busy.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.backdrop_at = Some(std::time::Instant::now());
-        self.backdrop_last_h = h;
+        if capture_screen {
+            self.backdrop_at = Some(now);
+        }
+        self.backdrop_params_dirty = false;
         let w = self.stride;
+        let h = ((DIB_H * self.scale).ceil() as usize).max(16);
         let x0 = (GetSystemMetrics(0) - w as i32) / 2;
         let tint = self
             .renderer
@@ -5027,6 +5111,7 @@ impl State {
                 blur,
                 color,
                 alpha,
+                capture_screen,
             })
             .is_err()
         {
@@ -5085,9 +5170,12 @@ impl State {
             self.bg_custom_pixels = Some((w, h, dimmed));
         }
     }
-    /// Settings that take effect outside the drawing code: motion and animations.
+    /// Settings that take effect outside the drawing code: motion, display affinity, and backdrop.
     fn apply_settings(&mut self) {
-        self.backdrop_at = None;
+        self.backdrop_params_dirty = true;
+        unsafe {
+            self.sync_backdrop_exclusion(self.main_hwnd);
+        }
         self.reduced_motion =
             self.settings.follow_windows_animations && unsafe { reduced_motion() };
         self.pomo.set_minutes(self.settings.pomo_minutes);
@@ -6274,6 +6362,75 @@ fn style_rgb(style: u32, tint: u32) -> (u32, u32, u32) {
         _ => (0, 0, 0),
     }
 }
+const WDA_NONE: u32 = 0x0000_0000;
+const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+const BACKDROP_REFRESH_MS: u64 = 500;
+const BACKDROP_EXCLUDE_SETTLE_MS: u64 = 60;
+
+/// True when settings request software frosted-glass screen capture (`Frost`/`Aura`/`Slate` with
+/// opacity < 100% and non-zero blur). `Blur = 0` uses native DWM per-pixel alpha translucency.
+fn needs_backdrop_capture(smoke: bool, bg_style: u32, bg_opacity: u32, bg_blur: u32) -> bool {
+    !smoke && bg_style <= 2 && bg_opacity < 100 && bg_blur > 0
+}
+
+/// Premultiplied BGRA pixel for native DWM translucency (`Frost`/`Aura`/`Slate` at opacity < 100%
+/// with `Blur = 0`, or while frosted capture is unavailable/warming up). Closed notch (`progress = 0`)
+/// stays opaque pure black (`0xff00_0000`) and smoothly fades in both style tint and translucency.
+fn translucent_bg_pixel(bg_rgb: (u32, u32, u32), opacity: u32, progress: f64) -> u32 {
+    let k = (progress.clamp(0., 1.) * 256.) as u32;
+    let target_a = opacity.clamp(50, 100) * 255 / 100;
+    let a = if k >= 256 {
+        target_a
+    } else {
+        255 - (((255 - target_a) * k) >> 8)
+    };
+    let r_straight = if k >= 256 {
+        bg_rgb.0
+    } else {
+        (bg_rgb.0 * k) >> 8
+    };
+    let g_straight = if k >= 256 {
+        bg_rgb.1
+    } else {
+        (bg_rgb.1 * k) >> 8
+    };
+    let b_straight = if k >= 256 {
+        bg_rgb.2
+    } else {
+        (bg_rgb.2 * k) >> 8
+    };
+    let r = (r_straight * a + 127) / 255;
+    let g = (g_straight * a + 127) / 255;
+    let b = (b_straight * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Decides what `BackdropWorker` should do on this tick:
+/// - `Some(true)`: capture a fresh screen frame + run `frost()`
+/// - `Some(false)`: reuse the cached screen capture and only re-run `frost()` (zero `BitBlt`)
+/// - `None`: skip this tick (don't stall DWM during active spring motion or cooldown)
+fn backdrop_capture_action(
+    has_frame: bool,
+    params_dirty: bool,
+    in_motion: bool,
+    elapsed_ms: Option<u64>,
+) -> Option<bool> {
+    if !has_frame {
+        if params_dirty || elapsed_ms.map_or(true, |ms| ms >= 250) {
+            return Some(true);
+        }
+        return None;
+    }
+    let stale = elapsed_ms.map_or(true, |ms| ms >= BACKDROP_REFRESH_MS);
+    if params_dirty {
+        return Some(stale && !in_motion);
+    }
+    if in_motion || !stale {
+        return None;
+    }
+    Some(true)
+}
+
 struct BackdropJob {
     x0: i32,
     w: usize,
@@ -6281,6 +6438,7 @@ struct BackdropJob {
     blur: u32,
     color: (u32, u32, u32),
     alpha: u32,
+    capture_screen: bool,
 }
 struct BackdropWorker {
     tx: std::sync::mpsc::Sender<BackdropJob>,
@@ -6297,22 +6455,45 @@ impl BackdropWorker {
             .name("wisp-backdrop".into())
             .spawn(move || unsafe {
                 let mut grabber = ScreenGrabber::new();
+                let mut last_shot: Vec<u32> = Vec::new();
+                let mut last_dims: (usize, usize) = (0, 0);
                 while let Ok(mut job) = rx.recv() {
+                    let mut need_capture = job.capture_screen;
                     while let Ok(newer) = rx.try_recv() {
+                        need_capture |= newer.capture_screen;
                         job = newer;
                     }
-                    let area = Rect {
-                        left: job.x0,
-                        top: 0,
-                        right: job.x0 + job.w as i32,
-                        bottom: job.h as i32,
-                    };
-                    if let Some(shot) = grabber.grab(area) {
-                        if shot.len() == job.w * job.h {
-                            let glass = frost(shot, job.w, job.h, job.blur, job.color, job.alpha);
-                            if let Ok(mut b) = out.lock() {
+                    let dims = (job.w, job.h);
+                    if need_capture || last_dims != dims || last_shot.len() != job.w * job.h {
+                        let area = Rect {
+                            left: job.x0,
+                            top: 0,
+                            right: job.x0 + job.w as i32,
+                            bottom: job.h as i32,
+                        };
+                        if let Some(shot) = grabber.grab(area) {
+                            if shot.len() == job.w * job.h {
+                                last_shot.clear();
+                                last_shot.extend_from_slice(shot);
+                                last_dims = dims;
+                            }
+                        }
+                    }
+                    if last_dims == dims && last_shot.len() == job.w * job.h {
+                        let glass = frost(&last_shot, job.w, job.h, job.blur, job.color, job.alpha);
+                        let mut changed = false;
+                        if let Ok(mut b) = out.lock() {
+                            changed = match b.as_ref() {
+                                Some((bw, bh, prev)) => {
+                                    *bw != job.w || *bh != job.h || *prev != glass
+                                }
+                                None => true,
+                            };
+                            if changed {
                                 *b = Some((job.w, job.h, glass));
                             }
+                        }
+                        if changed {
                             ready.store(true, std::sync::atomic::Ordering::Release);
                             wake.signal();
                         }
@@ -7072,11 +7253,13 @@ pub(crate) unsafe fn blend_mask_alpha_into(
                 }
             }
             let d = row[x as usize];
-            let mix = |dst: u32, col: u32| (dst * (255 - c) + col * c + 127) / 255;
-            row[x as usize] = 0xff000000
-                | (mix((d >> 16) & 255, r) << 16)
-                | (mix((d >> 8) & 255, g) << 8)
-                | mix(d & 255, b);
+            let da = (d >> 24) & 255;
+            let inv = 255 - c;
+            let out_a = (c + (da * inv + 127) / 255).min(255);
+            let out_r = ((r * c + ((d >> 16) & 255) * inv + 127) / 255).min(out_a);
+            let out_g = ((g * c + ((d >> 8) & 255) * inv + 127) / 255).min(out_a);
+            let out_b = ((b * c + (d & 255) * inv + 127) / 255).min(out_a);
+            row[x as usize] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
         }
     }
 }
@@ -7406,6 +7589,7 @@ unsafe fn cached_icon(s: &State, index: usize, x: f64, y: f64, color: u32, opaci
         canvas.pixels.fill(0xff000000);
         let at = |q: f64| (ICON_PAD + q / 4.) / s.scale;
         icon_with(s, &canvas.renderer, index, at(qx), at(qy), WHITE);
+        canvas.renderer.flush();
         let n = ICON_CANVAS as i32;
         let (mut x0, mut y0, mut x1, mut y1) = (n, n, 0, 0);
         for y in 0..n {
@@ -10175,10 +10359,11 @@ unsafe fn draw_quick_icon(s: &State, command: &str, x: f64, y: f64, opacity: f64
             let sr = (((src >> 16) & 255) * op + 127) / 255;
             let sg = (((src >> 8) & 255) * op + 127) / 255;
             let sb = ((src & 255) * op + 127) / 255;
-            let r = (sr + (((d >> 16) & 255) * inv + 127) / 255).min(255);
-            let g = (sg + (((d >> 8) & 255) * inv + 127) / 255).min(255);
-            let b = (sb + ((d & 255) * inv + 127) / 255).min(255);
-            *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
+            let out_a = (alpha + (((d >> 24) & 255) * inv + 127) / 255).min(255);
+            let r = (sr + (((d >> 16) & 255) * inv + 127) / 255).min(out_a);
+            let g = (sg + (((d >> 8) & 255) * inv + 127) / 255).min(out_a);
+            let b = (sb + ((d & 255) * inv + 127) / 255).min(out_a);
+            *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
         }
     }
 }
@@ -11406,7 +11591,11 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 copied_bg = true;
             }
         }
-    } else if bg_style <= 2 && s.settings.bg_opacity < 100 {
+    } else if bg_style <= 2
+        && s.settings.bg_opacity < 100
+        && s.settings.bg_blur > 0
+        && s.backdrop_excluded
+    {
         if let Ok(guard) = s.backdrop.lock() {
             if let Some((bw, bh, src)) = guard.as_ref() {
                 if *bw >= width && *bh > 0 {
@@ -11417,8 +11606,13 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         }
     }
     if !copied_bg {
+        let fill_px = if bg_style <= 2 && s.settings.bg_opacity < 100 {
+            translucent_bg_pixel((bg_r, bg_g, bg_b), s.settings.bg_opacity, s.progress)
+        } else {
+            solid
+        };
         for y in 0..height {
-            std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(solid);
+            std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(fill_px);
         }
     }
     SetBkMode(dc, 1);
@@ -12377,6 +12571,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                                 .unwrap()
                                 .set_artwork(media.artwork.as_deref());
                             artwork_changed = true;
+                            if s.settings.bg_style == 1 {
+                                s.backdrop_params_dirty = true;
+                            }
                         }
                         let visual_changed = artwork_changed
                             || new_track
@@ -12552,10 +12749,12 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 s.update_notices(hwnd, now);
                 s.update_cover(hwnd, now);
-                s.update_backdrop();
                 let backdrop_changed = s
                     .backdrop_ready
                     .swap(false, std::sync::atomic::Ordering::AcqRel);
+                if backdrop_changed {
+                    s.backdrop_has_frame = true;
+                }
                 let prev_p = s.progress;
                 let prev_w = s.panel_w;
                 let prev_play = s.play_progress;
@@ -12622,6 +12821,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.quick_drag.is_some_and(|d| d.active)
                         || s.quick_settling.is_some()
                 };
+                s.update_backdrop(hwnd, motion);
+                let backdrop_warming = s.backdrop_exclude_ready_at.is_some()
+                    && s.progress > 0.001
+                    && !exclusive_hidden;
                 let visual_ambient = ambient_visual_active(
                     s.expanded,
                     s.active_tab,
@@ -12635,7 +12838,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let ambient = if exclusive_hidden {
                     downloading_visible
                 } else {
-                    animating || visual_ambient || downloading_visible
+                    animating || visual_ambient || downloading_visible || backdrop_warming
                 };
                 let pace_target = if motion {
                     PACE_MOTION
@@ -15008,6 +15211,7 @@ fn main() {
             state.layout(hwnd);
             ShowWindow(hwnd, 4);
             ensure_topmost(hwnd);
+            state.sync_backdrop_exclusion(hwnd);
         }
         updater::health_ready();
         diagnostics::info("app", "Native window initialized successfully");
@@ -15747,7 +15951,11 @@ mod tests {
             backdrop_busy: Default::default(),
             backdrop_ready: Default::default(),
             backdrop_worker: None,
-            backdrop_last_h: 0,
+            backdrop_excluded: false,
+            backdrop_exclusion_unsupported: false,
+            backdrop_exclude_ready_at: None,
+            backdrop_has_frame: false,
+            backdrop_params_dirty: false,
             backdrop_at: None,
         }
     }
@@ -18114,6 +18322,160 @@ mod tests {
 
             DestroyWindow(notch_hwnd);
             DestroyWindow(normal_hwnd);
+        }
+    }
+
+    #[test]
+    fn backdrop_capture_policy_and_translucent_pixel_math() {
+        // Only Frost/Aura/Slate with opacity < 100% AND blur > 0 need screen capture.
+        assert!(needs_backdrop_capture(false, 0, 80, 16));
+        assert!(needs_backdrop_capture(false, 1, 70, 1));
+        assert!(needs_backdrop_capture(false, 2, 90, 30));
+        assert!(!needs_backdrop_capture(false, 0, 80, 0));
+        assert!(!needs_backdrop_capture(false, 0, 100, 16));
+        assert!(!needs_backdrop_capture(false, 3, 80, 16));
+        assert!(!needs_backdrop_capture(false, 4, 80, 16));
+        assert!(!needs_backdrop_capture(true, 0, 80, 16));
+
+        // Closed notch (progress = 0) stays opaque pure black; expanded notch is premultiplied.
+        assert_eq!(translucent_bg_pixel((14, 15, 18), 80, 0.0), 0xff00_0000);
+        let full = translucent_bg_pixel((26, 27, 30), 80, 1.0);
+        let (fa, fr, fg, fb) = (
+            (full >> 24) & 255,
+            (full >> 16) & 255,
+            (full >> 8) & 255,
+            full & 255,
+        );
+        assert_eq!(fa, 204);
+        assert!(fr <= fa && fg <= fa && fb <= fa);
+        assert_eq!((fr, fg, fb), (21, 22, 24));
+        let mid = translucent_bg_pixel((26, 27, 30), 70, 0.5);
+        let ma = (mid >> 24) & 255;
+        assert!(ma > 178 && ma < 255);
+
+        // Backdrop pacing: initial capture runs once, motion pauses BitBlt once a frame exists,
+        // parameter tweaks reuse the cached shot during motion/cooldown, settled refreshes at 500 ms.
+        assert_eq!(
+            backdrop_capture_action(false, false, true, None),
+            Some(true)
+        );
+        assert_eq!(backdrop_capture_action(false, false, true, Some(50)), None);
+        assert_eq!(
+            backdrop_capture_action(false, true, true, Some(50)),
+            Some(true)
+        );
+        assert_eq!(backdrop_capture_action(true, false, true, Some(600)), None);
+        assert_eq!(backdrop_capture_action(true, false, false, Some(200)), None);
+        assert_eq!(
+            backdrop_capture_action(true, false, false, Some(BACKDROP_REFRESH_MS)),
+            Some(true)
+        );
+        assert_eq!(
+            backdrop_capture_action(true, true, true, Some(600)),
+            Some(false)
+        );
+        assert_eq!(
+            backdrop_capture_action(true, true, false, Some(100)),
+            Some(false)
+        );
+        assert_eq!(
+            backdrop_capture_action(true, true, false, Some(BACKDROP_REFRESH_MS)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn blend_mask_alpha_into_preserves_premultiplied_translucent_destination() {
+        // Premultiplied 80% dark tint background (alpha = 0xcc, R=11, G=12, B=14).
+        let bg = 0xcc0b_0c0eu32;
+        let mut pixels = vec![bg; 4 * 4];
+        let mask = [0u8, 128, 255, 64];
+        let rect = Rect {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 3,
+        };
+        let clip = Rect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        unsafe {
+            blend_mask_alpha_into(pixels.as_mut_ptr(), 4, 4, &mask, 2, rect, clip, WHITE, 1.0);
+        }
+        // Zero-coverage and outside pixels keep exact translucent background alpha 0xcc.
+        assert_eq!(pixels[0], bg);
+        assert_eq!(pixels[1 * 4 + 1], bg);
+        // Partial coverage raises alpha smoothly between 0xcc and 0xff.
+        let half = pixels[1 * 4 + 2];
+        let half_a = (half >> 24) & 255;
+        assert!(half_a > 0xcc && half_a < 0xff);
+        // Full coverage white reaches opaque white.
+        assert_eq!(pixels[2 * 4 + 1], 0xffff_ffff);
+        // Premultiplied invariant holds for every pixel.
+        for &px in &pixels {
+            let (a, r, g, b) = (
+                (px >> 24) & 255,
+                (px >> 16) & 255,
+                (px >> 8) & 255,
+                px & 255,
+            );
+            assert!(r <= a && g <= a && b <= a);
+        }
+    }
+
+    #[test]
+    fn sync_backdrop_exclusion_enables_or_safely_falls_back_without_wda_monitor() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0x0800_0000 | 0x80000 | 0x80,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                100,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, 4);
+
+            let mut s = create_test_state();
+            s.smoke = false;
+            s.settings.bg_style = 0;
+            s.settings.bg_opacity = 80;
+            s.settings.bg_blur = 16;
+
+            let excluded = s.sync_backdrop_exclusion(hwnd);
+            let mut actual = 0u32;
+            assert_ne!(GetWindowDisplayAffinity(hwnd, &mut actual), 0);
+            if excluded {
+                assert!(s.backdrop_excluded);
+                assert!(s.backdrop_exclude_ready_at.is_some());
+                assert_eq!(actual, WDA_EXCLUDEFROMCAPTURE);
+            } else {
+                assert!(!s.backdrop_excluded);
+                assert!(s.backdrop_exclusion_unsupported);
+                assert_eq!(actual, WDA_NONE);
+            }
+
+            // Switching blur to 0 (native translucency) must clear display affinity back to WDA_NONE.
+            s.settings.bg_blur = 0;
+            assert!(!s.sync_backdrop_exclusion(hwnd));
+            assert!(!s.backdrop_excluded);
+            assert!(s.backdrop_exclude_ready_at.is_none());
+            actual = 99;
+            assert_ne!(GetWindowDisplayAffinity(hwnd, &mut actual), 0);
+            assert_eq!(actual, WDA_NONE);
+
+            DestroyWindow(hwnd);
         }
     }
 }
