@@ -2,10 +2,10 @@
 //! collapsed hit-testing, and analytical anti-aliased multi-shape silhouette masking.
 //! Kept Win32-free so every geometry and premultiplied-alpha invariant is unit-tested directly.
 
-pub(crate) const ISLAND_TOP_GAP: f64 = 8.0;
+pub(crate) const ISLAND_TOP_GAP: f64 = 10.0;
 pub(crate) const ISLAND_MINI_TOP_GAP: f64 = 0.0;
-pub(crate) const BUBBLE_GAP: f64 = 7.0;
-pub(crate) const BUBBLE_SIZE: f64 = 30.0;
+pub(crate) const BUBBLE_GAP: f64 = 8.0;
+pub(crate) const BUBBLE_SIZE: f64 = 36.0;
 pub(crate) const ISLAND_POMO_W: f64 = 204.0;
 pub(crate) const ISLAND_BUBBLE_MAX_LYRIC_W: f64 = 350.0;
 
