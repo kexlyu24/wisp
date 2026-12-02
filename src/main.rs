@@ -2045,7 +2045,7 @@ impl State {
             });
             areas.push(Rect {
                 left: screen / 2 - mini,
-                top: sliver_bottom + gap,
+                top: (sliver_bottom + gap).max(top_off),
                 right: screen / 2 + mini,
                 bottom,
             });
@@ -12618,7 +12618,8 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     let width = r.right as usize;
     let height = r.bottom as usize;
-    if is_island {
+    let top_y_px = s.px(s.top_y_now());
+    if island::use_island_silhouette(is_island, top_y_px) {
         let max_h = (DIB_H * s.scale).ceil() as usize;
         let h = height.min(max_h);
         let w = width.min(s.stride);
@@ -12671,7 +12672,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     let position = Point {
         x: (GetSystemMetrics(0) - r.right) / 2,
-        y: s.px(s.top_y_now()),
+        y: top_y_px,
     };
     let size = Size {
         x: r.right,

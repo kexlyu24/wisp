@@ -3,7 +3,7 @@
 //! Kept Win32-free so every geometry and premultiplied-alpha invariant is unit-tested directly.
 
 pub(crate) const ISLAND_TOP_GAP: f64 = 10.0;
-pub(crate) const ISLAND_MINI_TOP_GAP: f64 = 4.0;
+pub(crate) const ISLAND_MINI_TOP_GAP: f64 = 0.0;
 pub(crate) const BUBBLE_GAP: f64 = 8.0;
 pub(crate) const BUBBLE_SIZE: f64 = 36.0;
 pub(crate) const ISLAND_POMO_W: f64 = 228.0;
@@ -46,6 +46,13 @@ pub(crate) enum IslandHit {
     LeftBubble(BubbleKind),
     RightBubble(BubbleKind),
     Gap,
+}
+
+/// True when `paint()` should use the 4-corner floating Island silhouette rather than the
+/// top-edge-attached Notch silhouette. Once Minimal mode tucks the Island sliver flush to `y = 0`,
+/// it seamlessly adopts Classic Notch's sliver silhouette.
+pub(crate) fn use_island_silhouette(is_island: bool, top_y_px: i32) -> bool {
+    is_island && top_y_px > 0
 }
 
 /// Vertical screen offset (logical pt) from the top edge of the primary monitor.
@@ -327,9 +334,12 @@ mod tests {
         assert_eq!(top_y(false, 0.5, 1.0, 1.0), 0.0);
 
         assert!((top_y(true, 0.0, 0.0, 0.0) - ISLAND_TOP_GAP).abs() < 1e-9);
-        assert!((top_y(true, 1.0, 0.0, 0.0) - ISLAND_MINI_TOP_GAP).abs() < 1e-9);
+        assert!((top_y(true, 1.0, 0.0, 0.0) - 0.0).abs() < 1e-9);
         assert!((top_y(true, 1.0, 1.0, 0.0) - ISLAND_TOP_GAP).abs() < 1e-9);
         assert!((top_y(true, 1.0, 0.0, 1.0) - ISLAND_TOP_GAP).abs() < 1e-9);
+        assert!(use_island_silhouette(true, 10));
+        assert!(!use_island_silhouette(true, 0));
+        assert!(!use_island_silhouette(false, 10));
     }
 
     #[test]
