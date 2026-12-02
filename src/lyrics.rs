@@ -1,14 +1,31 @@
 //! Time-synced lyrics from LRCLIB (https://lrclib.net), falling back to NetEase Cloud Music's
 //! public web API when LRCLIB has none, fetched on a worker thread.
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
-use std::time::Duration;
-use windows::core::HSTRING;
-use windows::Foundation::Uri;
+use std::time::{Duration, Instant};
+use windows::core::{RuntimeType, HSTRING};
+use windows::Foundation::{
+    AsyncOperationWithProgressCompletedHandler, AsyncStatus, IAsyncOperationWithProgress, Uri,
+};
 use windows::Web::Http::Filters::{
     HttpBaseProtocolFilter, HttpCacheReadBehavior, HttpCacheWriteBehavior, HttpCookieUsageBehavior,
 };
 use windows::Web::Http::HttpClient;
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+
+enum WaitOutcome<T> {
+    Done(Option<T>),
+    Preempted(Request),
+    Disconnected,
+}
+
+enum FetchOutcome {
+    Done(Status),
+    Preempted(Request),
+    Disconnected,
+}
 
 pub struct Line {
     pub time: f64,
@@ -101,7 +118,14 @@ pub fn start() -> (Sender<Request>, Receiver<Reply>) {
                     }
                 }
                 status = match &client {
-                    Some(client) => fetch(client, &req),
+                    Some(client) => match fetch_with(client, &req, Some(&req_rx)) {
+                        FetchOutcome::Done(s) => s,
+                        FetchOutcome::Preempted(newer) => {
+                            pending = Some(newer);
+                            break;
+                        }
+                        FetchOutcome::Disconnected => return,
+                    },
                     None => Status::Failed,
                 };
                 if matches!(status, Status::Failed) {
@@ -135,13 +159,33 @@ pub fn start() -> (Sender<Request>, Receiver<Reply>) {
 
 /// LRCLIB first; NetEase only when LRCLIB has no synced lyrics or is unreachable. NetEase is an
 /// unofficial API, so its errors and misses just keep LRCLIB's answer (and its retries).
-fn fetch(client: &HttpClient, req: &Request) -> Status {
-    let status = lrclib(client, req);
+fn fetch_with(
+    client: &HttpClient,
+    req: &Request,
+    cancel_rx: Option<&Receiver<Request>>,
+) -> FetchOutcome {
+    let status = match lrclib_with(client, req, cancel_rx) {
+        FetchOutcome::Done(s) => s,
+        other => return other,
+    };
     match status {
         Status::NotFound | Status::Plain(_) | Status::Failed => {
-            netease(client, req).unwrap_or(status)
+            match netease_with(client, req, cancel_rx) {
+                WaitOutcome::Done(Some(s)) => FetchOutcome::Done(s),
+                WaitOutcome::Done(None) => FetchOutcome::Done(status),
+                WaitOutcome::Preempted(newer) => FetchOutcome::Preempted(newer),
+                WaitOutcome::Disconnected => FetchOutcome::Disconnected,
+            }
         }
-        _ => status,
+        _ => FetchOutcome::Done(status),
+    }
+}
+
+#[cfg(test)]
+fn fetch(client: &HttpClient, req: &Request) -> Status {
+    match fetch_with(client, req, None) {
+        FetchOutcome::Done(s) => s,
+        _ => Status::Failed,
     }
 }
 
@@ -215,23 +259,34 @@ fn lrclib_urls(req: &Request) -> Vec<String> {
 /// title+duration fallback for artist rebrands (e.g. `Jace!` <-> `iayze`), stopping at the first
 /// synced (or instrumental) answer. An overloaded server is only reported as `Failed`, never as
 /// "not found", so the worker keeps retrying.
-fn lrclib(client: &HttpClient, req: &Request) -> Status {
+fn lrclib_with(
+    client: &HttpClient,
+    req: &Request,
+    cancel_rx: Option<&Receiver<Request>>,
+) -> FetchOutcome {
     let urls = lrclib_urls(req);
 
     let (mut plain, mut unreachable): (Option<Vec<String>>, usize) = (None, 0);
     for url in urls {
-        match classify_for(http_get(client, &url), req, true) {
-            Some(status @ (Status::Synced(_) | Status::Instrumental)) => return status,
+        let resp = match http_get_with(client, &url, cancel_rx) {
+            WaitOutcome::Done(r) => r,
+            WaitOutcome::Preempted(newer) => return FetchOutcome::Preempted(newer),
+            WaitOutcome::Disconnected => return FetchOutcome::Disconnected,
+        };
+        match classify_for(resp, req, true) {
+            Some(status @ (Status::Synced(_) | Status::Instrumental)) => {
+                return FetchOutcome::Done(status);
+            }
             Some(Status::Plain(lines)) if plain.is_none() && !lines.is_empty() => {
                 plain = Some(lines);
             }
             Some(_) => {}
             // Twice busy means the whole API is overloaded; looser searches would be busy too.
             None if unreachable == 1 => {
-                return match plain {
+                return FetchOutcome::Done(match plain {
                     Some(lines) => Status::Plain(lines),
                     None => Status::Failed,
-                };
+                });
             }
             None => unreachable += 1,
         }
@@ -243,8 +298,15 @@ fn lrclib(client: &HttpClient, req: &Request) -> Status {
                 "https://lrclib.net/api/search?track_name={}",
                 encode(&title)
             );
-            match classify_for(http_get(client, &url), req, false) {
-                Some(status @ (Status::Synced(_) | Status::Instrumental)) => return status,
+            let resp = match http_get_with(client, &url, cancel_rx) {
+                WaitOutcome::Done(r) => r,
+                WaitOutcome::Preempted(newer) => return FetchOutcome::Preempted(newer),
+                WaitOutcome::Disconnected => return FetchOutcome::Disconnected,
+            };
+            match classify_for(resp, req, false) {
+                Some(status @ (Status::Synced(_) | Status::Instrumental)) => {
+                    return FetchOutcome::Done(status);
+                }
                 Some(Status::Plain(lines)) if plain.is_none() && !lines.is_empty() => {
                     plain = Some(lines);
                 }
@@ -253,20 +315,26 @@ fn lrclib(client: &HttpClient, req: &Request) -> Status {
             }
         }
     }
-    if let Some(lines) = plain {
+    FetchOutcome::Done(if let Some(lines) = plain {
         Status::Plain(lines)
     } else if unreachable > 0 {
         Status::Failed
     } else {
         Status::NotFound
-    }
+    })
 }
 
 /// Searches NetEase for the track and reads its LRC; `None` when nothing matches closely or the
 /// API does not answer.
-fn netease(client: &HttpClient, req: &Request) -> Option<Status> {
-    if let Some(status) = netease_search(client, req) {
-        return Some(status);
+fn netease_with(
+    client: &HttpClient,
+    req: &Request,
+    cancel_rx: Option<&Receiver<Request>>,
+) -> WaitOutcome<Status> {
+    match netease_search_with(client, req, cancel_rx) {
+        WaitOutcome::Done(Some(status)) => return WaitOutcome::Done(Some(status)),
+        WaitOutcome::Done(None) => {}
+        other => return other,
     }
     let clean = clean_title(&req.title);
     let primary = primary_artist(&req.artist);
@@ -280,41 +348,69 @@ fn netease(client: &HttpClient, req: &Request) -> Option<Status> {
                 duration: req.duration,
                 fresh: req.fresh,
             };
-            if let Some(status) = netease_search(client, &fallback) {
-                return Some(status);
+            match netease_search_with(client, &fallback, cancel_rx) {
+                WaitOutcome::Done(Some(status)) => return WaitOutcome::Done(Some(status)),
+                WaitOutcome::Done(None) => {}
+                other => return other,
             }
         }
     }
-    None
+    WaitOutcome::Done(None)
 }
 
-fn netease_search(client: &HttpClient, req: &Request) -> Option<Status> {
+#[cfg(test)]
+fn netease(client: &HttpClient, req: &Request) -> Option<Status> {
+    match netease_with(client, req, None) {
+        WaitOutcome::Done(s) => s,
+        _ => None,
+    }
+}
+
+fn netease_search_with(
+    client: &HttpClient,
+    req: &Request,
+    cancel_rx: Option<&Receiver<Request>>,
+) -> WaitOutcome<Status> {
     let query = format!(
         "{} {}",
         primary_artist(&req.artist),
         clean_title(&req.title)
     );
-    let (code, body) = http_get(
+    let (code, body) = match http_get_with(
         client,
         &format!(
             "https://music.163.com/api/search/get?s={}&type=1&limit=10",
             encode(&query)
         ),
-    )?;
-    let id = if code == 200 {
-        pick_song(&body, req)?
-    } else {
-        return None;
+        cancel_rx,
+    ) {
+        WaitOutcome::Done(Some(r)) => r,
+        WaitOutcome::Done(None) => return WaitOutcome::Done(None),
+        WaitOutcome::Preempted(newer) => return WaitOutcome::Preempted(newer),
+        WaitOutcome::Disconnected => return WaitOutcome::Disconnected,
     };
-    let (code, body) = http_get(
+    let Some(id) = (if code == 200 {
+        pick_song(&body, req)
+    } else {
+        None
+    }) else {
+        return WaitOutcome::Done(None);
+    };
+    let (code, body) = match http_get_with(
         client,
         &format!("https://music.163.com/api/song/lyric?id={}&lv=1&tv=-1", id),
-    )?;
-    if code == 200 {
+        cancel_rx,
+    ) {
+        WaitOutcome::Done(Some(r)) => r,
+        WaitOutcome::Done(None) => return WaitOutcome::Done(None),
+        WaitOutcome::Preempted(newer) => return WaitOutcome::Preempted(newer),
+        WaitOutcome::Disconnected => return WaitOutcome::Disconnected,
+    };
+    WaitOutcome::Done(if code == 200 {
         netease_lyrics(&body)
     } else {
         None
-    }
+    })
 }
 
 /// The id of the first search result whose title, artist and length all match the request.
@@ -1005,6 +1101,46 @@ fn write_cache(req: &Request, status: &Status) {
     let _ = std::fs::write(path, text);
 }
 
+/// Removes expired `#notfound <timestamp>` cache files in `%APPDATA%\Wisp\lyrics`.
+/// Skips larger files without reading them, so real cached lyrics are never touched.
+pub fn prune_expired_cache() {
+    if let Some(dir) = crate::tasks::data_path("lyrics") {
+        prune_expired_cache_in(&dir, now_secs());
+    }
+}
+
+fn prune_expired_cache_in(dir: &Path, now: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("lrc") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() >= 256 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let first = text.lines().next().unwrap_or("").trim();
+        if let Some(ts) = first
+            .strip_prefix("#notfound ")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if now.saturating_sub(ts) >= NOT_FOUND_TTL && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Without cookies or the shared WinINet cache: once NetEase's `NMTID` cookie is sent back, its
 /// search ignores the query and returns unrelated songs. We keep our own disk cache anyway.
 fn http_client() -> Option<HttpClient> {
@@ -1025,19 +1161,105 @@ fn http_client() -> Option<HttpClient> {
     Some(client)
 }
 
-fn http_get(client: &HttpClient, url: &str) -> Option<(i32, String)> {
-    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
-    let response = client.GetAsync(&uri).ok()?.get().ok()?;
-    let code = response.StatusCode().ok()?.0;
-    let body = response
-        .Content()
-        .ok()?
-        .ReadAsStringAsync()
-        .ok()?
-        .get()
-        .ok()?
-        .to_string();
-    Some((code, body))
+fn await_async_op<T, P>(
+    op: &IAsyncOperationWithProgress<T, P>,
+    deadline: Instant,
+    cancel_rx: Option<&Receiver<Request>>,
+) -> WaitOutcome<T>
+where
+    T: RuntimeType + 'static,
+    P: RuntimeType + 'static,
+{
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    if op.Status().ok() == Some(AsyncStatus::Started) {
+        if op
+            .SetCompleted(&AsyncOperationWithProgressCompletedHandler::new(
+                move |_sender, _args| {
+                    let _ = done_tx.send(());
+                    Ok(())
+                },
+            ))
+            .is_err()
+        {
+            if op.Status().ok() == Some(AsyncStatus::Completed) {
+                return WaitOutcome::Done(op.GetResults().ok());
+            }
+            let _ = op.Cancel();
+            return WaitOutcome::Done(None);
+        }
+    } else {
+        let _ = done_tx.send(());
+    }
+    loop {
+        if done_rx.try_recv().is_ok() || op.Status().ok() != Some(AsyncStatus::Started) {
+            return WaitOutcome::Done(op.GetResults().ok());
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            let _ = op.Cancel();
+            return WaitOutcome::Done(None);
+        }
+        if let Some(rx) = cancel_rx {
+            match rx.recv_timeout(rem.min(Duration::from_millis(20))) {
+                Ok(newer) => {
+                    let _ = op.Cancel();
+                    return WaitOutcome::Preempted(newer);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let _ = op.Cancel();
+                    return WaitOutcome::Disconnected;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            match done_rx.recv_timeout(rem) {
+                Ok(()) => return WaitOutcome::Done(op.GetResults().ok()),
+                Err(_) => {
+                    let _ = op.Cancel();
+                    return WaitOutcome::Done(None);
+                }
+            }
+        }
+    }
+}
+
+fn http_get_with(
+    client: &HttpClient,
+    url: &str,
+    cancel_rx: Option<&Receiver<Request>>,
+) -> WaitOutcome<(i32, String)> {
+    if let Some(rx) = cancel_rx {
+        match rx.try_recv() {
+            Ok(newer) => return WaitOutcome::Preempted(newer),
+            Err(TryRecvError::Disconnected) => return WaitOutcome::Disconnected,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+    let Ok(uri) = Uri::CreateUri(&HSTRING::from(url)) else {
+        return WaitOutcome::Done(None);
+    };
+    let Ok(get_op) = client.GetAsync(&uri) else {
+        return WaitOutcome::Done(None);
+    };
+    let deadline = Instant::now() + HTTP_TIMEOUT;
+    let response = match await_async_op(&get_op, deadline, cancel_rx) {
+        WaitOutcome::Done(Some(r)) => r,
+        WaitOutcome::Done(None) => return WaitOutcome::Done(None),
+        WaitOutcome::Preempted(newer) => return WaitOutcome::Preempted(newer),
+        WaitOutcome::Disconnected => return WaitOutcome::Disconnected,
+    };
+    let Ok(code) = response.StatusCode().map(|c| c.0) else {
+        return WaitOutcome::Done(None);
+    };
+    let Ok(read_op) = response.Content().and_then(|c| c.ReadAsStringAsync()) else {
+        return WaitOutcome::Done(None);
+    };
+    match await_async_op(&read_op, deadline, cancel_rx) {
+        WaitOutcome::Done(Some(body)) => WaitOutcome::Done(Some((code, body.to_string()))),
+        WaitOutcome::Done(None) => WaitOutcome::Done(None),
+        WaitOutcome::Preempted(newer) => WaitOutcome::Preempted(newer),
+        WaitOutcome::Disconnected => WaitOutcome::Disconnected,
+    }
 }
 
 fn parse_entry(item: &serde_json::Value) -> Status {
@@ -1131,11 +1353,6 @@ pub fn parse_record_for(json: &str, req: &Request, require_artist: bool) -> Stat
         }
         let mut best: Option<((u8, u8, u8, i64), Status)> = None;
         for item in items {
-            let status = parse_entry(item);
-            let tier = status_tier(&status);
-            if tier >= 3 {
-                continue;
-            }
             let item_title = item["trackName"]
                 .as_str()
                 .or_else(|| item["name"].as_str())
@@ -1149,6 +1366,11 @@ pub fn parse_record_for(json: &str, req: &Request, require_artist: bool) -> Stat
             else {
                 continue;
             };
+            let status = parse_entry(item);
+            let tier = status_tier(&status);
+            if tier >= 3 {
+                continue;
+            }
             let item_dur = item["duration"].as_f64().unwrap_or(0.);
             let dur_diff = if req.duration > 0 && item_dur > 0. {
                 (item_dur - req.duration as f64).abs()
@@ -1176,11 +1398,6 @@ pub fn parse_record_for(json: &str, req: &Request, require_artist: bool) -> Stat
     let req_album = normalize(&req.album);
     let mut matches: Vec<(String, bool, (u8, i64), Status)> = Vec::new();
     for item in items {
-        let status = parse_entry(item);
-        let tier = status_tier(&status);
-        if tier >= 3 {
-            continue;
-        }
         let item_title = item["trackName"]
             .as_str()
             .or_else(|| item["name"].as_str())
@@ -1194,6 +1411,11 @@ pub fn parse_record_for(json: &str, req: &Request, require_artist: bool) -> Stat
         }
         let dur_diff = (item_dur - req.duration as f64).abs();
         if dur_diff > 3. {
+            continue;
+        }
+        let status = parse_entry(item);
+        let tier = status_tier(&status);
+        if tier >= 3 {
             continue;
         }
         let item_artist = normalize(&primary_artist(item["artistName"].as_str().unwrap_or("")));
@@ -1969,5 +2191,33 @@ mod tests {
             parse_record_for(eye_results, &eye_req, true),
             Status::Synced(ref l) if l[0].text == "1:58 version"
         ));
+    }
+
+    #[test]
+    fn prune_expired_cache_removes_only_expired_notfound() {
+        let dir = std::env::temp_dir().join(format!("wisp-lyrics-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_700_100_000u64;
+        let expired = dir.join("expired.lrc");
+        let fresh = dir.join("fresh.lrc");
+        let synced = dir.join("synced.lrc");
+        let other = dir.join("note.txt");
+        std::fs::write(
+            &expired,
+            format!("#notfound {}\n", now - NOT_FOUND_TTL - 10),
+        )
+        .unwrap();
+        std::fs::write(&fresh, format!("#notfound {}\n", now - 60)).unwrap();
+        std::fs::write(&synced, "#synced\n[00:01.00]Hello\n").unwrap();
+        std::fs::write(&other, format!("#notfound {}\n", now - NOT_FOUND_TTL - 10)).unwrap();
+
+        let removed = prune_expired_cache_in(&dir, now);
+        assert_eq!(removed, 1);
+        assert!(!expired.exists());
+        assert!(fresh.exists());
+        assert!(synced.exists());
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

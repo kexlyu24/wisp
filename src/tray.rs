@@ -5,10 +5,13 @@ use crate::{
 };
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 type Handle = *mut c_void;
 
 const TRAY_DARK_PNG: &[u8] = include_bytes!("../assets/icons/wisp-tray-dark.png");
 const TRAY_LIGHT_PNG: &[u8] = include_bytes!("../assets/icons/wisp-tray-light.png");
+static DARK_RGBA: OnceLock<Option<image::RgbaImage>> = OnceLock::new();
+static LIGHT_RGBA: OnceLock<Option<image::RgbaImage>> = OnceLock::new();
 
 /// Window message the shell sends for tray-icon mouse events (lParam holds the mouse message).
 pub const CALLBACK: u32 = 0x8010;
@@ -84,14 +87,17 @@ extern "system" {
 pub struct Tray {
     hwnd: Handle,
     icon: Handle,
+    last_theme: (bool, i32),
     taskbar_created: u32,
 }
 
 impl Tray {
     pub unsafe fn new(hwnd: Handle) -> Self {
+        let last_theme = current_theme();
         let tray = Self {
             hwnd,
-            icon: make_icon(),
+            icon: make_icon_for(last_theme),
+            last_theme,
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
         };
         tray.add();
@@ -117,10 +123,15 @@ impl Tray {
     pub fn is_taskbar_created(&self, msg: u32) -> bool {
         msg != 0 && msg == self.taskbar_created
     }
-    /// Redraws the icon for the current light/dark taskbar.
+    /// Redraws the icon only when the taskbar light/dark theme or small-icon metric actually changed.
     pub unsafe fn refresh_theme(&mut self) {
+        let theme = current_theme();
+        if theme == self.last_theme {
+            return;
+        }
+        self.last_theme = theme;
         let old = self.icon;
-        self.icon = make_icon();
+        self.icon = make_icon_for(theme);
         Shell_NotifyIconW(1, &self.data(2));
         DestroyIcon(old);
     }
@@ -180,17 +191,17 @@ fn light_taskbar() -> bool {
     }
 }
 
-/// Decodes an embedded PNG into premultiplied BGRA pixels scaled cleanly to `size × size`.
-pub(crate) fn decode_icon_bgra(bytes: &[u8], size: u32) -> Option<Vec<u32>> {
+fn rgba_to_premul_bgra(img: &image::RgbaImage, size: u32) -> Vec<u32> {
     let size = size.max(1);
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let resized = if img.width() == size && img.height() == size {
+    let resized;
+    let src = if img.width() == size && img.height() == size {
         img
     } else {
-        image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3)
+        resized = image::imageops::resize(img, size, size, image::imageops::FilterType::Lanczos3);
+        &resized
     };
     let mut out = Vec::with_capacity((size * size) as usize);
-    for px in resized.pixels() {
+    for px in src.pixels() {
         let [r, g, b, a] = px.0;
         let a32 = a as u32;
         let pr = (r as u32 * a32 + 127) / 255;
@@ -198,12 +209,41 @@ pub(crate) fn decode_icon_bgra(bytes: &[u8], size: u32) -> Option<Vec<u32>> {
         let pb = (b as u32 * a32 + 127) / 255;
         out.push((a32 << 24) | (pr << 16) | (pg << 8) | pb);
     }
-    Some(out)
+    out
+}
+
+fn cached_dark_bgra(size: u32) -> Option<Vec<u32>> {
+    let img = DARK_RGBA
+        .get_or_init(|| {
+            image::load_from_memory(TRAY_DARK_PNG)
+                .ok()
+                .map(|i| i.to_rgba8())
+        })
+        .as_ref()?;
+    Some(rgba_to_premul_bgra(img, size))
+}
+
+fn cached_light_bgra(size: u32) -> Option<Vec<u32>> {
+    let img = LIGHT_RGBA
+        .get_or_init(|| {
+            image::load_from_memory(TRAY_LIGHT_PNG)
+                .ok()
+                .map(|i| i.to_rgba8())
+        })
+        .as_ref()?;
+    Some(rgba_to_premul_bgra(img, size))
+}
+
+/// Decodes an embedded PNG into premultiplied BGRA pixels scaled cleanly to `size × size`.
+#[allow(dead_code)]
+pub(crate) fn decode_icon_bgra(bytes: &[u8], size: u32) -> Option<Vec<u32>> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    Some(rgba_to_premul_bgra(&img, size))
 }
 
 /// Decodes the dark-surface Wisp W mark for in-app dark UI (e.g. Settings popup titlebar).
 pub(crate) fn titlebar_mark_bgra(size: u32) -> Option<Vec<u32>> {
-    decode_icon_bgra(TRAY_DARK_PNG, size)
+    cached_dark_bgra(size)
 }
 
 /// Builds a Win32 `HICON` from premultiplied BGRA pixels of dimensions `size × size`.
@@ -249,21 +289,24 @@ unsafe fn hicon_from_bgra(src: &[u32], size: i32) -> Handle {
 /// Creates a Win32 window `HICON` for Wisp (used by `WispNotch` and `WispSettings` window classes).
 pub(crate) unsafe fn make_window_icon(size: i32) -> Handle {
     let size = size.max(16);
-    match decode_icon_bgra(TRAY_LIGHT_PNG, size as u32) {
+    match cached_light_bgra(size as u32) {
         Some(bgra) => hicon_from_bgra(&bgra, size),
         None => null_mut(),
     }
 }
 
+unsafe fn current_theme() -> (bool, i32) {
+    (light_taskbar(), GetSystemMetrics(49).max(16))
+}
+
 /// Wisp tray icon: uses the notch+W icon on light taskbars and the vibrant W mark on dark ones.
-unsafe fn make_icon() -> Handle {
-    let size = GetSystemMetrics(49).max(16);
-    let bytes = if light_taskbar() {
-        TRAY_LIGHT_PNG
+unsafe fn make_icon_for((light, size): (bool, i32)) -> Handle {
+    let bgra = if light {
+        cached_light_bgra(size as u32)
     } else {
-        TRAY_DARK_PNG
+        cached_dark_bgra(size as u32)
     };
-    match decode_icon_bgra(bytes, size as u32) {
+    match bgra {
         Some(bgra) => hicon_from_bgra(&bgra, size),
         None => null_mut(),
     }
@@ -287,5 +330,7 @@ mod tests {
                 assert!((p & 0xff) <= a);
             }
         }
+        assert_eq!(cached_dark_bgra(24), decode_icon_bgra(TRAY_DARK_PNG, 24));
+        assert_eq!(cached_light_bgra(24), decode_icon_bgra(TRAY_LIGHT_PNG, 24));
     }
 }

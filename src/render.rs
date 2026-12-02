@@ -8,6 +8,7 @@ struct Startup {
     background: i32,
     codecs: i32,
 }
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct Point {
     x: f32,
@@ -84,12 +85,21 @@ struct ArtCache {
     n: usize,
     pixels: Vec<u32>,
 }
+/// Pre-scaled, pre-rounded notification icon (premultiplied BGRA), keyed by its shared `Arc`
+/// identity (verified via `Weak::upgrade` + `Arc::ptr_eq` to prevent address reuse) and pixel size.
+struct NotifIconCache {
+    source: std::sync::Weak<[u32]>,
+    key: (usize, i32, i32),
+    n: usize,
+    pixels: Vec<u32>,
+}
 pub struct Renderer {
     target: *mut u32,
     target_w: usize,
     target_h: usize,
     clip: std::cell::Cell<Option<(usize, usize, usize, usize)>>,
-    art_cache: std::cell::RefCell<Option<ArtCache>>,
+    art_cache: std::cell::RefCell<Vec<ArtCache>>,
+    notif_icon_cache: std::cell::RefCell<Vec<NotifIconCache>>,
     token: usize,
     image: Handle,
     graphics: Handle,
@@ -112,7 +122,8 @@ impl Renderer {
             target_w: width,
             target_h: height.unsigned_abs() as usize,
             clip: std::cell::Cell::new(None),
-            art_cache: Default::default(),
+            art_cache: std::cell::RefCell::new(Vec::with_capacity(4)),
+            notif_icon_cache: std::cell::RefCell::new(Vec::with_capacity(16)),
             token: 0,
             image: null_mut(),
             graphics: null_mut(),
@@ -191,7 +202,10 @@ impl Renderer {
     unsafe fn fill(&self, color: u32) {
         GdipSetSolidFillColor(self.brush, argb(color));
         GdipFillPath(self.graphics, self.brush, self.path);
-        GdipFlush(self.graphics, 1);
+    }
+    /// Flushes any queued GDI+ commands on this renderer's surface once at frame boundaries.
+    pub unsafe fn flush(&self) {
+        GdipFlush(self.graphics, 0);
     }
     /// Clips subsequent GDI+ draws to a logical-pixel rectangle; pair with `reset_clip()`.
     pub unsafe fn set_clip(&self, x: f64, y: f64, w: f64, h: f64) {
@@ -287,7 +301,6 @@ impl Renderer {
         self.rounded(x, y, w, h, r);
         GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
         GdipFillPath(self.graphics, self.brush, self.path);
-        GdipFlush(self.graphics, 1);
         self.ensure_opaque_rect(x, y, w, h);
     }
     /// Alpha-blended annulus segment keeping touched destination pixels opaque (`0xff` alpha).
@@ -348,7 +361,6 @@ impl Renderer {
         GdipClosePathFigure(self.path);
         GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
         GdipFillPath(self.graphics, self.brush, self.path);
-        GdipFlush(self.graphics, 1);
         self.ensure_opaque_rect(cx - r, cy - r, 2. * r, 2. * r);
     }
     /// Filled annulus segment: `sweep` degrees clockwise from `start` (0 = +x, -90 = top).
@@ -398,19 +410,32 @@ impl Renderer {
         GdipSetPenColor(self.pen, argb(color));
         GdipSetPenWidth(self.pen, width as f32 * self.scale);
         GdipDrawPath(self.graphics, self.pen, self.path);
-        GdipFlush(self.graphics, 1);
     }
-    /// Open (or closed) polyline stroke.
+    /// Open (or closed) polyline stroke. Uses a stack buffer for ≤16 points to avoid heap allocation.
     pub unsafe fn stroke(&self, points: &[(f64, f64)], closed: bool, width: f64, color: u32) {
-        let points: Vec<Point> = points
-            .iter()
-            .map(|&(x, y)| Point {
-                x: x as f32 * self.scale,
-                y: y as f32 * self.scale,
-            })
-            .collect();
+        if points.is_empty() {
+            return;
+        }
         GdipResetPath(self.path);
-        GdipAddPathLine2(self.path, points.as_ptr(), points.len() as i32);
+        if points.len() <= 16 {
+            let mut stack = [Point { x: 0., y: 0. }; 16];
+            for (dst, &(x, y)) in stack.iter_mut().zip(points.iter()) {
+                *dst = Point {
+                    x: x as f32 * self.scale,
+                    y: y as f32 * self.scale,
+                };
+            }
+            GdipAddPathLine2(self.path, stack.as_ptr(), points.len() as i32);
+        } else {
+            let pts: Vec<Point> = points
+                .iter()
+                .map(|&(x, y)| Point {
+                    x: x as f32 * self.scale,
+                    y: y as f32 * self.scale,
+                })
+                .collect();
+            GdipAddPathLine2(self.path, pts.as_ptr(), pts.len() as i32);
+        }
         if closed {
             GdipClosePathFigure(self.path);
         }
@@ -479,7 +504,6 @@ impl Renderer {
         GdipSetPenColor(self.pen, argb_alpha(color, alpha));
         GdipSetPenWidth(self.pen, width as f32 * self.scale);
         GdipDrawPath(self.graphics, self.pen, self.path);
-        GdipFlush(self.graphics, 1);
         let pad = width * 0.5 + 1.;
         self.ensure_opaque_rect(x - pad, y - pad, w + 2. * pad, h + 2. * pad);
     }
@@ -561,12 +585,11 @@ impl Renderer {
         GdipAddPathPolygon(self.path, pts.as_ptr(), N as i32);
         GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
         GdipFillPath(self.graphics, self.brush, self.path);
-        GdipFlush(self.graphics, 1);
         self.ensure_opaque_rect(min_x, min_y, max_x - min_x, max_y - min_y);
     }
     pub unsafe fn set_artwork(&mut self, pixels: Option<&[u32]>) {
         self.clear_art();
-        self.art_cache.replace(None);
+        self.art_cache.borrow_mut().clear();
         if let Some(pixels) = pixels {
             self.art_pixels.clear();
             self.art_pixels.extend_from_slice(pixels);
@@ -608,12 +631,27 @@ impl Renderer {
                 qy as i32,
             );
             let mut cached = self.art_cache.borrow_mut();
-            if cached.as_ref().map_or(true, |c| c.key != key) {
-                *cached = self.render_art(key, ps, radius, qx / 4., qy / 4.);
-            }
-            if let Some(cache) = cached.as_ref() {
-                self.blit_premultiplied(&cache.pixels, cache.n, ix as i64 - 1, iy as i64 - 1);
-                return true;
+            let hit = if let Some(pos) = cached.iter().position(|c| c.key == key) {
+                let last = cached.len() - 1;
+                if pos != last {
+                    let entry = cached.remove(pos);
+                    cached.push(entry);
+                }
+                true
+            } else if let Some(entry) = self.render_art(key, ps, radius, qx / 4., qy / 4.) {
+                if cached.len() >= 4 {
+                    cached.remove(0);
+                }
+                cached.push(entry);
+                true
+            } else {
+                false
+            };
+            if hit {
+                if let Some(cache) = cached.last() {
+                    self.blit_premultiplied(&cache.pixels, cache.n, ix as i64 - 1, iy as i64 - 1);
+                    return true;
+                }
             }
         }
         self.rounded(x, y, size, size, radius);
@@ -686,11 +724,9 @@ impl Renderer {
                 null_mut(),
             );
             GdipResetClip(self.graphics);
-            GdipFlush(self.graphics, 1);
             self.ensure_opaque_rect(x, y, size, size);
             return true;
         }
-        GdipFlush(self.graphics, 1);
         true
     }
     /// Notification icon: `ICON_PX`² premultiplied BGRA with real transparency.
@@ -775,11 +811,73 @@ impl Renderer {
         if radius > 0. {
             GdipResetClip(self.graphics);
         }
-        GdipFlush(self.graphics, 1);
         self.ensure_opaque_rect(x, y, size, size);
         true
     }
+    /// Draws a shared notification icon using a cached pre-scaled, pre-rounded premultiplied bitmap,
+    /// avoiding per-frame GDI+ bitmap creation, bicubic scaling, and rounded clipping in Notification Center.
+    pub unsafe fn draw_icon_arc(
+        &self,
+        pixels: &std::sync::Arc<[u32]>,
+        x: f64,
+        y: f64,
+        size: f64,
+        radius: f64,
+        opacity: f64,
+    ) -> bool {
+        let src_n = crate::notify::ICON_PX;
+        if pixels.len() != src_n * src_n || opacity <= 0.001 || size <= 0. {
+            return false;
+        }
+        let sc = self.scale as f64;
+        let (px, py, ps) = (x * sc, y * sc, size * sc);
+        if ps <= 0. || ps > 512. {
+            return false;
+        }
+        let key = (
+            std::sync::Arc::as_ptr(pixels) as *const u32 as usize,
+            (ps * 4.).round() as i32,
+            (radius * sc * 4.).round() as i32,
+        );
+        let mut cache = self.notif_icon_cache.borrow_mut();
+        let hit = if let Some(pos) = cache.iter().position(|c| {
+            c.key == key
+                && c.source
+                    .upgrade()
+                    .is_some_and(|arc| std::sync::Arc::ptr_eq(&arc, pixels))
+        }) {
+            let last = cache.len() - 1;
+            if pos != last {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            true
+        } else if let Some(entry) = self.render_notif_icon(pixels, key, ps, radius) {
+            cache.retain(|c| c.source.strong_count() > 0);
+            if cache.len() >= 32 {
+                cache.remove(0);
+            }
+            cache.push(entry);
+            true
+        } else {
+            false
+        };
+        if hit {
+            if let Some(entry) = cache.last() {
+                self.blit_premultiplied_alpha(
+                    &entry.pixels,
+                    entry.n,
+                    px.round() as i64 - 1,
+                    py.round() as i64 - 1,
+                    opacity,
+                );
+                return true;
+            }
+        }
+        false
+    }
     /// Draws an icon directly from a BGRA pixel slice, clipped to a rounded rectangle or circle.
+    #[allow(dead_code)]
     pub unsafe fn draw_icon_slice(
         &self,
         pixels: &[u32],
@@ -864,9 +962,90 @@ impl Renderer {
             GdipResetClip(self.graphics);
         }
         GdipDisposeImage(bitmap);
-        GdipFlush(self.graphics, 1);
         self.ensure_opaque_rect(x, y, size, size);
         true
+    }
+    /// Renders a scaled, optionally rounded notification icon once into its own premultiplied bitmap.
+    unsafe fn render_notif_icon(
+        &self,
+        src: &std::sync::Arc<[u32]>,
+        key: (usize, i32, i32),
+        ps: f64,
+        radius: f64,
+    ) -> Option<NotifIconCache> {
+        let src_n = crate::notify::ICON_PX;
+        let n = ps.ceil() as usize + 3;
+        let mut pixels = vec![0u32; n * n];
+        let mut src_bmp = null_mut();
+        if GdipCreateBitmapFromScan0(
+            src_n as i32,
+            src_n as i32,
+            src_n as i32 * 4,
+            0xE200B,
+            src.as_ptr() as *mut _,
+            &mut src_bmp,
+        ) != 0
+            || src_bmp.is_null()
+        {
+            return None;
+        }
+        let mut dst_bmp = null_mut();
+        if GdipCreateBitmapFromScan0(
+            n as i32,
+            n as i32,
+            n as i32 * 4,
+            0xE200B,
+            pixels.as_mut_ptr().cast(),
+            &mut dst_bmp,
+        ) != 0
+            || dst_bmp.is_null()
+        {
+            GdipDisposeImage(src_bmp);
+            return None;
+        }
+        let mut graphics = null_mut();
+        if GdipGetImageGraphicsContext(dst_bmp, &mut graphics) != 0 || graphics.is_null() {
+            GdipDisposeImage(dst_bmp);
+            GdipDisposeImage(src_bmp);
+            return None;
+        }
+        if GdipSetSmoothingMode(graphics, 5) != 0 {
+            GdipSetSmoothingMode(graphics, 4);
+        }
+        GdipSetPixelOffsetMode(graphics, 4);
+        GdipSetInterpolationMode(graphics, 7);
+        let sc = self.scale as f64;
+        if radius > 0. {
+            self.rounded(1. / sc, 1. / sc, ps / sc, ps / sc, radius);
+            GdipSetClipPath(graphics, self.path, 0);
+        }
+        let nf = src_n as f32;
+        GdipDrawImageRectRect(
+            graphics,
+            src_bmp,
+            1.,
+            1.,
+            ps as f32,
+            ps as f32,
+            0.,
+            0.,
+            nf,
+            nf,
+            2,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        GdipFlush(graphics, 1);
+        GdipDeleteGraphics(graphics);
+        GdipDisposeImage(dst_bmp);
+        GdipDisposeImage(src_bmp);
+        Some(NotifIconCache {
+            source: std::sync::Arc::downgrade(src),
+            key,
+            n,
+            pixels,
+        })
     }
     /// Fills the rounded artwork into its own small premultiplied bitmap at the given sub-pixel phase.
     unsafe fn render_art(
@@ -920,33 +1099,81 @@ impl Renderer {
     }
     /// Source-over blend of premultiplied pixels into the frame at (`left`, `top`), clipped to it.
     unsafe fn blit_premultiplied(&self, src: &[u32], n: usize, left: i64, top: i64) {
+        self.blit_premultiplied_alpha(src, n, left, top, 1.0);
+    }
+    /// Source-over blend of premultiplied pixels scaled by `opacity` into the frame at (`left`, `top`),
+    /// honoring both target bounds and any active `set_clip()` rectangle.
+    unsafe fn blit_premultiplied_alpha(
+        &self,
+        src: &[u32],
+        n: usize,
+        left: i64,
+        top: i64,
+        opacity: f64,
+    ) {
+        let op = (opacity.clamp(0., 1.) * 255.).round() as u32;
+        if op == 0 || self.target.is_null() || self.target_w == 0 || self.target_h == 0 {
+            return;
+        }
+        let (cx0, cy0, cx1, cy1) = self
+            .clip
+            .get()
+            .unwrap_or((0, 0, self.target_w, self.target_h));
+        let (cx0, cy0, cx1, cy1) = (cx0 as i64, cy0 as i64, cx1 as i64, cy1 as i64);
+        let y0 = top.max(cy0);
+        let y1 = (top + n as i64).min(cy1);
+        let x0 = left.max(cx0);
+        let x1 = (left + n as i64).min(cx1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let frame = std::slice::from_raw_parts_mut(self.target, self.target_w * self.target_h);
-        for row in 0..n as i64 {
-            let y = top + row;
-            if y < 0 || y >= self.target_h as i64 {
-                continue;
+        if op == 255 {
+            for y in y0..y1 {
+                let srow = (y - top) as usize * n;
+                let drow = y as usize * self.target_w;
+                for x in x0..x1 {
+                    let p = src[srow + (x - left) as usize];
+                    let a = p >> 24;
+                    if a == 0 {
+                        continue;
+                    }
+                    let d = &mut frame[drow + x as usize];
+                    if a == 255 {
+                        *d = p;
+                        continue;
+                    }
+                    let k = 255 - a;
+                    let r = (((p >> 16) & 255) + (((*d >> 16) & 255) * k + 127) / 255).min(255);
+                    let g = (((p >> 8) & 255) + (((*d >> 8) & 255) * k + 127) / 255).min(255);
+                    let b = ((p & 255) + ((*d & 255) * k + 127) / 255).min(255);
+                    *d = 0xff00_0000 | (r << 16) | (g << 8) | b;
+                }
             }
-            for col in 0..n as i64 {
-                let x = left + col;
-                if x < 0 || x >= self.target_w as i64 {
-                    continue;
+        } else {
+            for y in y0..y1 {
+                let srow = (y - top) as usize * n;
+                let drow = y as usize * self.target_w;
+                for x in x0..x1 {
+                    let p = src[srow + (x - left) as usize];
+                    let a = p >> 24;
+                    if a == 0 {
+                        continue;
+                    }
+                    let alpha = (a * op + 127) / 255;
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let d = &mut frame[drow + x as usize];
+                    let k = 255 - alpha;
+                    let sr = (((p >> 16) & 255) * op + 127) / 255;
+                    let sg = (((p >> 8) & 255) * op + 127) / 255;
+                    let sb = ((p & 255) * op + 127) / 255;
+                    let r = (sr + (((*d >> 16) & 255) * k + 127) / 255).min(255);
+                    let g = (sg + (((*d >> 8) & 255) * k + 127) / 255).min(255);
+                    let b = (sb + ((*d & 255) * k + 127) / 255).min(255);
+                    *d = 0xff00_0000 | (r << 16) | (g << 8) | b;
                 }
-                let p = src[(row as usize) * n + col as usize];
-                let a = p >> 24;
-                if a == 0 {
-                    continue;
-                }
-                let d = &mut frame[y as usize * self.target_w + x as usize];
-                if a == 255 {
-                    *d = p;
-                    continue;
-                }
-                let k = 255 - a;
-                let ch = |shift: u32| {
-                    (((p >> shift) & 255) + (((*d >> shift) & 255) * k + 127) / 255).min(255)
-                        << shift
-                };
-                *d = 0xff000000 | ch(16) | ch(8) | ch(0);
             }
         }
     }
@@ -1067,6 +1294,41 @@ mod tests {
             r.polygon_alpha([(0., 0.), (10., 0.), (5., 10.)], 0x00ff_ffff, f64::NAN);
             assert_eq!(pixels, before);
             r.round_alpha(-10., -10., 30., 30., 6., 0x00ff_ffff, 0.2);
+            assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
+        }
+    }
+
+    #[test]
+    fn draw_icon_arc_caches_scaled_icon_and_respects_opacity_and_clip() {
+        let bg = 0xff20_2024u32;
+        let mut pixels = vec![bg; 64 * 64];
+        let src_n = crate::notify::ICON_PX;
+        let icon: std::sync::Arc<[u32]> = vec![0xffff_4020u32; src_n * src_n].into();
+        unsafe {
+            let r = Renderer::new(pixels.as_mut_ptr(), 64, 64, 1.0);
+            assert!(r.draw_icon_arc(&icon, 16., 16., 32., 8., 1.0));
+            assert_eq!(r.notif_icon_cache.borrow().len(), 1);
+            // Center of icon is painted opaque red-orange, background stays untouched.
+            assert_eq!(pixels[32 * 64 + 32] >> 24, 0xff);
+            assert_ne!(pixels[32 * 64 + 32], bg);
+            assert_eq!(pixels[2 * 64 + 2], bg);
+
+            // Second draw at half opacity hits the same cache slot without re-rendering.
+            pixels.fill(bg);
+            assert!(r.draw_icon_arc(&icon, 16., 16., 32., 8., 0.5));
+            assert_eq!(r.notif_icon_cache.borrow().len(), 1);
+            let mid = pixels[32 * 64 + 32];
+            assert_eq!(mid >> 24, 0xff);
+            let r_ch = (mid >> 16) & 0xff;
+            assert!(r_ch > 0x20 && r_ch < 0xff);
+
+            // Clip rect prevents writes outside the clipped region.
+            pixels.fill(bg);
+            r.set_clip(0., 0., 24., 64.);
+            assert!(r.draw_icon_arc(&icon, 16., 16., 32., 8., 1.0));
+            r.reset_clip();
+            assert_eq!(pixels[32 * 64 + 40], bg);
+            assert_ne!(pixels[32 * 64 + 20], bg);
             assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
         }
     }
