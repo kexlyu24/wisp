@@ -761,7 +761,7 @@ const AGENDA_BTN_Y: f64 = 138.;
 const AGENDA_ROW_H: f64 = 28.;
 /// Steps of the time picker, in minutes.
 const AGENDA_STEP: u32 = 15;
-const DIB_W: f64 = EXP_W + 48.;
+const DIB_W: f64 = EXP_W + 96.;
 const TODO_W: f64 = 440.;
 const POMO_W: f64 = 440.;
 const QUICK_W: f64 = 440.;
@@ -1264,6 +1264,17 @@ struct State {
     backdrop_params_dirty: bool,
     backdrop_at: Option<std::time::Instant>,
     backdrop_active_until: Option<std::time::Instant>,
+    bubble_r_t: f64,
+    bubble_r_v: f64,
+    bubble_r_kind: island::BubbleKind,
+    bubble_r_hover: f64,
+    bubble_r_hover_v: f64,
+    bubble_l_t: f64,
+    bubble_l_v: f64,
+    bubble_l_kind: island::BubbleKind,
+    bubble_l_hover: f64,
+    bubble_l_hover_v: f64,
+    bubble_hovered: i8,
     autostart: bool,
     switch_t: [f64; 7],
     switch_v: [f64; 7],
@@ -1697,6 +1708,17 @@ impl State {
             backdrop_params_dirty: false,
             backdrop_at: None,
             backdrop_active_until: None,
+            bubble_r_t: 0.,
+            bubble_r_v: 0.,
+            bubble_r_kind: island::BubbleKind::None,
+            bubble_r_hover: 0.,
+            bubble_r_hover_v: 0.,
+            bubble_l_t: 0.,
+            bubble_l_v: 0.,
+            bubble_l_kind: island::BubbleKind::None,
+            bubble_l_hover: 0.,
+            bubble_l_hover_v: 0.,
+            bubble_hovered: 0,
         }
     }
     fn px(&self, n: f64) -> i32 {
@@ -1741,10 +1763,12 @@ impl State {
         }
     }
     /// The collapsed notch shows the sung line while lyrics are switched on and a synced line is current.
+    /// In Island mode, an active Pomodoro timer occupies the center pill so collapsed lyrics yield to it.
     fn collapsed_lyrics_active(&self) -> bool {
         self.settings.collapsed_lyrics
             && self.lyrics_on
             && self.media.playing
+            && !(self.is_island() && self.pomo.active())
             && matches!(self.lyrics, lyrics::Status::Synced(_))
             && self.lyric_target() >= 0.
     }
@@ -2264,9 +2288,48 @@ impl State {
             _ => {}
         }
     }
+    fn island_slots(&self) -> island::IslandSlots {
+        let collapsed_clean = !self.expanded
+            && !self.notice_shown()
+            && !self.covered
+            && self.mini_t < 0.05
+            && self.progress < 0.05;
+        island::resolve_island_slots(
+            self.is_island(),
+            collapsed_clean,
+            self.pomo.active(),
+            self.media.playing,
+            self.notif_unread && !self.notif_history.is_empty(),
+        )
+    }
+    fn island_geometry(&self) -> island::IslandGeometry {
+        island::compute_island_geometry(
+            self.is_island(),
+            self.main_pill_w_now(),
+            self.panel_h_now(),
+            self.bubble_l_t,
+            self.bubble_r_t,
+            self.progress,
+            DIB_W,
+        )
+    }
     /// Current window width in logical pixels.
     /// The closed notch's normal width (clock, music, timer, lyric line), before minimal mode or a notification.
     fn col_base_w(&self) -> f64 {
+        if self.is_island() {
+            let slots = self.island_slots();
+            let has_bubble = slots.right != island::BubbleKind::None
+                || slots.left != island::BubbleKind::None
+                || self.bubble_r_t > 0.01
+                || self.bubble_l_t > 0.01;
+            let lyric_w =
+                self.lyric_w
+                    .min(island::effective_lyric_cap(true, has_bubble, MAX_LYRIC_W));
+            let music_w = CLOCK_W
+                + (COL_W - CLOCK_W) * self.play_progress
+                + (lyric_w - COL_W).max(0.) * self.clyric_t;
+            return music_w + (island::ISLAND_POMO_W - music_w) * self.timer_t;
+        }
         CLOCK_W
             + (COL_W - CLOCK_W) * self.play_progress.max(self.timer_t)
             + (self.lyric_w - COL_W).max(0.) * self.clyric_t
@@ -2276,9 +2339,12 @@ impl State {
         let mini = base + (MINI_W - base) * self.mini_t;
         mini + (NOTICE_W - mini) * self.notice_t.max(0.)
     }
-    fn panel_w_now(&self) -> f64 {
+    fn main_pill_w_now(&self) -> f64 {
         let c = self.col_w_now();
         (c + (self.panel_w - c) * self.progress).min(DIB_W)
+    }
+    fn panel_w_now(&self) -> f64 {
+        self.island_geometry().total_w
     }
     /// Opacity and horizontal slide for a page during a page switch. The outgoing page fades out
     /// early while the incoming one fades in late, so the two never read as a double exposure.
@@ -3638,13 +3704,77 @@ impl State {
         let shelf_animating = self.advance_shelf_anim(dt);
         let quick_ui_animating = self.advance_quick_anim(dt);
         let notif_ui_animating = self.advance_notif_anim(dt);
+        let slots = self.island_slots();
+        let br_target = if slots.right != island::BubbleKind::None {
+            self.bubble_r_kind = slots.right;
+            1.
+        } else {
+            0.
+        };
+        let bl_target = if slots.left != island::BubbleKind::None {
+            self.bubble_l_kind = slots.left;
+            1.
+        } else {
+            0.
+        };
+        let mut bubble_animating = spring_to(
+            &mut self.bubble_r_t,
+            &mut self.bubble_r_v,
+            br_target,
+            18.,
+            0.85,
+            self.reduced_motion,
+            dt,
+        );
+        bubble_animating |= spring_to(
+            &mut self.bubble_l_t,
+            &mut self.bubble_l_v,
+            bl_target,
+            18.,
+            0.85,
+            self.reduced_motion,
+            dt,
+        );
+        if self.bubble_r_t < 0.005 && slots.right == island::BubbleKind::None {
+            self.bubble_r_kind = island::BubbleKind::None;
+        }
+        if self.bubble_l_t < 0.005 && slots.left == island::BubbleKind::None {
+            self.bubble_l_kind = island::BubbleKind::None;
+        }
+        let mut bubble_hover_animating = spring_to(
+            &mut self.bubble_r_hover,
+            &mut self.bubble_r_hover_v,
+            if self.bubble_hovered == 1 && self.bubble_r_t > 0.2 {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.9,
+            self.reduced_motion,
+            dt,
+        );
+        bubble_hover_animating |= spring_to(
+            &mut self.bubble_l_hover,
+            &mut self.bubble_l_hover_v,
+            if self.bubble_hovered == -1 && self.bubble_l_t > 0.2 {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.9,
+            self.reduced_motion,
+            dt,
+        );
         self.ui_animating = pomo_animating
             || music_animating
             || cal_animating
             || todo_animating
             || shelf_animating
             || quick_ui_animating
-            || notif_ui_animating;
+            || notif_ui_animating
+            || bubble_hover_animating;
         geom_animating
             || play_animating
             || tab_animating
@@ -3658,6 +3788,7 @@ impl State {
             || clyric_animating
             || notice_animating
             || mini_animating
+            || bubble_animating
             || settings_animating
             || settings_win_animating
             || agenda_animating
@@ -4697,7 +4828,7 @@ impl State {
                 if self.notif_history.len() > 50 {
                     self.notif_history.pop();
                 }
-                if self.active_tab != TAB_NOTIF {
+                if should_mark_notif_unread(self.expanded, self.active_tab) {
                     self.notif_unread = true;
                     self.notif_bell_bounce = 1.0;
                 } else {
@@ -13220,6 +13351,8 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let prev_ct = s.clyric_t;
                 let prev_nt = s.notice_t;
                 let prev_mini = s.mini_t;
+                let prev_br = s.bubble_r_t;
+                let prev_bl = s.bubble_l_t;
                 let prev_tab = s.tab_t;
                 let prev_lt = s.lyrics_t;
                 let prev_ls = s.lyric_scroll;
@@ -13237,7 +13370,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.lyric_w != prev_lw
                     || s.clyric_t != prev_ct
                     || s.notice_t != prev_nt
-                    || s.mini_t != prev_mini;
+                    || s.mini_t != prev_mini
+                    || s.bubble_r_t != prev_br
+                    || s.bubble_l_t != prev_bl;
                 if (animating || backdrop_changed) && s.fullscreen_mode != FullscreenMode::Exclusive
                 {
                     if animating && resized {
@@ -13282,6 +13417,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     && s.backdrop_active_until.is_some_and(|t| now < t);
                 s.update_backdrop(hwnd, resized, motion, backdrop_active);
                 let backdrop_ambient = backdrop_active && s.backdrop_active_until.is_some();
+                let music_bubble_visible = (s.bubble_r_kind == island::BubbleKind::Music
+                    && s.bubble_r_t > 0.05)
+                    || (s.bubble_l_kind == island::BubbleKind::Music && s.bubble_l_t > 0.05);
                 let visual_ambient = ambient_visual_active(
                     s.expanded,
                     s.active_tab,
@@ -13289,6 +13427,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.reduced_motion,
                     s.collapsed_fade(),
                     s.timer_t,
+                    music_bubble_visible,
                 );
                 let downloading_visible =
                     s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading;
@@ -14843,8 +14982,14 @@ const PACE_MOTION: u8 = 2;
 /// Ambient animation cadence (~30 Hz) for steady waveform / scrubber / download bar updates.
 const AMBIENT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 
-/// True when a continuous ambient visual (playing waveform or Music scrubber) is currently visible
-/// and needs steady `PACE_AMBIENT` repaints even after all springs have settled.
+/// True when an incoming notification should light up the unread badge/bubble: always when
+/// collapsed (even if Notifications was the last opened tab) or when another tab is open.
+fn should_mark_notif_unread(expanded: bool, active_tab: usize) -> bool {
+    !expanded || active_tab != TAB_NOTIF
+}
+
+/// True when a continuous ambient visual (playing waveform, Music scrubber, or Music side bubble)
+/// is currently visible and needs steady `PACE_AMBIENT` repaints even after all springs settle.
 fn ambient_visual_active(
     expanded: bool,
     active_tab: usize,
@@ -14852,6 +14997,7 @@ fn ambient_visual_active(
     reduced_motion: bool,
     collapsed_fade: f64,
     timer_t: f64,
+    music_bubble_visible: bool,
 ) -> bool {
     if !media_playing || reduced_motion {
         return false;
@@ -14859,7 +15005,7 @@ fn ambient_visual_active(
     if expanded {
         active_tab == TAB_MUSIC
     } else {
-        collapsed_fade > 0.001 && timer_t < 0.999
+        collapsed_fade > 0.001 && (timer_t < 0.999 || music_bubble_visible)
     }
 }
 
@@ -16411,6 +16557,17 @@ mod tests {
             backdrop_params_dirty: false,
             backdrop_at: None,
             backdrop_active_until: None,
+            bubble_r_t: 0.,
+            bubble_r_v: 0.,
+            bubble_r_kind: island::BubbleKind::None,
+            bubble_r_hover: 0.,
+            bubble_r_hover_v: 0.,
+            bubble_l_t: 0.,
+            bubble_l_v: 0.,
+            bubble_l_kind: island::BubbleKind::None,
+            bubble_l_hover: 0.,
+            bubble_l_hover_v: 0.,
+            bubble_hovered: 0,
         }
     }
 
@@ -18302,26 +18459,40 @@ mod tests {
     #[test]
     fn ambient_visual_active_gates_paused_hidden_and_inactive_tabs() {
         // Playing music on the active Music page animates the waveform/scrubber.
-        assert!(ambient_visual_active(true, TAB_MUSIC, true, false, 0., 0.));
+        assert!(ambient_visual_active(
+            true, TAB_MUSIC, true, false, 0., 0., false
+        ));
         // Paused music never triggers ambient repaints, even on the Music page.
         assert!(!ambient_visual_active(
-            true, TAB_MUSIC, false, false, 1., 0.
+            true, TAB_MUSIC, false, false, 1., 0., false
         ));
         // Expanded non-Music tabs do not show the waveform, so they drop to PACE_IDLE once settled.
         for tab in [TAB_CAL, TAB_TODO, TAB_POMO, TAB_SHELF, TAB_QUICK, TAB_NOTIF] {
-            assert!(!ambient_visual_active(true, tab, true, false, 1., 0.));
+            assert!(!ambient_visual_active(
+                true, tab, true, false, 1., 0., false
+            ));
         }
         // Collapsed playing notch only needs ambient repaints while the waveform is visible.
-        assert!(ambient_visual_active(false, TAB_MUSIC, true, false, 1., 0.));
-        assert!(!ambient_visual_active(
-            false, TAB_MUSIC, true, false, 0., 0.
+        assert!(ambient_visual_active(
+            false, TAB_MUSIC, true, false, 1., 0., false
         ));
         assert!(!ambient_visual_active(
-            false, TAB_MUSIC, true, false, 1., 1.
+            false, TAB_MUSIC, true, false, 0., 0., false
+        ));
+        assert!(!ambient_visual_active(
+            false, TAB_MUSIC, true, false, 1., 1., false
+        ));
+        // Island Music side bubble keeps waveform at PACE_AMBIENT even while Pomodoro fills center pill.
+        assert!(ambient_visual_active(
+            false, TAB_POMO, true, false, 1., 1., true
         ));
         // Reduced motion disables continuous ambient repaints in all states.
-        assert!(!ambient_visual_active(true, TAB_MUSIC, true, true, 1., 0.));
-        assert!(!ambient_visual_active(false, TAB_MUSIC, true, true, 1., 0.));
+        assert!(!ambient_visual_active(
+            true, TAB_MUSIC, true, true, 1., 0., false
+        ));
+        assert!(!ambient_visual_active(
+            false, TAB_MUSIC, true, true, 1., 0., true
+        ));
     }
 
     #[test]
@@ -18933,6 +19104,49 @@ mod tests {
         assert_eq!(s.top_y_now(), island::ISLAND_TOP_GAP);
         assert!(backdrop_capture_origin_changed(0, 10));
         assert!(!backdrop_capture_origin_changed(10, 10));
+    }
+
+    #[test]
+    fn notif_unread_marks_when_collapsed_even_if_last_tab_was_notif() {
+        assert!(should_mark_notif_unread(false, TAB_NOTIF));
+        assert!(should_mark_notif_unread(true, TAB_MUSIC));
+        assert!(!should_mark_notif_unread(true, TAB_NOTIF));
+    }
+
+    #[test]
+    fn island_bubble_springs_promote_notif_from_left_to_right_without_duplicates() {
+        let mut s = create_test_state();
+        s.settings.notch_style = 1;
+        s.pomo.toggle(std::time::Instant::now());
+        s.media.playing = true;
+        s.notif_unread = true;
+        s.notif_history.push(notify::Notice {
+            aumid: String::new(),
+            app: "Mail".into(),
+            title: "Hello".into(),
+            body: "World".into(),
+            icon: None,
+            picture: false,
+            circle: false,
+            arrival: 0,
+        });
+        for _ in 0..120 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.bubble_r_kind, island::BubbleKind::Music);
+        assert_eq!(s.bubble_l_kind, island::BubbleKind::Notif);
+        assert!(s.bubble_r_t > 0.99);
+        assert!(s.bubble_l_t > 0.99);
+
+        // Stopping music promotes Notif cleanly from left to right with no duplicate bubbles.
+        s.media.playing = false;
+        for _ in 0..120 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.bubble_r_kind, island::BubbleKind::Notif);
+        assert!(s.bubble_r_t > 0.99);
+        assert!(s.bubble_l_t < 0.01);
+        assert_eq!(s.bubble_l_kind, island::BubbleKind::None);
     }
 
     #[test]
