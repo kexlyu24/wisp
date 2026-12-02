@@ -18412,8 +18412,8 @@ mod tests {
         let half = pixels[1 * 4 + 2];
         let half_a = (half >> 24) & 255;
         assert!(half_a > 0xcc && half_a < 0xff);
-        // Full coverage white reaches opaque white.
-        assert_eq!(pixels[2 * 4 + 1], 0xffff_ffff);
+        // Full coverage reaches opaque WHITE (rgb(245, 245, 247) -> 0xfff5_f5f7 in BGRA).
+        assert_eq!(pixels[2 * 4 + 1], 0xfff5_f5f7);
         // Premultiplied invariant holds for every pixel.
         for &px in &pixels {
             let (a, r, g, b) = (
