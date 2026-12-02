@@ -1276,6 +1276,7 @@ struct State {
     cover_gen: u64,
     fullscreen_mode: FullscreenMode,
     fullscreen_checked: Option<std::time::Instant>,
+    topmost_blocked_by: Hwnd,
 }
 impl State {
     unsafe fn new(hwnd: Hwnd, smoke: bool, drop_target: *mut DropTarget) -> Self {
@@ -1669,6 +1670,7 @@ impl State {
             cover_gen: 0,
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
+            topmost_blocked_by: null_mut(),
             settings: loaded_settings,
             main_hwnd: hwnd,
             settings_win: settings_win::SettingsWindow::new(),
@@ -1797,6 +1799,7 @@ impl State {
             return;
         }
         self.fullscreen_mode = next;
+        self.topmost_blocked_by = null_mut();
         match next {
             FullscreenMode::Exclusive => {
                 self.collapse_for_fullscreen();
@@ -1830,6 +1833,7 @@ impl State {
                     self.layout(hwnd);
                     if prev == FullscreenMode::Exclusive {
                         ShowWindow(hwnd, 4);
+                        ensure_topmost(hwnd);
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -1841,10 +1845,31 @@ impl State {
                         self.layout(hwnd);
                         ShowWindow(hwnd, 4);
                     }
+                    restore_topmost(hwnd, self.settings_win.hwnd());
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             }
         }
+    }
+    /// Self-heals topmost Z-order on normal desktop if Windows strips `WS_EX_TOPMOST` or
+    /// stacks a visible non-topmost window above the notch (e.g. after DWM/shell/fullscreen
+    /// transitions). Stops retrying if a higher OS band window cannot be crossed.
+    unsafe fn maintain_topmost(&mut self, hwnd: Hwnd) {
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            self.topmost_blocked_by = null_mut();
+            return;
+        }
+        let lost_flag = (GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TOPMOST) == 0;
+        let blocker = topmost_blocker(hwnd, self.settings_win.hwnd());
+        if !lost_flag && blocker.is_null() {
+            self.topmost_blocked_by = null_mut();
+            return;
+        }
+        if !lost_flag && blocker == self.topmost_blocked_by {
+            return;
+        }
+        restore_topmost(hwnd, self.settings_win.hwnd());
+        self.topmost_blocked_by = topmost_blocker(hwnd, self.settings_win.hwnd());
     }
     /// Polls primary-monitor fullscreen state every 250 ms so Exclusive fullscreen games hide Wisp
     /// completely and Windowed/Borderless fullscreen games keep Wisp visible as a click-through HUD.
@@ -1861,6 +1886,9 @@ impl State {
         self.fullscreen_checked = Some(now);
         let next = detect_fullscreen_mode(hwnd, self.settings_win.hwnd());
         self.apply_fullscreen_mode(hwnd, next);
+        if self.fullscreen_mode == FullscreenMode::None {
+            self.maintain_topmost(hwnd);
+        }
     }
     /// Checks a few times a second on a persistent worker thread whether the closed notch would
     /// cover another window (say, a maximized browser's tabs). A change must be seen twice in a
@@ -5328,15 +5356,11 @@ impl State {
         }
         let w = self.px(self.panel_w_now());
         let h = self.px(self.panel_h_now());
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            (GetSystemMetrics(0) - w) / 2,
-            0,
-            w,
-            h,
-            0x10 | 0x04,
+        let (after, flags) = layout_zorder(
+            self.fullscreen_mode,
+            self.modal_dialog_open || self.menu_active,
         );
+        SetWindowPos(hwnd, after, (GetSystemMetrics(0) - w) / 2, 0, w, h, flags);
     }
 }
 impl Drop for State {
@@ -12164,6 +12188,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
             if let Some(path) = picked {
                 s.apply_imported_custom_bg(&path, hwnd);
             }
+            if s.fullscreen_mode == FullscreenMode::None {
+                ensure_topmost(hwnd);
+            }
             if s.settings_win.is_open() {
                 settings_win::SettingsWindow::paint(s);
             }
@@ -12188,6 +12215,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 SetForegroundWindow(hwnd);
                 SetFocus(hwnd);
+            }
+            if s.fullscreen_mode == FullscreenMode::None {
+                ensure_topmost(hwnd);
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
@@ -14114,6 +14144,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 if let Some(tray) = &s.tray {
                     tray.add();
                 }
+                if s.fullscreen_mode == FullscreenMode::None {
+                    restore_topmost(hwnd, s.settings_win.hwnd());
+                }
                 return 0;
             }
             0x7e | 0x2e0 => {
@@ -14248,18 +14281,47 @@ struct ForegroundInfo {
     style: u32,
     ex_style: u32,
 }
+const HWND_TOPMOST: isize = -1;
+const HWND_NOTOPMOST: isize = -2;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+
+fn layout_zorder(mode: FullscreenMode, modal_or_menu: bool) -> (Hwnd, u32) {
+    if mode == FullscreenMode::None && !modal_or_menu {
+        (HWND_TOPMOST as Hwnd, SWP_NOACTIVATE)
+    } else {
+        (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+    }
+}
+
 fn is_desktop_or_shell_class(class: &str) -> bool {
     matches!(
         class,
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
     )
 }
+fn is_topmost_ignored_class(class: &str) -> bool {
+    is_desktop_or_shell_class(class)
+        || matches!(
+            class,
+            "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "ForegroundStaging"
+                | "MultitaskingViewFrame"
+                | "TaskListThumbnailWnd"
+                | "Shell_InputSwitchTopLevelWindow"
+        )
+}
 fn classify_fullscreen_mode(info: &ForegroundInfo) -> FullscreenMode {
     const QUNS_BUSY: u32 = 2;
     const QUNS_RUNNING_D3D_FULL_SCREEN: u32 = 3;
     const QUNS_PRESENTATION_MODE: u32 = 4;
     const WS_CAPTION: u32 = 0x00C0_0000;
-    const WS_EX_TOPMOST: u32 = 0x0000_0008;
 
     if info.is_own || info.is_desktop_or_shell || !info.visible_and_unminimized {
         return FullscreenMode::None;
@@ -14363,10 +14425,86 @@ unsafe fn detect_fullscreen_mode(own: Hwnd, settings_hwnd: Hwnd) -> FullscreenMo
 }
 unsafe fn set_click_through(hwnd: Hwnd, enable: bool) {
     let ex = GetWindowLongPtrW(hwnd, -20) as u32;
-    let next = if enable { ex | 0x20 } else { ex & !0x20 };
+    let next = if enable {
+        ex | WS_EX_TRANSPARENT
+    } else {
+        ex & !WS_EX_TRANSPARENT
+    };
     if next != ex {
         SetWindowLongPtrW(hwnd, -20, next as isize);
-        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, 0x0037);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+/// Places `hwnd` in the `HWND_TOPMOST` Z-order band without moving, resizing, or stealing focus.
+unsafe fn ensure_topmost(hwnd: Hwnd) {
+    if !hwnd.is_null() {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST as Hwnd,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+/// Returns the first visible non-topmost desktop window currently stacked above `hwnd`
+/// (`GW_HWNDPREV`), or null if none is found.
+unsafe fn topmost_blocker(hwnd: Hwnd, settings_hwnd: Hwnd) -> Hwnd {
+    if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+        return null_mut();
+    }
+    let mut w = GetWindow(hwnd, 3);
+    while !w.is_null() {
+        if w != settings_hwnd
+            && IsWindowVisible(w) != 0
+            && IsIconic(w) == 0
+            && (GetWindowLongPtrW(w, -20) as u32 & (WS_EX_TOPMOST | WS_EX_TRANSPARENT)) == 0
+            && !cloaked(w)
+        {
+            let mut r = Rect::default();
+            GetWindowRect(w, &mut r);
+            if r.right > r.left && r.bottom > r.top {
+                let mut name = [0u16; 64];
+                let len = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+                let class = String::from_utf16_lossy(&name[..len]);
+                if !is_topmost_ignored_class(&class) {
+                    return w;
+                }
+            }
+        }
+        w = GetWindow(w, 3);
+    }
+    null_mut()
+}
+/// Re-asserts `HWND_TOPMOST` without stealing focus. If a visible non-topmost window remains
+/// above `hwnd` after a plain `HWND_TOPMOST` call (Windows 11 DWM Z-order desync), cycles
+/// `HWND_NOTOPMOST` -> `HWND_TOPMOST` synchronously to force a Z-order refresh.
+unsafe fn restore_topmost(hwnd: Hwnd, settings_hwnd: Hwnd) {
+    if hwnd.is_null() {
+        return;
+    }
+    ensure_topmost(hwnd);
+    if !topmost_blocker(hwnd, settings_hwnd).is_null() {
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST as Hwnd,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        ensure_topmost(hwnd);
     }
 }
 fn eq_wide_ascii(wide: &[u16], ascii: &[u8]) -> bool {
@@ -14869,6 +15007,7 @@ fn main() {
         if state.fullscreen_mode != FullscreenMode::Exclusive {
             state.layout(hwnd);
             ShowWindow(hwnd, 4);
+            ensure_topmost(hwnd);
         }
         updater::health_ready();
         diagnostics::info("app", "Native window initialized successfully");
@@ -15589,6 +15728,7 @@ mod tests {
             cover_gen: 0,
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
+            topmost_blocked_by: null_mut(),
             settings: settings::Settings::default(),
             main_hwnd: null_mut(),
             settings_win: settings_win::SettingsWindow::new(),
@@ -17472,14 +17612,16 @@ mod tests {
             assert!(s.notice.is_none());
             assert!(s.notices.is_empty());
 
-            // Exclusive -> Borderless: restores visibility with WS_EX_TRANSPARENT active.
+            // Exclusive -> Borderless: restores visibility with WS_EX_TRANSPARENT and WS_EX_TOPMOST active.
             s.apply_fullscreen_mode(hwnd, FullscreenMode::Borderless);
             assert_ne!(IsWindowVisible(hwnd), 0);
-            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TRANSPARENT, 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
 
-            // Borderless -> None: strips WS_EX_TRANSPARENT immediately, remains visible.
+            // Borderless -> None: strips WS_EX_TRANSPARENT immediately, stays visible and topmost.
             s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
-            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TRANSPARENT, 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
             assert_ne!(IsWindowVisible(hwnd), 0);
 
             // None -> Exclusive -> None: hides and restores cleanly without click-through stuck.
@@ -17487,7 +17629,8 @@ mod tests {
             assert_eq!(IsWindowVisible(hwnd), 0);
             s.apply_fullscreen_mode(hwnd, FullscreenMode::None);
             assert_ne!(IsWindowVisible(hwnd), 0);
-            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & 0x20, 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TRANSPARENT, 0);
+            assert_ne!(GetWindowLongPtrW(hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
 
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);
@@ -17843,5 +17986,134 @@ mod tests {
         s.shelf_dirty = false;
         s.remove_folder_child(0, 0);
         assert!(s.shelf_dirty);
+    }
+
+    #[test]
+    fn notch_layout_and_watchdog_keep_topmost_above_normal_windows() {
+        // Pure Z-order policy: normal desktop re-asserts HWND_TOPMOST without activating;
+        // Borderless/Exclusive and active modal dialogs/tray menus keep SWP_NOZORDER.
+        assert_eq!(
+            layout_zorder(FullscreenMode::None, false),
+            (HWND_TOPMOST as Hwnd, SWP_NOACTIVATE)
+        );
+        assert_eq!(
+            layout_zorder(FullscreenMode::None, true),
+            (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+        );
+        assert_eq!(
+            layout_zorder(FullscreenMode::Borderless, false),
+            (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+        );
+        assert_eq!(
+            layout_zorder(FullscreenMode::Exclusive, false),
+            (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+        );
+
+        assert!(is_topmost_ignored_class("Shell_TrayWnd"));
+        assert!(is_topmost_ignored_class("Windows.UI.Core.CoreWindow"));
+        assert!(is_topmost_ignored_class("XamlExplorerHostIslandWindow"));
+        assert!(!is_topmost_ignored_class("Chrome_WidgetWin_1"));
+        assert!(!is_topmost_ignored_class("STATIC"));
+
+        unsafe {
+            let class = wide("STATIC");
+            let normal_hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                320,
+                200,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            let notch_hwnd = CreateWindowExW(
+                0x0800_0000 | 0x80 | WS_EX_TOPMOST,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                COL_W as i32,
+                COL_H as i32,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!normal_hwnd.is_null() && !notch_hwnd.is_null());
+            ShowWindow(normal_hwnd, 4);
+            ShowWindow(notch_hwnd, 4);
+            ensure_topmost(notch_hwnd);
+
+            let mut s = create_test_state();
+            s.smoke = false;
+
+            assert_ne!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            assert!(topmost_blocker(notch_hwnd, null_mut()).is_null());
+
+            // Demote the notch behind a normal non-topmost window.
+            let demote = || {
+                SetWindowPos(
+                    notch_hwnd,
+                    HWND_NOTOPMOST as Hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                SetWindowPos(
+                    normal_hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            };
+
+            demote();
+            assert_eq!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            assert!(!topmost_blocker(notch_hwnd, null_mut()).is_null());
+            assert_ne!(topmost_blocker(notch_hwnd, normal_hwnd), normal_hwnd);
+
+            // Normal desktop layout() re-asserts HWND_TOPMOST immediately without activating.
+            s.fullscreen_mode = FullscreenMode::None;
+            s.layout(notch_hwnd);
+            assert_ne!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            assert!(topmost_blocker(notch_hwnd, null_mut()).is_null());
+
+            // Borderless mode layout() keeps SWP_NOZORDER so game swapchains are never poked.
+            demote();
+            s.fullscreen_mode = FullscreenMode::Borderless;
+            s.layout(notch_hwnd);
+            assert_eq!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+
+            // Active modal dialog or tray menu keeps SWP_NOZORDER so the notch won't cover them.
+            s.fullscreen_mode = FullscreenMode::None;
+            s.modal_dialog_open = true;
+            s.layout(notch_hwnd);
+            assert_eq!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            s.modal_dialog_open = false;
+            s.menu_active = true;
+            s.layout(notch_hwnd);
+            assert_eq!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            s.menu_active = false;
+
+            // Idle watchdog self-heals a demoted notch even without any resize/layout call.
+            s.maintain_topmost(notch_hwnd);
+            assert_ne!(GetWindowLongPtrW(notch_hwnd, -20) as u32 & WS_EX_TOPMOST, 0);
+            assert!(topmost_blocker(notch_hwnd, null_mut()).is_null());
+            assert!(s.topmost_blocked_by.is_null());
+
+            DestroyWindow(notch_hwnd);
+            DestroyWindow(normal_hwnd);
+        }
     }
 }
