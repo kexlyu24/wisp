@@ -165,8 +165,6 @@ extern "system" {
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
-    fn SetWindowDisplayAffinity(hwnd: Hwnd, affinity: u32) -> i32;
-    fn GetWindowDisplayAffinity(hwnd: Hwnd, affinity: *mut u32) -> i32;
     fn CreatePopupMenu() -> Handle;
     fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
     fn TrackPopupMenu(
@@ -1255,14 +1253,12 @@ struct State {
     bg_custom_worker: Option<CustomBgWorker>,
     bg_custom_gen: u64,
     /// Frosted glass: the blurred, tinted capture `(bw, bh, pixels)` of what is behind the panel
-    /// (opaque), updated on a persistent worker thread reusing one capture DIB so frames never stall.
+    /// (opaque), captured via Windows Magnification API excluding Wisp's own window so frames never
+    /// ghost or stall the UI thread.
     backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
     backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_worker: Option<BackdropWorker>,
-    backdrop_excluded: bool,
-    backdrop_exclusion_unsupported: bool,
-    backdrop_exclude_ready_at: Option<std::time::Instant>,
     backdrop_has_frame: bool,
     backdrop_params_dirty: bool,
     backdrop_at: Option<std::time::Instant>,
@@ -1695,9 +1691,6 @@ impl State {
             backdrop_busy,
             backdrop_ready,
             backdrop_worker,
-            backdrop_excluded: false,
-            backdrop_exclusion_unsupported: false,
-            backdrop_exclude_ready_at: None,
             backdrop_has_frame: false,
             backdrop_params_dirty: false,
             backdrop_at: None,
@@ -4979,70 +4972,15 @@ impl State {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
-    /// Synchronizes `WDA_EXCLUDEFROMCAPTURE` with whether frosted-glass screen capture is needed.
-    /// Returns `true` only when capture exclusion is verified active via `GetWindowDisplayAffinity`.
-    unsafe fn sync_backdrop_exclusion(&mut self, hwnd: Hwnd) -> bool {
-        let want = needs_backdrop_capture(
-            self.smoke,
-            self.settings.bg_style,
-            self.settings.bg_opacity,
-            self.settings.bg_blur,
-        );
-        if hwnd.is_null() {
-            if !want {
-                self.backdrop_excluded = false;
-                self.backdrop_exclude_ready_at = None;
-            }
-            return self.backdrop_excluded;
-        }
-        if want {
-            if self.backdrop_excluded {
-                return true;
-            }
-            if self.backdrop_exclusion_unsupported || IsWindowVisible(hwnd) == 0 {
-                return false;
-            }
-            let ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
-            let mut actual = 0u32;
-            let verified = ok
-                && GetWindowDisplayAffinity(hwnd, &mut actual) != 0
-                && actual == WDA_EXCLUDEFROMCAPTURE;
-            if verified {
-                self.backdrop_excluded = true;
-                self.backdrop_exclude_ready_at = Some(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_millis(BACKDROP_EXCLUDE_SETTLE_MS),
-                );
-                return true;
-            }
-            // Reset to WDA_NONE so older Windows builds never fall back to WDA_MONITOR (black box).
-            SetWindowDisplayAffinity(hwnd, WDA_NONE);
-            self.backdrop_exclusion_unsupported = true;
-            self.backdrop_excluded = false;
-            self.backdrop_exclude_ready_at = None;
-            diagnostics::info(
-                "backdrop",
-                "WDA_EXCLUDEFROMCAPTURE unavailable; using native translucent backdrop",
-            );
-            false
-        } else {
-            if self.backdrop_excluded {
-                SetWindowDisplayAffinity(hwnd, WDA_NONE);
-                self.backdrop_excluded = false;
-                self.backdrop_exclude_ready_at = None;
-            }
-            false
-        }
-    }
     /// Frosted glass: while the panel shows with a blurred translucent style (`blur > 0`, `opacity < 100`),
-    /// excludes Wisp from capture via `WDA_EXCLUDEFROMCAPTURE` so `BitBlt` only sees what is behind the
-    /// notch (preventing self-capture ghosting), reuses one fixed-size capture DIB, pauses screen grabs
-    /// during active spring motion so `DwmFlush` never stalls, and reuses the last shot on slider tweaks.
-    /// When `blur == 0` (or capture exclusion is unavailable), `paint()` uses native per-pixel alpha instead.
+    /// captures what is behind the notch via the Windows Magnification API (`MagSetWindowFilterList`
+    /// excluding Wisp's own `hwnd`, preventing self-capture ghosting while keeping screenshots working),
+    /// pauses captures during active spring motion so `DwmFlush` never stalls, and reuses the last shot on
+    /// Blur/Opacity/Style/Aura tweaks. When `blur == 0` (or capture is unavailable), `paint()` uses native
+    /// premultiplied per-pixel alpha instead.
     unsafe fn update_backdrop(&mut self, hwnd: Hwnd, in_motion: bool) {
-        let excluded = self.sync_backdrop_exclusion(hwnd);
         let style = self.settings.bg_style;
-        let wanted = excluded
+        let wanted = !hwnd.is_null()
             && self.fullscreen_mode == FullscreenMode::None
             && self.progress > 0.001
             && needs_backdrop_capture(
@@ -5064,16 +5002,10 @@ impl State {
             }
             return;
         }
-        let now = std::time::Instant::now();
-        if let Some(ready_at) = self.backdrop_exclude_ready_at {
-            if now < ready_at {
-                return;
-            }
-            self.backdrop_exclude_ready_at = None;
-        }
         let Some(worker) = &self.backdrop_worker else {
             return;
         };
+        let now = std::time::Instant::now();
         let elapsed_ms = self
             .backdrop_at
             .map(|t| now.saturating_duration_since(t).as_millis() as u64);
@@ -5105,6 +5037,7 @@ impl State {
         if worker
             .tx
             .send(BackdropJob {
+                exclude_hwnd: hwnd as usize,
                 x0,
                 w,
                 h,
@@ -5170,12 +5103,9 @@ impl State {
             self.bg_custom_pixels = Some((w, h, dimmed));
         }
     }
-    /// Settings that take effect outside the drawing code: motion, display affinity, and backdrop.
+    /// Settings that take effect outside the drawing code: motion and backdrop parameters.
     fn apply_settings(&mut self) {
         self.backdrop_params_dirty = true;
-        unsafe {
-            self.sync_backdrop_exclusion(self.main_hwnd);
-        }
         self.reduced_motion =
             self.settings.follow_windows_animations && unsafe { reduced_motion() };
         self.pomo.set_minutes(self.settings.pomo_minutes);
@@ -6362,10 +6292,390 @@ fn style_rgb(style: u32, tint: u32) -> (u32, u32, u32) {
         _ => (0, 0, 0),
     }
 }
-const WDA_NONE: u32 = 0x0000_0000;
-const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 const BACKDROP_REFRESH_MS: u64 = 500;
-const BACKDROP_EXCLUDE_SETTLE_MS: u64 = 60;
+const MW_FILTERMODE_EXCLUDE: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MagImageHeader {
+    width: u32,
+    height: u32,
+    #[allow(dead_code)]
+    format: Guid,
+    stride: u32,
+    offset: u32,
+    cb_size: usize,
+}
+
+type MagImageScalingCallback = Option<
+    unsafe extern "system" fn(
+        hwnd: Hwnd,
+        srcdata: *mut c_void,
+        srcheader: MagImageHeader,
+        destdata: *mut c_void,
+        destheader: MagImageHeader,
+        unclipped: Rect,
+        clipped: Rect,
+        dirty: Handle,
+    ) -> i32,
+>;
+
+struct MagApi {
+    init: unsafe extern "system" fn() -> i32,
+    uninit: unsafe extern "system" fn() -> i32,
+    set_source: unsafe extern "system" fn(Hwnd, Rect) -> i32,
+    set_filter_list: unsafe extern "system" fn(Hwnd, u32, i32, *mut Hwnd) -> i32,
+    set_scaling_callback: unsafe extern "system" fn(Hwnd, MagImageScalingCallback) -> i32,
+}
+
+impl MagApi {
+    unsafe fn load() -> Option<Self> {
+        let module = LoadLibraryW(wide("Magnification.dll").as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let load = |name: &[u8]| -> Option<*mut c_void> {
+            let addr = GetProcAddress(module, name.as_ptr());
+            if addr.is_null() {
+                None
+            } else {
+                Some(addr)
+            }
+        };
+        Some(Self {
+            init: std::mem::transmute(load(b"MagInitialize\0")?),
+            uninit: std::mem::transmute(load(b"MagUninitialize\0")?),
+            set_source: std::mem::transmute(load(b"MagSetWindowSource\0")?),
+            set_filter_list: std::mem::transmute(load(b"MagSetWindowFilterList\0")?),
+            set_scaling_callback: std::mem::transmute(load(b"MagSetImageScalingCallback\0")?),
+        })
+    }
+}
+
+/// Copies top-down 32-bit BGRA rows from a Magnification API callback buffer into `dst` (`dst_w × dst_h`),
+/// honoring `stride` and `offset` while clamping edges if the captured region is clipped smaller.
+fn copy_mag_frame(
+    dst: &mut Vec<u32>,
+    dst_w: usize,
+    dst_h: usize,
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    offset: usize,
+) -> bool {
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+        return false;
+    }
+    let copy_w = src_w.min(dst_w);
+    let copy_h = src_h.min(dst_h);
+    let row_bytes = copy_w.saturating_mul(4);
+    if stride < row_bytes {
+        return false;
+    }
+    let needed = offset
+        .saturating_add((copy_h - 1).saturating_mul(stride))
+        .saturating_add(row_bytes);
+    if needed > src.len() {
+        return false;
+    }
+    dst.resize(dst_w * dst_h, 0xff00_0000);
+    for y in 0..copy_h {
+        let row_off = offset + y * stride;
+        let row_src = &src[row_off..row_off + row_bytes];
+        let row_dst = &mut dst[y * dst_w..y * dst_w + dst_w];
+        for (x, chunk) in row_src.chunks_exact(4).enumerate() {
+            row_dst[x] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0xff]);
+        }
+        if copy_w < dst_w {
+            let edge = row_dst[copy_w - 1];
+            row_dst[copy_w..].fill(edge);
+        }
+    }
+    if copy_h < dst_h {
+        let (filled, rest) = dst.split_at_mut(copy_h * dst_w);
+        let last_row = &filled[(copy_h - 1) * dst_w..copy_h * dst_w];
+        for y in 0..(dst_h - copy_h) {
+            rest[y * dst_w..(y + 1) * dst_w].copy_from_slice(last_row);
+        }
+    }
+    true
+}
+
+struct MagCaptureCtx {
+    out: Vec<u32>,
+    w: usize,
+    h: usize,
+    got_frame: bool,
+}
+
+thread_local! {
+    static MAG_CAPTURE_CTX: std::cell::Cell<*mut MagCaptureCtx> = const { std::cell::Cell::new(null_mut()) };
+}
+
+struct MagCtxGuard;
+impl Drop for MagCtxGuard {
+    fn drop(&mut self) {
+        MAG_CAPTURE_CTX.with(|c| c.set(null_mut()));
+    }
+}
+
+unsafe extern "system" fn mag_scaling_callback(
+    _hwnd: Hwnd,
+    srcdata: *mut c_void,
+    srcheader: MagImageHeader,
+    _destdata: *mut c_void,
+    _destheader: MagImageHeader,
+    _unclipped: Rect,
+    _clipped: Rect,
+    _dirty: Handle,
+) -> i32 {
+    let ptr = MAG_CAPTURE_CTX.with(|c| c.get());
+    if ptr.is_null() || srcdata.is_null() {
+        return 0;
+    }
+    let ctx = &mut *ptr;
+    let src_w = srcheader.width as usize;
+    let src_h = srcheader.height as usize;
+    let stride = srcheader.stride as usize;
+    let offset = srcheader.offset as usize;
+    let min_len = if src_h == 0 {
+        0
+    } else {
+        offset
+            .saturating_add((src_h - 1).saturating_mul(stride))
+            .saturating_add(src_w.saturating_mul(4))
+    };
+    let buf_len = if srcheader.cb_size != 0 {
+        srcheader.cb_size
+    } else {
+        min_len
+    };
+    if buf_len < min_len || buf_len == 0 {
+        return 0;
+    }
+    let src = std::slice::from_raw_parts(srcdata as *const u8, buf_len);
+    if copy_mag_frame(
+        &mut ctx.out,
+        ctx.w,
+        ctx.h,
+        src,
+        src_w,
+        src_h,
+        stride,
+        offset,
+    ) {
+        ctx.got_frame = true;
+        1
+    } else {
+        0
+    }
+}
+
+/// Captures desktop pixels behind Wisp using the Windows Magnification API (`Magnification.dll`)
+/// with `MagSetWindowFilterList(MW_FILTERMODE_EXCLUDE)` so Wisp's layered notch window is omitted
+/// from the capture (preventing self-capture ghosting while keeping screenshots working).
+struct MagnifierGrabber {
+    api: Option<MagApi>,
+    initialized: bool,
+    failed: bool,
+    host_hwnd: Hwnd,
+    mag_hwnd: Hwnd,
+    w: i32,
+    h: i32,
+    excluded: Hwnd,
+    ctx: MagCaptureCtx,
+}
+
+impl MagnifierGrabber {
+    fn new() -> Self {
+        Self {
+            api: None,
+            initialized: false,
+            failed: false,
+            host_hwnd: null_mut(),
+            mag_hwnd: null_mut(),
+            w: 0,
+            h: 0,
+            excluded: null_mut(),
+            ctx: MagCaptureCtx {
+                out: Vec::new(),
+                w: 0,
+                h: 0,
+                got_frame: false,
+            },
+        }
+    }
+    unsafe fn ensure_init(&mut self, w: i32, h: i32) -> bool {
+        if self.failed {
+            return false;
+        }
+        if !self.mag_hwnd.is_null() {
+            if self.w != w || self.h != h {
+                SetWindowPos(
+                    self.host_hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+                );
+                SetWindowPos(
+                    self.mag_hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+                );
+                self.w = w;
+                self.h = h;
+            }
+            return true;
+        }
+        let Some(api) = MagApi::load() else {
+            self.failed = true;
+            diagnostics::info(
+                "backdrop",
+                "Magnification.dll unavailable; using native translucent backdrop",
+            );
+            return false;
+        };
+        if (api.init)() == 0 {
+            self.failed = true;
+            diagnostics::info(
+                "backdrop",
+                "MagInitialize failed; using native translucent backdrop",
+            );
+            return false;
+        }
+        self.initialized = true;
+        let instance = GetModuleHandleW(std::ptr::null());
+        let host_hwnd = CreateWindowExW(
+            0x0800_0000 | 0x80000 | 0x80 | WS_EX_TRANSPARENT,
+            wide("STATIC").as_ptr(),
+            wide("WispMagHost").as_ptr(),
+            0x8000_0000,
+            0,
+            0,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if host_hwnd.is_null() {
+            self.api = Some(api);
+            self.fail_and_cleanup("Magnifier host window creation failed");
+            return false;
+        }
+        ShowWindow(host_hwnd, 0);
+        let mag_hwnd = CreateWindowExW(
+            0,
+            wide("Magnifier").as_ptr(),
+            wide("WispMag").as_ptr(),
+            0x4000_0000 | 0x1000_0000,
+            0,
+            0,
+            w,
+            h,
+            host_hwnd,
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if mag_hwnd.is_null() {
+            self.host_hwnd = host_hwnd;
+            self.api = Some(api);
+            self.fail_and_cleanup("WC_MAGNIFIER creation failed");
+            return false;
+        }
+        if (api.set_scaling_callback)(mag_hwnd, Some(mag_scaling_callback)) == 0 {
+            self.host_hwnd = host_hwnd;
+            self.mag_hwnd = mag_hwnd;
+            self.api = Some(api);
+            self.fail_and_cleanup("MagSetImageScalingCallback failed");
+            return false;
+        }
+        self.api = Some(api);
+        self.host_hwnd = host_hwnd;
+        self.mag_hwnd = mag_hwnd;
+        self.w = w;
+        self.h = h;
+        true
+    }
+    unsafe fn fail_and_cleanup(&mut self, reason: &str) {
+        self.failed = true;
+        diagnostics::info(
+            "backdrop",
+            &format!("{reason}; using native translucent backdrop"),
+        );
+        self.cleanup();
+    }
+    unsafe fn cleanup(&mut self) {
+        if !self.mag_hwnd.is_null() {
+            DestroyWindow(self.mag_hwnd);
+            self.mag_hwnd = null_mut();
+        }
+        if !self.host_hwnd.is_null() {
+            DestroyWindow(self.host_hwnd);
+            self.host_hwnd = null_mut();
+        }
+        if self.initialized {
+            if let Some(api) = &self.api {
+                (api.uninit)();
+            }
+            self.initialized = false;
+        }
+        self.excluded = null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+    unsafe fn grab(&mut self, area: Rect, exclude_hwnd: Hwnd) -> Option<&[u32]> {
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        if w <= 0 || h <= 0 || exclude_hwnd.is_null() {
+            return None;
+        }
+        if !self.ensure_init(w, h) {
+            return None;
+        }
+        let api = self.api.as_ref()?;
+        if self.excluded != exclude_hwnd {
+            let mut list = [exclude_hwnd];
+            if (api.set_filter_list)(self.mag_hwnd, MW_FILTERMODE_EXCLUDE, 1, list.as_mut_ptr())
+                == 0
+            {
+                self.fail_and_cleanup("MagSetWindowFilterList failed");
+                return None;
+            }
+            self.excluded = exclude_hwnd;
+        }
+        self.ctx.w = w as usize;
+        self.ctx.h = h as usize;
+        self.ctx.got_frame = false;
+        let ctx_ptr = &mut self.ctx as *mut MagCaptureCtx;
+        MAG_CAPTURE_CTX.with(|c| c.set(ctx_ptr));
+        let _guard = MagCtxGuard;
+        let ok = (api.set_source)(self.mag_hwnd, area) != 0;
+        drop(_guard);
+        if ok && self.ctx.got_frame && self.ctx.out.len() == (w * h) as usize {
+            Some(&self.ctx.out)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for MagnifierGrabber {
+    fn drop(&mut self) {
+        unsafe {
+            self.cleanup();
+        }
+    }
+}
 
 /// True when settings request software frosted-glass screen capture (`Frost`/`Aura`/`Slate` with
 /// opacity < 100% and non-zero blur). `Blur = 0` uses native DWM per-pixel alpha translucency.
@@ -6407,7 +6717,7 @@ fn translucent_bg_pixel(bg_rgb: (u32, u32, u32), opacity: u32, progress: f64) ->
 
 /// Decides what `BackdropWorker` should do on this tick:
 /// - `Some(true)`: capture a fresh screen frame + run `frost()`
-/// - `Some(false)`: reuse the cached screen capture and only re-run `frost()` (zero `BitBlt`)
+/// - `Some(false)`: reuse the cached screen capture and only re-run `frost()` (zero capture call)
 /// - `None`: skip this tick (don't stall DWM during active spring motion or cooldown)
 fn backdrop_capture_action(
     has_frame: bool,
@@ -6432,6 +6742,7 @@ fn backdrop_capture_action(
 }
 
 struct BackdropJob {
+    exclude_hwnd: usize,
     x0: i32,
     w: usize,
     h: usize,
@@ -6454,9 +6765,10 @@ impl BackdropWorker {
         std::thread::Builder::new()
             .name("wisp-backdrop".into())
             .spawn(move || unsafe {
-                let mut grabber = ScreenGrabber::new();
+                let mut grabber = MagnifierGrabber::new();
                 let mut last_shot: Vec<u32> = Vec::new();
                 let mut last_dims: (usize, usize) = (0, 0);
+                let mut logged_no_frame = false;
                 while let Ok(mut job) = rx.recv() {
                     let mut need_capture = job.capture_screen;
                     while let Ok(newer) = rx.try_recv() {
@@ -6471,12 +6783,18 @@ impl BackdropWorker {
                             right: job.x0 + job.w as i32,
                             bottom: job.h as i32,
                         };
-                        if let Some(shot) = grabber.grab(area) {
+                        if let Some(shot) = grabber.grab(area, job.exclude_hwnd as Hwnd) {
                             if shot.len() == job.w * job.h {
                                 last_shot.clear();
                                 last_shot.extend_from_slice(shot);
                                 last_dims = dims;
                             }
+                        } else if !grabber.failed && !logged_no_frame {
+                            logged_no_frame = true;
+                            diagnostics::info(
+                                "backdrop",
+                                "Magnifier capture returned no frame; using native translucent backdrop",
+                            );
                         }
                     }
                     if last_dims == dims && last_shot.len() == job.w * job.h {
@@ -11591,11 +11909,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 copied_bg = true;
             }
         }
-    } else if bg_style <= 2
-        && s.settings.bg_opacity < 100
-        && s.settings.bg_blur > 0
-        && s.backdrop_excluded
-    {
+    } else if bg_style <= 2 && s.settings.bg_opacity < 100 && s.settings.bg_blur > 0 {
         if let Ok(guard) = s.backdrop.lock() {
             if let Some((bw, bh, src)) = guard.as_ref() {
                 if *bw >= width && *bh > 0 {
@@ -12822,9 +13136,6 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.quick_settling.is_some()
                 };
                 s.update_backdrop(hwnd, motion);
-                let backdrop_warming = s.backdrop_exclude_ready_at.is_some()
-                    && s.progress > 0.001
-                    && !exclusive_hidden;
                 let visual_ambient = ambient_visual_active(
                     s.expanded,
                     s.active_tab,
@@ -12838,7 +13149,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let ambient = if exclusive_hidden {
                     downloading_visible
                 } else {
-                    animating || visual_ambient || downloading_visible || backdrop_warming
+                    animating || visual_ambient || downloading_visible
                 };
                 let pace_target = if motion {
                     PACE_MOTION
@@ -15211,7 +15522,6 @@ fn main() {
             state.layout(hwnd);
             ShowWindow(hwnd, 4);
             ensure_topmost(hwnd);
-            state.sync_backdrop_exclusion(hwnd);
         }
         updater::health_ready();
         diagnostics::info("app", "Native window initialized successfully");
@@ -15951,9 +16261,6 @@ mod tests {
             backdrop_busy: Default::default(),
             backdrop_ready: Default::default(),
             backdrop_worker: None,
-            backdrop_excluded: false,
-            backdrop_exclusion_unsupported: false,
-            backdrop_exclude_ready_at: None,
             backdrop_has_frame: false,
             backdrop_params_dirty: false,
             backdrop_at: None,
@@ -18427,7 +18734,35 @@ mod tests {
     }
 
     #[test]
-    fn sync_backdrop_exclusion_enables_or_safely_falls_back_without_wda_monitor() {
+    fn magnifier_grabber_header_layout_frame_copy_and_live_capture() {
+        // MAGIMAGEHEADER must match x64 Windows magnification.h layout (40 bytes).
+        assert_eq!(std::mem::size_of::<MagImageHeader>(), 40);
+
+        // copy_mag_frame handles offset, padded stride, BGRA -> opaque 0xffRRGGBB, and edge clamping.
+        // offset 4, 2 rows of stride 16
+        let mut src = vec![0u8; 4 + 2 * 16];
+        // Row 0: (B=0x10, G=0x20, R=0x30), (B=0x40, G=0x50, R=0x60)
+        src[4..12].copy_from_slice(&[0x10, 0x20, 0x30, 0x00, 0x40, 0x50, 0x60, 0x80]);
+        // Row 1: (B=0x70, G=0x80, R=0x90), (B=0xa0, G=0xb0, R=0xc0)
+        src[20..28].copy_from_slice(&[0x70, 0x80, 0x90, 0xff, 0xa0, 0xb0, 0xc0, 0x01]);
+        let mut dst = Vec::new();
+        assert!(copy_mag_frame(&mut dst, 3, 3, &src, 2, 2, 16, 4));
+        assert_eq!(dst.len(), 9);
+        assert_eq!(dst[0], 0xff30_2010);
+        assert_eq!(dst[1], 0xff60_5040);
+        assert_eq!(dst[2], 0xff60_5040); // clamped right edge
+        assert_eq!(dst[3], 0xff90_8070);
+        assert_eq!(dst[4], 0xffc0_b0a0);
+        assert_eq!(dst[5], 0xffc0_b0a0);
+        assert_eq!(dst[6..9], dst[3..6]); // clamped bottom edge
+
+        // Short buffers or invalid strides are rejected cleanly without panicking.
+        assert!(!copy_mag_frame(&mut dst, 2, 2, &src[..10], 2, 2, 16, 4));
+        assert!(!copy_mag_frame(&mut dst, 2, 2, &src, 2, 2, 4, 0));
+        assert!(!copy_mag_frame(&mut dst, 0, 2, &src, 2, 2, 16, 0));
+
+        // Live Windows exercise: creating a layered window and calling MagnifierGrabber::grab
+        // must either return an exact w×h frame or gracefully return None without crashing.
         unsafe {
             let class = wide("STATIC");
             let hwnd = CreateWindowExW(
@@ -18447,34 +18782,18 @@ mod tests {
             assert!(!hwnd.is_null());
             ShowWindow(hwnd, 4);
 
-            let mut s = create_test_state();
-            s.smoke = false;
-            s.settings.bg_style = 0;
-            s.settings.bg_opacity = 80;
-            s.settings.bg_blur = 16;
-
-            let excluded = s.sync_backdrop_exclusion(hwnd);
-            let mut actual = 0u32;
-            assert_ne!(GetWindowDisplayAffinity(hwnd, &mut actual), 0);
-            if excluded {
-                assert!(s.backdrop_excluded);
-                assert!(s.backdrop_exclude_ready_at.is_some());
-                assert_eq!(actual, WDA_EXCLUDEFROMCAPTURE);
-            } else {
-                assert!(!s.backdrop_excluded);
-                assert!(s.backdrop_exclusion_unsupported);
-                assert_eq!(actual, WDA_NONE);
+            let mut grabber = MagnifierGrabber::new();
+            let area = Rect {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 32,
+            };
+            if let Some(frame) = grabber.grab(area, hwnd) {
+                assert_eq!(frame.len(), 64 * 32);
+                assert!(frame.iter().all(|&px| (px >> 24) == 0xff));
             }
-
-            // Switching blur to 0 (native translucency) must clear display affinity back to WDA_NONE.
-            s.settings.bg_blur = 0;
-            assert!(!s.sync_backdrop_exclusion(hwnd));
-            assert!(!s.backdrop_excluded);
-            assert!(s.backdrop_exclude_ready_at.is_none());
-            actual = 99;
-            assert_ne!(GetWindowDisplayAffinity(hwnd, &mut actual), 0);
-            assert_eq!(actual, WDA_NONE);
-
+            drop(grabber);
             DestroyWindow(hwnd);
         }
     }
