@@ -1,4 +1,4 @@
-WISP 0.2.3 FOR WINDOWS
+WISP 0.2.4 FOR WINDOWS
 ======================
 
 Wisp is a Dynamic Island-style notch for Windows 10/11. It sits at the top
