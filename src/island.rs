@@ -55,6 +55,20 @@ pub(crate) fn use_island_silhouette(is_island: bool, top_y_px: i32) -> bool {
     is_island && top_y_px > 0
 }
 
+/// True when a screen-space cursor `(px, py)` sits in the top gap directly above an open
+/// Floating Island panel (e.g. right after hovering/clicking a Minimal sliver at `y = 0` as the
+/// panel glides down to `ISLAND_TOP_GAP`).
+pub(crate) fn cursor_in_top_bridge(
+    px: i32,
+    py: i32,
+    win_left: i32,
+    win_right: i32,
+    top_y_px: i32,
+    pad_px: i32,
+) -> bool {
+    py >= 0 && py <= top_y_px + pad_px && px >= win_left && px < win_right
+}
+
 /// Vertical screen offset (logical pt) from the top edge of the primary monitor.
 pub(crate) fn top_y(is_island: bool, mini_t: f64, progress: f64, notice_t: f64) -> f64 {
     if !is_island {
@@ -340,6 +354,15 @@ mod tests {
         assert!(use_island_silhouette(true, 10));
         assert!(!use_island_silhouette(true, 0));
         assert!(!use_island_silhouette(false, 10));
+
+        // Top bridge covers the 10 pt gap (+ small pad) directly above an open Island panel.
+        assert!(cursor_in_top_bridge(960, 0, 730, 1190, 10, 4));
+        assert!(cursor_in_top_bridge(960, 6, 730, 1190, 10, 4));
+        assert!(cursor_in_top_bridge(960, 14, 730, 1190, 10, 4));
+        assert!(!cursor_in_top_bridge(960, 15, 730, 1190, 10, 4));
+        assert!(!cursor_in_top_bridge(729, 2, 730, 1190, 10, 4));
+        assert!(!cursor_in_top_bridge(1190, 2, 730, 1190, 10, 4));
+        assert!(!cursor_in_top_bridge(960, -1, 730, 1190, 10, 4));
     }
 
     #[test]

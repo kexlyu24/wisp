@@ -1275,6 +1275,7 @@ struct State {
     bubble_l_hover: f64,
     bubble_l_hover_v: f64,
     bubble_hovered: i8,
+    island_top_bridge_hold: bool,
     autostart: bool,
     switch_t: [f64; 7],
     switch_v: [f64; 7],
@@ -1719,6 +1720,7 @@ impl State {
             bubble_l_hover: 0.,
             bubble_l_hover_v: 0.,
             bubble_hovered: 0,
+            island_top_bridge_hold: false,
         }
     }
     fn px(&self, n: f64) -> i32 {
@@ -1729,6 +1731,12 @@ impl State {
     }
     fn top_y_now(&self) -> f64 {
         island::top_y(self.is_island(), self.mini_t, self.progress, self.notice_t)
+    }
+    unsafe fn cursor_in_island_top_bridge(&self, pt: Point) -> bool {
+        let w = self.px(self.panel_w_now().max(MINI_W));
+        let left = (GetSystemMetrics(0) - w) / 2;
+        let top_y_px = self.px(self.top_y_now().max(island::ISLAND_TOP_GAP));
+        island::cursor_in_top_bridge(pt.x, pt.y, left, left + w, top_y_px, self.px(4.))
     }
     fn reveal(&self) -> f64 {
         let t = ((self.progress - 0.12) / 0.88).clamp(0., 1.);
@@ -13169,6 +13177,42 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let dt = now.duration_since(s.last_frame).as_secs_f64();
                 s.last_frame = now;
                 s.update_fullscreen(hwnd, now);
+                if s.island_top_bridge_hold {
+                    if !s.expanded || !s.is_island() || s.fullscreen_mode != FullscreenMode::None {
+                        s.island_top_bridge_hold = false;
+                    } else {
+                        let mut pt = Point::default();
+                        let in_bridge =
+                            GetCursorPos(&mut pt) != 0 && s.cursor_in_island_top_bridge(pt);
+                        if !in_bridge {
+                            s.island_top_bridge_hold = false;
+                            let dragging = s.vol_drag
+                                || s.is_dragging
+                                || s.drag_source.is_some()
+                                || s.quick_drag.is_some()
+                                || s.dragging_input().is_some();
+                            if !s.smoke
+                                && !s.menu_active
+                                && !s.modal_dialog_open
+                                && s.shelf_alert.is_none()
+                                && !s.todo_editing
+                                && !s.cal_editing
+                                && !s.quick_editing
+                                && !s.quick_add_mode
+                                && !dragging
+                            {
+                                s.expanded = false;
+                                s.pressed = -1;
+                                s.drag_source = None;
+                                s.drag_target = None;
+                                s.is_dragging = false;
+                                s.ole_drag_target = None;
+                                s.layout(hwnd);
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
+                        }
+                    }
+                }
                 let web_result = s.web_drop_rx.as_ref().and_then(|rx| match rx.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -13556,7 +13600,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let ambient = if exclusive_hidden {
                     downloading_visible
                 } else {
-                    animating || visual_ambient || downloading_visible || backdrop_ambient
+                    animating
+                        || visual_ambient
+                        || downloading_visible
+                        || backdrop_ambient
+                        || s.island_top_bridge_hold
                 };
                 let pace_target = if motion {
                     PACE_MOTION
@@ -13699,6 +13747,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     hover_time: 0,
                 };
                 TrackMouseEvent(&mut tracking);
+                s.island_top_bridge_hold = false;
                 if s.notice_shown() {
                     s.notice_hover = true;
                     return 0;
@@ -14148,6 +14197,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     && !s.quick_add_mode
                     && !dragging
                 {
+                    if s.is_island() && s.expanded {
+                        let mut pt = Point::default();
+                        if GetCursorPos(&mut pt) != 0 && s.cursor_in_island_top_bridge(pt) {
+                            s.island_top_bridge_hold = true;
+                            return 0;
+                        }
+                    }
+                    s.island_top_bridge_hold = false;
                     s.expanded = false;
                     s.pressed = -1;
                     s.drag_source = None;
@@ -16749,6 +16806,7 @@ mod tests {
             bubble_l_hover: 0.,
             bubble_l_hover_v: 0.,
             bubble_hovered: 0,
+            island_top_bridge_hold: false,
         }
     }
 
