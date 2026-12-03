@@ -27,7 +27,7 @@ pub struct Settings {
     pub bg_style: u32,
     /// Background opacity percentage: 50..=100 (default 80).
     pub bg_opacity: u32,
-    /// Background blur level: 0 = None, 1..=30 = blur radius in pixels (default 16).
+    /// Background blur level: 1..=30 px for Frost/Aura/Slate (always on), 0..=30 px for Image (default 16).
     pub bg_blur: u32,
     /// Background image framing position: 0 = Center, 1 = Top, 2 = Bottom.
     pub bg_pos: u32,
@@ -62,6 +62,22 @@ const KEYS: [&str; 6] = [
     "follow_windows_animations",
     "minimal_when_covering",
 ];
+
+/// Minimum blur radius (in pixels) allowed for a background style.
+/// Frost (0), Aura (1), and Slate (2) always keep blur enabled (at least 1 px);
+/// Image (4) still permits 0 px ("None") for sharp custom images.
+pub(crate) fn min_blur_for_style(bg_style: u32) -> u32 {
+    if bg_style <= 2 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Clamps `bg_blur` into the valid range for `bg_style` (`1..=30` for Frost/Aura/Slate, `0..=30` otherwise).
+pub(crate) fn effective_bg_blur(bg_style: u32, bg_blur: u32) -> u32 {
+    bg_blur.clamp(min_blur_for_style(bg_style), 30)
+}
 
 impl Settings {
     fn fields(&mut self) -> [&mut bool; 6] {
@@ -142,6 +158,7 @@ impl Settings {
                 }
             }
         }
+        settings.bg_blur = effective_bg_blur(settings.bg_style, settings.bg_blur);
         settings
     }
     pub fn format(mut self) -> String {
@@ -277,8 +294,20 @@ mod tests {
         assert_eq!(partial.bg_opacity, 90);
         assert_eq!(partial.bg_blur, 12);
         assert_eq!(partial.bg_pos, 2);
-        let img_style = Settings::parse("bg_style=4\n");
+        let img_style = Settings::parse("bg_style=4\nbg_blur=0\n");
         assert_eq!(img_style.bg_style, 4);
+        assert_eq!(img_style.bg_blur, 0);
+        // Frost/Aura/Slate enforce a minimum 1 px blur even when legacy settings saved bg_blur=0.
+        for glass_style in 0..=2 {
+            let parsed = Settings::parse(&format!("bg_style={glass_style}\nbg_blur=0\n"));
+            assert_eq!(parsed.bg_style, glass_style);
+            assert_eq!(parsed.bg_blur, 1);
+            assert_eq!(min_blur_for_style(glass_style), 1);
+            assert_eq!(effective_bg_blur(glass_style, 0), 1);
+            assert_eq!(effective_bg_blur(glass_style, 35), 30);
+        }
+        assert_eq!(min_blur_for_style(4), 0);
+        assert_eq!(effective_bg_blur(4, 0), 0);
         // Verify obsolete player setting from earlier versions is ignored safely
         let migrated = Settings::parse("player=spotifast\nnotifications=0\n");
         assert!(!migrated.notifications);

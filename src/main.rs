@@ -5278,7 +5278,10 @@ impl State {
             .as_ref()
             .and_then(|r| r.tint())
             .unwrap_or(rgb(210, 210, 215));
-        let (color, blur) = (style_rgb(style, tint), self.settings.bg_blur);
+        let (color, blur) = (
+            style_rgb(style, tint),
+            settings::effective_bg_blur(style, self.settings.bg_blur),
+        );
         let alpha = self.settings.bg_opacity.clamp(50, 100) * 255 / 100;
         if worker
             .tx
@@ -6938,14 +6941,17 @@ impl Drop for MagnifierGrabber {
 }
 
 /// True when settings request software frosted-glass screen capture (`Frost`/`Aura`/`Slate` with
-/// opacity < 100% and non-zero blur). `Blur = 0` uses native DWM per-pixel alpha translucency.
+/// opacity < 100%). Those styles always keep blur enabled (`>= 1 px` via `effective_bg_blur`).
 fn needs_backdrop_capture(smoke: bool, bg_style: u32, bg_opacity: u32, bg_blur: u32) -> bool {
-    !smoke && bg_style <= 2 && bg_opacity < 100 && bg_blur > 0
+    !smoke
+        && bg_style <= 2
+        && bg_opacity < 100
+        && settings::effective_bg_blur(bg_style, bg_blur) > 0
 }
 
-/// Premultiplied BGRA pixel for native DWM translucency (`Frost`/`Aura`/`Slate` at opacity < 100%
-/// with `Blur = 0`, or while frosted capture is unavailable/warming up). Closed notch (`progress = 0`)
-/// stays opaque pure black (`0xff00_0000`) and smoothly fades in both style tint and translucency.
+/// Premultiplied BGRA pixel for native DWM translucency while frosted capture is warming up or unavailable.
+/// Closed notch (`progress = 0`) stays opaque pure black (`0xff00_0000`) and smoothly fades in both
+/// style tint and translucency.
 fn translucent_bg_pixel(bg_rgb: (u32, u32, u32), opacity: u32, progress: f64) -> u32 {
     let k = (progress.clamp(0., 1.) * 256.) as u32;
     let target_a = opacity.clamp(50, 100) * 255 / 100;
@@ -12305,7 +12311,10 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 copied_bg = true;
             }
         }
-    } else if bg_style <= 2 && s.settings.bg_opacity < 100 && s.settings.bg_blur > 0 {
+    } else if bg_style <= 2
+        && s.settings.bg_opacity < 100
+        && settings::effective_bg_blur(bg_style, s.settings.bg_blur) > 0
+    {
         if let Ok(guard) = s.backdrop.lock() {
             if let Some((bw, bh, src)) = guard.as_ref() {
                 if *bw >= width && *bh > 0 {
@@ -17030,14 +17039,28 @@ mod tests {
             update_downloading: false,
         };
         let layout = settings_win::appearance_layout(false, 4);
-        assert_eq!(settings_win::blur_from_x(settings_win::BLUR_TRACK_X0), 0);
-        assert_eq!(settings_win::blur_from_x(settings_win::BLUR_TRACK_X1), 30);
+        assert_eq!(settings_win::blur_from_x(settings_win::BLUR_TRACK_X0, 4), 0);
+        assert_eq!(
+            settings_win::blur_from_x(settings_win::BLUR_TRACK_X1, 4),
+            30
+        );
         assert_eq!(
             settings_win::blur_from_x(
-                (settings_win::BLUR_TRACK_X0 + settings_win::BLUR_TRACK_X1) * 0.5
+                (settings_win::BLUR_TRACK_X0 + settings_win::BLUR_TRACK_X1) * 0.5,
+                4
             ),
             15
         );
+        for glass_style in 0..=2 {
+            assert_eq!(
+                settings_win::blur_from_x(settings_win::BLUR_TRACK_X0, glass_style),
+                1
+            );
+            assert_eq!(
+                settings_win::blur_from_x(settings_win::BLUR_TRACK_X1, glass_style),
+                30
+            );
+        }
         for i in 0..4 {
             let r = settings_win::opacity_pill_rect(layout.opacity_row_y, i);
             assert_eq!(
@@ -19323,11 +19346,13 @@ mod tests {
 
     #[test]
     fn backdrop_capture_policy_and_translucent_pixel_math() {
-        // Only Frost/Aura/Slate with opacity < 100% AND blur > 0 need screen capture.
+        // Frost/Aura/Slate below 100% opacity always keep blur enabled (minimum 1 px, even if 0 is passed).
         assert!(needs_backdrop_capture(false, 0, 80, 16));
         assert!(needs_backdrop_capture(false, 1, 70, 1));
         assert!(needs_backdrop_capture(false, 2, 90, 30));
-        assert!(!needs_backdrop_capture(false, 0, 80, 0));
+        assert!(needs_backdrop_capture(false, 0, 80, 0));
+        assert!(needs_backdrop_capture(false, 1, 80, 0));
+        assert!(needs_backdrop_capture(false, 2, 80, 0));
         assert!(!needs_backdrop_capture(false, 0, 100, 16));
         assert!(!needs_backdrop_capture(false, 3, 80, 16));
         assert!(!needs_backdrop_capture(false, 4, 80, 16));

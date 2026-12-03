@@ -928,6 +928,8 @@ impl SettingsWindow {
                     }
                 } else {
                     state.settings.bg_style = style;
+                    state.settings.bg_blur =
+                        crate::settings::effective_bg_blur(style, state.settings.bg_blur);
                     if style == 4 {
                         if state.bg_custom_pixels.is_none() && state.bg_custom_exists {
                             state.reload_custom_bg();
@@ -1684,10 +1686,15 @@ impl SettingsWindow {
                         18.,
                         false,
                     );
-                    let readout = if state.settings.bg_blur == 0 {
+                    let min_blur = crate::settings::min_blur_for_style(state.settings.bg_style);
+                    let blur_val = crate::settings::effective_bg_blur(
+                        state.settings.bg_style,
+                        state.settings.bg_blur,
+                    );
+                    let readout = if blur_val == 0 {
                         "None".to_string()
                     } else {
-                        format!("{} px", state.settings.bg_blur)
+                        format!("{} px", blur_val)
                     };
                     draw_c_text(
                         3,
@@ -1702,7 +1709,8 @@ impl SettingsWindow {
                     let bt = sw.blur_th_t.clamp(0., 1.);
                     let th = 4. + 2. * bt;
                     let track_y = cy_off(ry + 36.);
-                    let frac = (state.settings.bg_blur as f64 / 30.).clamp(0., 1.);
+                    let frac =
+                        ((blur_val - min_blur) as f64 / (30 - min_blur) as f64).clamp(0., 1.);
                     let thumb_x = BLUR_TRACK_X0 + frac * (BLUR_TRACK_X1 - BLUR_TRACK_X0);
                     r.round(
                         BLUR_TRACK_X0,
@@ -2265,7 +2273,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             let x = (l as i16) as f64 / s.scale;
             let y = ((l >> 16) as i16) as f64 / s.scale;
             if s.settings_win.blur_drag {
-                let next = blur_from_x(x);
+                let next = blur_from_x(x, s.settings.bg_style);
                 if s.settings.bg_blur != next {
                     s.settings.bg_blur = next;
                     s.apply_settings();
@@ -2317,7 +2325,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 s.settings_win.blur_drag = true;
                 s.settings_win.pressed = HIT_BG_BLUR;
                 SetCapture(hwnd);
-                s.settings.bg_blur = blur_from_x(x);
+                s.settings.bg_blur = blur_from_x(x, s.settings.bg_style);
                 s.apply_settings();
                 s.wake_motion();
                 if !s.main_hwnd.is_null() {
@@ -2733,9 +2741,10 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
     }
 }
 
-pub fn blur_from_x(x: f64) -> u32 {
+pub fn blur_from_x(x: f64, bg_style: u32) -> u32 {
+    let min = crate::settings::min_blur_for_style(bg_style);
     let frac = ((x - BLUR_TRACK_X0) / (BLUR_TRACK_X1 - BLUR_TRACK_X0)).clamp(0., 1.);
-    (frac * 30.).round() as u32
+    min + (frac * (30 - min) as f64).round() as u32
 }
 
 pub fn window_anchor_point(pos: (i32, i32), w_px: i32, h_px: i32) -> (i32, i32) {
@@ -2973,12 +2982,18 @@ mod tests {
             HIT_BG_RESET
         );
 
-        // Blur mapping bounds
-        assert_eq!(blur_from_x(BLUR_TRACK_X0 - 20.), 0);
-        assert_eq!(blur_from_x(BLUR_TRACK_X0), 0);
-        assert_eq!(blur_from_x((BLUR_TRACK_X0 + BLUR_TRACK_X1) * 0.5), 15);
-        assert_eq!(blur_from_x(BLUR_TRACK_X1), 30);
-        assert_eq!(blur_from_x(BLUR_TRACK_X1 + 20.), 30);
+        // Blur mapping bounds: Image allows 0..=30 ("None" to "30 px"), Frost/Aura/Slate enforce 1..=30.
+        assert_eq!(blur_from_x(BLUR_TRACK_X0 - 20., 4), 0);
+        assert_eq!(blur_from_x(BLUR_TRACK_X0, 4), 0);
+        assert_eq!(blur_from_x((BLUR_TRACK_X0 + BLUR_TRACK_X1) * 0.5, 4), 15);
+        assert_eq!(blur_from_x(BLUR_TRACK_X1, 4), 30);
+        assert_eq!(blur_from_x(BLUR_TRACK_X1 + 20., 4), 30);
+        for glass_style in 0..=2 {
+            assert_eq!(blur_from_x(BLUR_TRACK_X0 - 20., glass_style), 1);
+            assert_eq!(blur_from_x(BLUR_TRACK_X0, glass_style), 1);
+            assert_eq!(blur_from_x(BLUR_TRACK_X1, glass_style), 30);
+            assert_eq!(blur_from_x(BLUR_TRACK_X1 + 20., glass_style), 30);
+        }
     }
 
     #[test]
@@ -3197,17 +3212,29 @@ mod tests {
             assert_eq!(s.settings_win.pressed, HIT_NONE);
             assert_eq!(s.settings_win.hover, HIT_NONE);
 
-            // Blur slider drag release outside clears blur_drag, pressed, and hover
+            // Switching from Image (blur=0) to Frost/Aura/Slate clamps blur up to minimum 1 px.
+            s.settings.bg_style = 4;
+            s.settings.bg_blur = 0;
+            for glass_style in 0..=2 {
+                s.settings.bg_blur = 0;
+                SettingsWindow::handle_click(&mut s, HIT_BG_STYLE_BASE + glass_style as i32);
+                assert_eq!(s.settings.bg_style, glass_style);
+                assert_eq!(s.settings.bg_blur, 1);
+            }
+
+            // Blur slider drag release outside clears blur_drag, pressed, and hover, keeping blur >= 1 on Frost.
             s.settings_win.set_section(SettingsSection::Appearance);
             s.settings.bg_style = 0;
             let blur_y = appearance_layout(false, 0).blur_row_y.unwrap() + 34.;
             settings_proc(hwnd, 0x0201, 0, pack(300, blur_y as i16));
             assert!(s.settings_win.blur_drag);
+            settings_proc(hwnd, 0x0200, 0, pack(-50, blur_y as i16));
+            assert_eq!(s.settings.bg_blur, 1);
             settings_proc(hwnd, 0x0202, 0, pack(-50, blur_y as i16));
             assert!(!s.settings_win.blur_drag);
             assert_eq!(s.settings_win.pressed, HIT_NONE);
             assert_eq!(s.settings_win.hover, HIT_NONE);
-            assert!(s.settings.bg_blur <= 30);
+            assert!((1..=30).contains(&s.settings.bg_blur));
 
             // WM_CAPTURECHANGED during blur_drag clears blur_drag, pressed, and hover
             settings_proc(hwnd, 0x0201, 0, pack(300, blur_y as i16));
