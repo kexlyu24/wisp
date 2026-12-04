@@ -1810,6 +1810,20 @@ impl State {
             && matches!(self.lyrics, lyrics::Status::Synced(_))
             && self.lyric_target() >= 0.
     }
+    /// Symmetric inset around the collapsed lyric line, widened for the timer ring/label.
+    fn collapsed_lyric_side(&self) -> f64 {
+        island::collapsed_lyric_side(
+            self.is_island(),
+            self.has_side_bubble(),
+            self.center_timer_t() > 0.5,
+        )
+    }
+    /// Whether a side bubble is currently occupying space beside the collapsed center pill.
+    fn has_side_bubble(&self) -> bool {
+        self.island_slots()
+            .bubble_kinds()
+            .any(|k| k != island::BubbleKind::None)
+    }
     fn panel_h_now(&self) -> f64 {
         let c = self.col_h_now();
         (c + (self.panel_h - c) * self.progress).min(DIB_H)
@@ -3495,11 +3509,17 @@ impl State {
             self.reduced_motion,
             dt,
         );
-        let has_bubble =
-            slots.right != island::BubbleKind::None || slots.left != island::BubbleKind::None;
+        let bubble_count = slots.bubble_count();
+        let notif_bubble = slots.bubble_kinds().any(|k| k == island::BubbleKind::Notif);
         let active = self.collapsed_lyrics_active();
         let clyric_target = if active { 1. } else { 0. };
-        let lyric_cap = island::effective_lyric_cap(self.is_island(), has_bubble, MAX_LYRIC_W);
+        let lyric_cap = island::effective_lyric_cap(
+            self.is_island(),
+            bubble_count,
+            notif_bubble,
+            NOTIF_W,
+            MAX_LYRIC_W,
+        );
         let lyric_w_target = if active {
             self.lyric_w_target.min(lyric_cap)
         } else {
@@ -12600,7 +12620,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let lyric_o = s.clyric_t * indicator_p;
     if lyric_o > 0.001 {
         if let lyrics::Status::Synced(lines) = &s.lyrics {
-            let side = if center_timer_t > 0.5 { 100. } else { 50. };
+            let side = s.collapsed_lyric_side();
             let w = (main_w - 2. * side).max(20.);
             let sc = s.lyric_scroll.max(0.);
             let i0 = sc.floor() as usize;
@@ -13528,7 +13548,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                             text_width(s.dc, s, 7, &text)
                         };
                         // Equal margins on both sides keep the centered line clear of artwork and waveform/timer.
-                        let side = if key.1 { 100. } else { 50. };
+                        let side = s.collapsed_lyric_side();
                         s.lyric_w_target = (2. * side + text_w).clamp(COL_W, MAX_LYRIC_W);
                     }
                 }
@@ -17517,9 +17537,7 @@ mod tests {
         s.settings.collapsed_lyrics = true;
         s.media.playing = true;
         s.media.duration = 200;
-        s.lyrics = lyrics::Status::Plain(
-            (1..=5).map(|i| format!("Plain line {i}")).collect(),
-        );
+        s.lyrics = lyrics::Status::Plain((1..=5).map(|i| format!("Plain line {i}")).collect());
 
         s.play_pos = 0.;
         assert!((s.lyric_target() - 0.).abs() < 1e-6);
@@ -17598,9 +17616,7 @@ mod tests {
         s.panel_h = NP_LYRICS_H;
         s.lyrics = sample_synced_lyrics(5);
         let (fx, fy, fw, fh) = s.lyric_follow_rect();
-        s.lyric_hits
-            .borrow_mut()
-            .push((fy - 4., fy + fh + 4., 0));
+        s.lyric_hits.borrow_mut().push((fy - 4., fy + fh + 4., 0));
         s.lyric_follow_t = 1.;
         s.lyric_manual_until = Some(std::time::Instant::now() + LYRIC_MANUAL_TIMEOUT);
 

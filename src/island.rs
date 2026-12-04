@@ -7,7 +7,14 @@ pub(crate) const ISLAND_MINI_TOP_GAP: f64 = 0.0;
 pub(crate) const BUBBLE_GAP: f64 = 8.0;
 pub(crate) const BUBBLE_SIZE: f64 = 36.0;
 pub(crate) const ISLAND_POMO_W: f64 = 204.0;
-pub(crate) const ISLAND_BUBBLE_MAX_LYRIC_W: f64 = 350.0;
+/// Tightest symmetric lyric inset while a side bubble is present, measured against the collapsed
+/// chrome: artwork occupies `12..34 pt` and the waveform starts at `main_w - 30 pt`, so 44 pt keeps
+/// the text clear of both (34 + 10 and 30 + 14 pt of breathing room).
+pub(crate) const ISLAND_BUBBLE_SIDE_MARGIN: f64 = 44.0;
+/// Widest collapsed lyric pill beside **one** notification bubble that still keeps the bubble's
+/// click inside `NOTIF_W` (440 pt) once the panel expands: `main_w + BUBBLE_GAP + BUBBLE_SIZE <= 440`.
+/// A second bubble costs another slot; `effective_lyric_cap` derives the real cap from the count.
+pub(crate) const ISLAND_BUBBLE_MAX_LYRIC_W: f64 = 396.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BubbleKind {
@@ -34,6 +41,20 @@ pub(crate) struct IslandSlots {
     pub center_music: bool,
     pub right: BubbleKind,
     pub left: BubbleKind,
+}
+
+impl IslandSlots {
+    /// Both bubble kinds in placement order (right first), including `None`.
+    pub(crate) fn bubble_kinds(&self) -> impl Iterator<Item = BubbleKind> {
+        [self.right, self.left].into_iter()
+    }
+
+    /// How many side bubbles are actually shown.
+    pub(crate) fn bubble_count(&self) -> usize {
+        self.bubble_kinds()
+            .filter(|k| *k != BubbleKind::None)
+            .count()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -153,13 +174,35 @@ pub(crate) fn resolve_island_slots(
     }
 }
 
-/// Caps collapsed synced-lyric width while a side bubble is present so clicking the right bubble
-/// to open `TAB_NOTIF` (`440 pt`) keeps the stationary cursor inside the expanded panel footprint.
-pub(crate) fn effective_lyric_cap(is_island: bool, has_bubble: bool, max_lyric_w: f64) -> f64 {
-    if is_island && has_bubble {
-        max_lyric_w.min(ISLAND_BUBBLE_MAX_LYRIC_W)
+/// Caps collapsed synced-lyric width so that clicking the bubble which opens `TAB_NOTIF`
+/// (`notif_w`, 440 pt) keeps the stationary cursor inside the expanded panel footprint. Only an
+/// unread-notification bubble opens a panel; Music/Pomodoro bubbles swap the center pill in place,
+/// so the pill may use the full lyric width beside them. Every bubble widens the window by
+/// `BUBBLE_GAP + BUBBLE_SIZE`, so the cap subtracts the bubbles that are actually shown.
+pub(crate) fn effective_lyric_cap(
+    is_island: bool,
+    bubble_count: usize,
+    notif_bubble: bool,
+    notif_w: f64,
+    max_lyric_w: f64,
+) -> f64 {
+    if is_island && notif_bubble {
+        let slots_w = bubble_count as f64 * (BUBBLE_GAP + BUBBLE_SIZE);
+        max_lyric_w.min((notif_w - slots_w).max(0.0))
     } else {
         max_lyric_w
+    }
+}
+
+/// Symmetric inset used on both sides of a collapsed lyric line. A side bubble lets the line use
+/// the full pill, so the inset only has to clear the artwork and the waveform/timer.
+pub(crate) fn collapsed_lyric_side(is_island: bool, has_bubble: bool, center_timer: bool) -> f64 {
+    if is_island && has_bubble && !center_timer {
+        ISLAND_BUBBLE_SIDE_MARGIN
+    } else if center_timer {
+        100.0
+    } else {
+        50.0
     }
 }
 
@@ -630,14 +673,71 @@ mod tests {
             IslandHit::RightBubble(BubbleKind::Music)
         );
 
-        // Lyric width cap keeps right bubble inside NOTIF_W (440 pt)
+        // Lyric width cap keeps a notification bubble inside NOTIF_W (440 pt)
         assert_eq!(
-            effective_lyric_cap(true, true, 620.0),
+            effective_lyric_cap(true, 1, true, 440.0, 620.0),
             ISLAND_BUBBLE_MAX_LYRIC_W
         );
         assert!(ISLAND_BUBBLE_MAX_LYRIC_W + BUBBLE_GAP + BUBBLE_SIZE <= 440.0);
-        assert_eq!(effective_lyric_cap(true, false, 620.0), 620.0);
-        assert_eq!(effective_lyric_cap(false, true, 620.0), 620.0);
+        // The cap is the widest value that still fits: one more point would overflow.
+        assert!(ISLAND_BUBBLE_MAX_LYRIC_W + 1.0 + BUBBLE_GAP + BUBBLE_SIZE > 440.0);
+        // A second bubble costs another slot, so the pill has to give that width back.
+        let two_bubbles = effective_lyric_cap(true, 2, true, 440.0, 620.0);
+        assert_eq!(two_bubbles, 440.0 - 2.0 * (BUBBLE_GAP + BUBBLE_SIZE));
+        assert!(two_bubbles + 2.0 * (BUBBLE_GAP + BUBBLE_SIZE) <= 440.0);
+        // Music/Pomodoro bubbles swap the center pill in place and open no panel, so they must not
+        // narrow the lyric line at all.
+        assert_eq!(effective_lyric_cap(true, 1, false, 440.0, 620.0), 620.0);
+        assert_eq!(effective_lyric_cap(true, 2, false, 440.0, 620.0), 620.0);
+        assert_eq!(effective_lyric_cap(true, 0, false, 440.0, 620.0), 620.0);
+        assert_eq!(effective_lyric_cap(false, 1, true, 440.0, 620.0), 620.0);
+
+        // Collapsed lyric inset: a side bubble tightens the symmetric margin so the pill can use
+        // its width, while the timer ring keeps the wide inset.
+        assert_eq!(
+            collapsed_lyric_side(true, true, false),
+            ISLAND_BUBBLE_SIDE_MARGIN
+        );
+        assert_eq!(collapsed_lyric_side(true, true, true), 100.0);
+        assert_eq!(collapsed_lyric_side(true, false, false), 50.0);
+        assert_eq!(collapsed_lyric_side(false, true, false), 50.0);
+        // The tightened inset must still clear the collapsed artwork (12..34 pt) and the waveform
+        // (starting at main_w - 30 pt): CAPTION_ART_RIGHT / CAPTION_WAVE_CLEAR mirror main.rs.
+        const CAPTION_ART_RIGHT: f64 = 12.0 + 22.0;
+        const CAPTION_WAVE_CLEAR: f64 = 30.0;
+        assert!(ISLAND_BUBBLE_SIDE_MARGIN > CAPTION_ART_RIGHT);
+        assert!(ISLAND_BUBBLE_SIDE_MARGIN > CAPTION_WAVE_CLEAR);
+        // ...and must stay narrower than the default inset it replaces.
+        assert!(ISLAND_BUBBLE_SIDE_MARGIN < 50.0);
+
+        // Slots helpers drive the lyric cap: right fills first, so two bubbles is the max.
+        let both = resolve_island_slots(
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            IslandCenterOverride::Auto,
+        );
+        assert_eq!(both.bubble_count(), 2);
+        assert_eq!(
+            both.bubble_kinds().collect::<Vec<_>>(),
+            vec![BubbleKind::Music, BubbleKind::Notif]
+        );
+        assert_eq!(
+            resolve_island_slots(
+                true,
+                true,
+                false,
+                true,
+                false,
+                false,
+                IslandCenterOverride::Auto
+            )
+            .bubble_count(),
+            0
+        );
 
         // Corner radii: full semicircle collapsed (15 pt), 22 pt notice, 26 pt expanded.
         assert!(
