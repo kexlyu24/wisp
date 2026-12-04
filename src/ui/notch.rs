@@ -82,7 +82,7 @@ pub(crate) fn draw_collapsed(
         }
 
         // Click on main collapsed pill expands the notch.
-        let main_resp = ui.interact(main_rect, Id::new("wisp_collapsed_main"), Sense::click());
+        let main_resp = ui.interact(main_rect, Id::unique("wisp_collapsed_main"), Sense::click());
         if main_resp.clicked() {
             state.expanded = true;
             state.island_hover_suppress_until = None;
@@ -106,7 +106,7 @@ pub(crate) fn draw_collapsed(
             if alpha > 0.02 && kind != BubbleKind::None {
                 let (clicked, hovered) = draw_side_bubble(
                     ui,
-                    Id::new("wisp_island_bubble_left"),
+                    Id::unique("wisp_island_bubble_left"),
                     pos2(circle.cx as f32, top_y + circle.cy as f32),
                     circle.r as f32,
                     kind,
@@ -134,7 +134,7 @@ pub(crate) fn draw_collapsed(
             if alpha > 0.02 && kind != BubbleKind::None {
                 let (clicked, hovered) = draw_side_bubble(
                     ui,
-                    Id::new("wisp_island_bubble_right"),
+                    Id::unique("wisp_island_bubble_right"),
                     pos2(circle.cx as f32, top_y + circle.cy as f32),
                     circle.r as f32,
                     kind,
@@ -369,7 +369,7 @@ fn draw_notice_toast(
         );
     }
 
-    let resp = ui.interact(rect, Id::new("wisp_notice_toast"), Sense::click());
+    let resp = ui.interact(rect, Id::unique("wisp_notice_toast"), Sense::click());
     if resp.clicked() {
         if !notice.aumid.is_empty() {
             actions.open_notice_aumid = Some(notice.aumid.clone());

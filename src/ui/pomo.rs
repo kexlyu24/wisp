@@ -80,7 +80,7 @@ pub(crate) fn draw_pomo_tab(
             pos2(right_x + idx as f32 * (seg_w + 4.0), seg_y),
             vec2(seg_w, 24.0),
         );
-        let resp = ui.interact(r, Id::new(("wisp_pomo_phase", idx)), Sense::click());
+        let resp = ui.interact(r, Id::unique(("wisp_pomo_phase", idx)), Sense::click());
         let active = state.pomo.phase == phase;
         let bg = if active {
             with_alpha(WHITE, 0.20 * alpha)
@@ -111,8 +111,8 @@ pub(crate) fn draw_pomo_tab(
         pos2(right_x + right_w - 28.0, step_y - 12.0),
         vec2(28.0, 24.0),
     );
-    let dec_resp = ui.interact(dec_rect, Id::new("wisp_pomo_dec"), Sense::click());
-    let inc_resp = ui.interact(inc_rect, Id::new("wisp_pomo_inc"), Sense::click());
+    let dec_resp = ui.interact(dec_rect, Id::unique("wisp_pomo_dec"), Sense::click());
+    let inc_resp = ui.interact(inc_rect, Id::unique("wisp_pomo_inc"), Sense::click());
 
     ui.painter().rect_filled(
         dec_rect,
@@ -183,8 +183,8 @@ pub(crate) fn draw_pomo_tab(
         pos2(content_rect.right() - pad - 24.0, btn_y),
         vec2(48.0, 28.0),
     );
-    let start_resp = ui.interact(start_rect, Id::new("wisp_pomo_start"), Sense::click());
-    let reset_resp = ui.interact(reset_rect, Id::new("wisp_pomo_reset"), Sense::click());
+    let start_resp = ui.interact(start_rect, Id::unique("wisp_pomo_start"), Sense::click());
+    let reset_resp = ui.interact(reset_rect, Id::unique("wisp_pomo_reset"), Sense::click());
 
     ui.painter().rect_filled(
         start_rect,

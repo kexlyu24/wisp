@@ -110,7 +110,7 @@ pub(crate) fn draw_notif_tab(
                     );
                     let dismiss_resp = ui.interact(
                         dismiss_rect,
-                        Id::new(("wisp_notif_dismiss", i)),
+                        Id::unique(("wisp_notif_dismiss", i)),
                         Sense::click(),
                     );
                     if dismiss_resp.hovered() {

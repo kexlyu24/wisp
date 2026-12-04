@@ -30,7 +30,7 @@ pub(crate) fn draw_header(
         pos2(header_rect.right() - PAD as f32 - 12.0, cy),
         vec2(26.0, 26.0),
     );
-    let gear_resp = ui.interact(gear_rect, Id::new("wisp_header_gear"), Sense::click());
+    let gear_resp = ui.interact(gear_rect, Id::unique("wisp_header_gear"), Sense::click());
     if gear_resp.hovered() {
         ui.painter().rect_filled(
             gear_rect,
@@ -63,7 +63,7 @@ pub(crate) fn draw_header(
     let mut right_edge = gear_rect.left() - 6.0;
     if can_clear {
         let clear_rect = Rect::from_center_size(pos2(right_edge - 24.0, cy), vec2(46.0, 22.0));
-        let clear_resp = ui.interact(clear_rect, Id::new("wisp_header_clear"), Sense::click());
+        let clear_resp = ui.interact(clear_rect, Id::unique("wisp_header_clear"), Sense::click());
         ui.painter().rect_filled(
             clear_rect,
             CornerRadius::same(11),
@@ -112,7 +112,7 @@ pub(crate) fn draw_header(
     let mut left_edge = header_rect.left() + PAD as f32;
     if state.active_tab == TAB_SHELF && state.active_folder.is_some() {
         let back_rect = Rect::from_min_size(pos2(left_edge, cy - 11.0), vec2(58.0, 22.0));
-        let back_resp = ui.interact(back_rect, Id::new("wisp_shelf_back"), Sense::click());
+        let back_resp = ui.interact(back_rect, Id::unique("wisp_shelf_back"), Sense::click());
         ui.painter().rect_filled(
             back_rect,
             CornerRadius::same(11),
@@ -157,7 +157,11 @@ pub(crate) fn draw_header(
     for tab in 0..TAB_COUNT {
         let tx = tabs_x0 + tab as f32 * (slot_w + slot_gap);
         let tab_rect = Rect::from_min_size(pos2(tx, cy - 12.0), vec2(slot_w, 24.0));
-        let resp = ui.interact(tab_rect, Id::new(("wisp_header_tab", tab)), Sense::click());
+        let resp = ui.interact(
+            tab_rect,
+            Id::unique(("wisp_header_tab", tab)),
+            Sense::click(),
+        );
         let active = state.active_tab == tab;
         let hovered = resp.hovered();
         if hovered {

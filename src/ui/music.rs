@@ -129,7 +129,7 @@ pub(crate) fn draw_music_tab(
     );
     let scrub_resp = ui.interact(
         scrub_hit,
-        Id::new("wisp_music_scrubber"),
+        Id::unique("wisp_music_scrubber"),
         Sense::click_and_drag(),
     );
     apple_slider(
@@ -161,7 +161,7 @@ pub(crate) fn draw_music_tab(
 
     // Prev button
     let prev_rect = Rect::from_center_size(pos2(center_x - 48.0, ctrl_y), vec2(30.0, 28.0));
-    let prev_resp = ui.interact(prev_rect, Id::new("wisp_music_prev"), Sense::click());
+    let prev_resp = ui.interact(prev_rect, Id::unique("wisp_music_prev"), Sense::click());
     if prev_resp.hovered() {
         ui.painter().rect_filled(
             prev_rect,
@@ -176,7 +176,7 @@ pub(crate) fn draw_music_tab(
 
     // Play / Pause circle button
     let play_rect = Rect::from_center_size(pos2(center_x, ctrl_y), vec2(34.0, 34.0));
-    let play_resp = ui.interact(play_rect, Id::new("wisp_music_play"), Sense::click());
+    let play_resp = ui.interact(play_rect, Id::unique("wisp_music_play"), Sense::click());
     ui.painter().circle_filled(
         play_rect.center(),
         16.0,
@@ -192,7 +192,7 @@ pub(crate) fn draw_music_tab(
 
     // Next button
     let next_rect = Rect::from_center_size(pos2(center_x + 48.0, ctrl_y), vec2(30.0, 28.0));
-    let next_resp = ui.interact(next_rect, Id::new("wisp_music_next"), Sense::click());
+    let next_resp = ui.interact(next_rect, Id::unique("wisp_music_next"), Sense::click());
     if next_resp.hovered() {
         ui.painter().rect_filled(
             next_rect,
@@ -211,7 +211,7 @@ pub(crate) fn draw_music_tab(
             pos2(content_rect.left() + pad + 10.0, ctrl_y),
             vec2(22.0, 22.0),
         );
-        let mute_resp = ui.interact(mute_rect, Id::new("wisp_music_mute"), Sense::click());
+        let mute_resp = ui.interact(mute_rect, Id::unique("wisp_music_mute"), Sense::click());
         ui.painter().text(
             mute_rect.center(),
             Align2::CENTER_CENTER,
@@ -239,7 +239,7 @@ pub(crate) fn draw_music_tab(
         let vol_hit = Rect::from_min_max(pos2(vx0, ctrl_y - 10.0), pos2(vx1, ctrl_y + 10.0));
         let vol_resp = ui.interact(
             vol_hit,
-            Id::new("wisp_music_volume"),
+            Id::unique("wisp_music_volume"),
             Sense::click_and_drag(),
         );
         let shown_vol = if state.vol_muted {
@@ -275,7 +275,11 @@ pub(crate) fn draw_music_tab(
         pos2(content_rect.right() - pad - 28.0, ctrl_y),
         vec2(54.0, 22.0),
     );
-    let lyr_resp = ui.interact(lyr_rect, Id::new("wisp_music_lyrics_btn"), Sense::click());
+    let lyr_resp = ui.interact(
+        lyr_rect,
+        Id::unique("wisp_music_lyrics_btn"),
+        Sense::click(),
+    );
     let lyr_bg = if state.lyrics_on {
         with_alpha(WHITE, 0.22 * alpha)
     } else if lyr_resp.hovered() {
@@ -363,13 +367,19 @@ fn draw_lyrics_drawer(
         }
     }
 
-    match state.lyrics.clone() {
+    let mut clicked_seek: Option<f64> = None;
+    let mut clicked_follow = false;
+    let mut clicked_retry = false;
+    let active_idx = state.lyric_target().max(0.0) as usize;
+    let lyric_scroll = state.lyric_scroll;
+    let lyric_manual = state.lyric_manual;
+
+    match &state.lyrics {
         lyrics::Status::Synced(lines) if !lines.is_empty() => {
-            let active_idx = state.lyric_target().max(0.0) as usize;
-            let scroll = if state.lyric_scroll < 0.0 {
+            let scroll = if lyric_scroll < 0.0 {
                 active_idx as f64
             } else {
-                state.lyric_scroll
+                lyric_scroll
             };
             let row_h = 26.0f32;
             let center_y = rect.center().y;
@@ -389,7 +399,7 @@ fn draw_lyrics_drawer(
                 );
                 let resp = ui.interact(
                     row_rect.intersect(rect),
-                    Id::new(("wisp_lyric_line", i)),
+                    Id::unique(("wisp_lyric_line", i)),
                     Sense::click(),
                 );
                 if resp.hovered() {
@@ -411,22 +421,18 @@ fn draw_lyrics_drawer(
                     with_alpha(if is_active { WHITE } else { SECONDARY }, row_alpha),
                 );
                 if resp.clicked() {
-                    state.play_pos = line.time;
-                    state.lyric_manual = false;
-                    state.lyric_manual_at = None;
-                    actions.media_seek_secs = Some(line.time.round() as i64);
-                    state.wake_motion();
+                    clicked_seek = Some(line.time);
                 }
             }
 
             // Floating "Follow" pill when user scrolled manually
-            if state.lyric_manual {
+            if lyric_manual {
                 let follow_rect = Rect::from_min_size(
                     pos2(rect.right() - 62.0, rect.bottom() - 28.0),
                     vec2(54.0, 20.0),
                 );
                 let follow_resp =
-                    ui.interact(follow_rect, Id::new("wisp_lyric_follow"), Sense::click());
+                    ui.interact(follow_rect, Id::unique("wisp_lyric_follow"), Sense::click());
                 ui.painter().rect_filled(
                     follow_rect,
                     CornerRadius::same(10),
@@ -443,14 +449,12 @@ fn draw_lyrics_drawer(
                     with_alpha(WHITE, alpha),
                 );
                 if follow_resp.clicked() {
-                    state.lyric_manual = false;
-                    state.lyric_manual_at = None;
-                    state.wake_motion();
+                    clicked_follow = true;
                 }
             }
         }
         lyrics::Status::Plain(lines) if !lines.is_empty() => {
-            let scroll = state.lyric_scroll.max(0.0);
+            let scroll = lyric_scroll.max(0.0);
             let row_h = 22.0f32;
             let clip_painter = ui.painter().with_clip_rect(rect.shrink(6.0));
             for (i, text) in lines.iter().enumerate() {
@@ -488,7 +492,8 @@ fn draw_lyrics_drawer(
                 pos2(rect.center().x, rect.center().y + 14.0),
                 vec2(64.0, 22.0),
             );
-            let retry_resp = ui.interact(retry_rect, Id::new("wisp_lyric_retry"), Sense::click());
+            let retry_resp =
+                ui.interact(retry_rect, Id::unique("wisp_lyric_retry"), Sense::click());
             ui.painter().rect_filled(
                 retry_rect,
                 CornerRadius::same(11),
@@ -505,8 +510,7 @@ fn draw_lyrics_drawer(
                 with_alpha(WHITE, alpha),
             );
             if retry_resp.clicked() {
-                state.lyrics = lyrics::Status::Loading;
-                actions.retry_lyrics = true;
+                clicked_retry = true;
             }
         }
         _ => {
@@ -518,6 +522,21 @@ fn draw_lyrics_drawer(
                 with_alpha(TERTIARY, alpha),
             );
         }
+    }
+
+    if let Some(t) = clicked_seek {
+        state.play_pos = t;
+        state.lyric_manual = false;
+        state.lyric_manual_at = None;
+        actions.media_seek_secs = Some(t.round() as i64);
+        state.wake_motion();
+    } else if clicked_follow {
+        state.lyric_manual = false;
+        state.lyric_manual_at = None;
+        state.wake_motion();
+    } else if clicked_retry {
+        state.lyrics = lyrics::Status::Loading;
+        actions.retry_lyrics = true;
     }
 }
 
@@ -585,7 +604,7 @@ mod tests {
     use crate::ui::{notif::draw_notif_tab, pomo::draw_pomo_tab};
     use egui::{Event, Modifiers, PointerButton, RawInput};
 
-    fn run_frame(ctx: &egui::Context, events: Vec<Event>, f: impl FnOnce(&mut Ui)) {
+    fn run_frame(ctx: &egui::Context, events: Vec<Event>, f: impl FnMut(&mut Ui)) {
         let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(736.0, 380.0))),
             time: Some(0.5),

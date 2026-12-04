@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crate::host::region::HostFullscreen;
@@ -40,6 +40,7 @@ pub(crate) const NOTIF_W: f64 = 440.0;
 pub(crate) const NOTIF_H: f64 = 246.0;
 pub(crate) const MAX_LYRIC_W: f64 = 620.0;
 pub(crate) const HEADER_H: f64 = 40.0;
+pub(crate) const PAD: f64 = 16.0;
 
 pub(crate) const TAB_MUSIC: usize = 0;
 pub(crate) const TAB_CAL: usize = 1;
@@ -1567,10 +1568,11 @@ impl AppState {
             snap,
             dt,
         );
+        let target_h = self.page_h(self.active_tab);
         moving |= spring_to(
             &mut self.panel_h,
             &mut self.panel_hv,
-            self.page_h(self.active_tab),
+            target_h,
             19.0,
             0.85,
             snap,

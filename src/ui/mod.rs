@@ -1,17 +1,22 @@
 //! Apple dark-mode `egui` design tokens, custom vector widgets, and Wisp notch/panel views.
 #![allow(dead_code)]
 
+pub mod calendar;
 pub mod header;
 pub mod music;
 pub mod notch;
 pub mod notif;
 pub mod pomo;
+pub mod quick;
+pub mod shelf;
+pub mod todo;
 
-use egui::{pos2, vec2, Rect, Ui};
+use egui::{pos2, vec2, CornerRadius, Frame, Id, Rect, Response, Stroke, TextEdit, Ui};
 
 use crate::gpu::egui_pass::TextureRegistry;
 use crate::state::{
-    AppState, HEADER_H, TAB_CAL, TAB_MUSIC, TAB_NOTIF, TAB_POMO, TAB_QUICK, TAB_SHELF, TAB_TODO,
+    AppState, TextFocusTarget, HEADER_H, TAB_CAL, TAB_MUSIC, TAB_NOTIF, TAB_POMO, TAB_QUICK,
+    TAB_SHELF, TAB_TODO,
 };
 
 /// Side-effect intents returned by `egui` views to the Win32 host loop so UI rendering
@@ -39,6 +44,81 @@ pub(crate) struct UiActions {
     pub quick_changed: bool,
 }
 
+/// Synchronizes native `egui::TextEdit` keyboard focus with Win32 `WS_EX_NOACTIVATE` toggling.
+/// Sets `actions.request_focus_hwnd = Some(true)` when a text field is focused while expanded,
+/// and `Some(false)` (resetting `state.text_focus = TextFocusTarget::None`) on collapse or blur.
+pub(crate) fn sync_text_edit_activation(
+    state: &mut AppState,
+    prev_focused: bool,
+    any_text_focused: bool,
+    actions: &mut UiActions,
+) {
+    let active_now = state.expanded && any_text_focused;
+    if !active_now {
+        if prev_focused || state.text_focus != TextFocusTarget::None {
+            state.text_focus = TextFocusTarget::None;
+            actions.request_focus_hwnd = Some(false);
+        }
+    } else {
+        actions.request_focus_hwnd = Some(true);
+    }
+}
+
+/// Custom-styled borderless Apple dark-mode single-line `egui::TextEdit` pill (`#262629` fill,
+/// `BLUE` focus ring, zero default `egui` chrome). Returns `(response, submitted_on_enter)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn styled_text_input(
+    ui: &mut Ui,
+    id: Id,
+    rect: Rect,
+    buf: &mut String,
+    hint: &str,
+    char_limit: usize,
+    alpha: f32,
+    request_focus: bool,
+) -> (Response, bool) {
+    let focused_before = ui.memory(|m| m.has_focus(id));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(9),
+        theme::with_alpha(theme::PILL_BG, 0.92 * alpha),
+    );
+    if focused_before {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(9),
+            Stroke::new(1.3, theme::with_alpha(theme::BLUE, alpha)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let inner = rect.shrink2(vec2(9.0, 5.0));
+    let mut edit_resp: Option<Response> = None;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        let resp = ui.add(
+            TextEdit::singleline(buf)
+                .id(id)
+                .frame(Frame::NONE)
+                .font(theme::font_regular(12.0))
+                .text_color(theme::with_alpha(theme::WHITE, alpha))
+                .hint_text(
+                    egui::RichText::new(hint)
+                        .font(theme::font_regular(12.0))
+                        .color(theme::with_alpha(theme::TERTIARY, alpha)),
+                )
+                .desired_width(inner.width().max(20.0))
+                .char_limit(char_limit),
+        );
+        if request_focus {
+            resp.request_focus();
+        }
+        edit_resp = Some(resp);
+    });
+    let resp = edit_resp.expect("styled_text_input always adds TextEdit");
+    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let submitted = (resp.lost_focus() && enter_pressed) || (resp.has_focus() && enter_pressed);
+    (resp, submitted)
+}
+
 /// Top-level `egui` frame entry point for the fixed `CANVAS_W × CANVAS_H` notch canvas.
 pub(crate) fn draw_notch_ui(
     ui: &mut Ui,
@@ -46,6 +126,8 @@ pub(crate) fn draw_notch_ui(
     textures: &TextureRegistry,
 ) -> UiActions {
     let mut actions = UiActions::default();
+    let prev_focused = state.text_focus != TextFocusTarget::None;
+    let mut any_text_focused = false;
 
     // 1. Collapsed Notch / Floating Island + side bubbles + notification toast + Minimal sliver.
     if state.progress < 0.99 {
@@ -71,17 +153,37 @@ pub(crate) fn draw_notch_ui(
             TAB_MUSIC => {
                 music::draw_music_tab(ui, state, content_rect, reveal, textures, &mut actions)
             }
+            TAB_CAL => {
+                any_text_focused =
+                    calendar::draw_calendar_tab(ui, state, content_rect, reveal, &mut actions)
+            }
+            TAB_TODO => {
+                any_text_focused =
+                    todo::draw_todo_tab(ui, state, content_rect, reveal, &mut actions)
+            }
             TAB_POMO => pomo::draw_pomo_tab(ui, state, content_rect, reveal, &mut actions),
+            TAB_SHELF => {
+                shelf::draw_shelf_tab(ui, state, content_rect, reveal, textures, &mut actions)
+            }
+            TAB_QUICK => {
+                any_text_focused =
+                    quick::draw_quick_tab(ui, state, content_rect, reveal, textures, &mut actions)
+            }
             TAB_NOTIF => {
                 notif::draw_notif_tab(ui, state, content_rect, reveal, textures, &mut actions)
             }
-            TAB_CAL | TAB_TODO | TAB_SHELF | TAB_QUICK => {
-                // Wired in Task 7.
-            }
             _ => {}
         }
+    } else if prev_focused {
+        // Release egui keyboard focus when the notch collapses
+        ui.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
     }
 
+    sync_text_edit_activation(state, prev_focused, any_text_focused, &mut actions);
     actions
 }
 
@@ -100,11 +202,11 @@ pub mod theme {
     pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 
     pub fn font_regular(size: f32) -> FontId {
-        FontId::new(size, FontFamily::Proportional)
+        FontId::unique(size, FontFamily::Proportional)
     }
 
     pub fn font_medium(size: f32) -> FontId {
-        FontId::new(size, FontFamily::Name("medium".into()))
+        FontId::unique(size, FontFamily::Name("medium".into()))
     }
 
     pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
