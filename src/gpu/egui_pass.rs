@@ -472,7 +472,7 @@ mod tests {
             &uniforms,
         );
         gpu.queue.submit(Some(enc.finish()));
-        host.present(frame);
+        host.present(&gpu, frame);
 
         let px = host.readback_bgra(&gpu).unwrap();
         // Bright white text pixels must appear inside the 140x36 pill (x=50..190, y=0..36)

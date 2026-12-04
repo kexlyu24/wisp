@@ -111,7 +111,7 @@ impl SilhouettePass {
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("silhouette_layout"),
-                bind_group_layouts: &[&bgl],
+                bind_group_layouts: &[Some(&bgl)],
                 immediate_size: 0,
             });
 
@@ -345,7 +345,7 @@ mod tests {
             &u_island,
         );
         gpu.queue.submit(Some(enc.finish()));
-        host.present(frame);
+        host.present(&gpu, frame);
         let px = host.readback_bgra(&gpu).unwrap();
 
         let at = |x: u32, y: u32| -> [u8; 4] {
@@ -383,7 +383,7 @@ mod tests {
             &u_notch,
         );
         gpu.queue.submit(Some(enc.finish()));
-        host.present(frame);
+        host.present(&gpu, frame);
         let npx = host.readback_bgra(&gpu).unwrap();
         let nat = |x: u32, y: u32| -> u8 { npx[((y * w + x) * 4 + 3) as usize] };
         assert_eq!(nat((pill_x + 2.0) as u32, 0), 255);

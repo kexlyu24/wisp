@@ -130,6 +130,7 @@ impl SurfaceHost {
                 desired_maximum_frame_latency: 2,
                 alpha_mode,
                 view_formats: vec![],
+                color_space: Default::default(),
             };
             surface.configure(&gpu.device, &config);
             dcomp_device
@@ -254,9 +255,9 @@ impl SurfaceHost {
     }
 
     /// Presents the frame and commits the DirectComposition visual tree.
-    pub fn present(&self, frame: FrameTarget) {
+    pub fn present(&self, gpu: &GpuContext, frame: FrameTarget) {
         if let FrameTarget::Surface { texture, .. } = frame {
-            texture.present();
+            gpu.queue.present(texture);
             if let Self::DirectComposition { dcomp_device, .. } = self {
                 unsafe {
                     let _ = dcomp_device.Commit();
@@ -362,7 +363,7 @@ pub(crate) fn readback_texture_bgra(
         .expect("map_async callback dropped")
         .expect("staging buffer map_async failed");
 
-    let mapped = slice.get_mapped_range();
+    let mapped = slice.get_mapped_range().expect("get_mapped_range failed");
     let mut out = Vec::with_capacity((unpadded_bpr * height) as usize);
     for row in 0..height as usize {
         let start = row * padded_bpr as usize;
@@ -408,7 +409,7 @@ mod tests {
             });
         }
         gpu.queue.submit(Some(enc.finish()));
-        host.present(frame);
+        host.present(&gpu, frame);
         let bytes = host.readback_bgra(&gpu).expect("offscreen readback");
         assert_eq!(bytes.len(), 64 * 32 * 4);
         assert_eq!(bytes[3], 255); // opaque alpha
