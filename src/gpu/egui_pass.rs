@@ -253,9 +253,9 @@ fn enumerate_fonts_registry(
                 Some(&mut data_len),
             )
         };
-        if let Err(err) = res {
+        if res.is_err() {
             // ERROR_MORE_DATA (234): skip oversized unrelated registry value instead of aborting scan.
-            if err.code().0 as u32 & 0xFFFF == 234 {
+            if res.0 == 234 {
                 index += 1;
                 continue;
             }

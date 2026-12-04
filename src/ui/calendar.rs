@@ -377,16 +377,20 @@ pub(crate) fn draw_calendar_tab(
             text_focused = false;
         } else if (save_resp.clicked() || submitted) && can_save {
             let raw_title = state.cal_input.trim();
-            let (start_str, end_str, title) =
-                if let Some((st, en, rest)) = crate::tasks::split_leading_time(raw_title) {
-                    (st, en, rest.to_string())
-                } else {
-                    (
-                        state.cal_time.map(format_hm).unwrap_or_default(),
-                        state.cal_end.clone(),
-                        raw_title.to_string(),
-                    )
-                };
+            let (parsed_start, parsed_end, rest) = crate::tasks::split_leading_time(raw_title);
+            let (start_str, end_str, title) = if let Some(st) = parsed_start {
+                (
+                    format_hm(st),
+                    parsed_end.map(format_hm).unwrap_or_default(),
+                    rest,
+                )
+            } else {
+                (
+                    state.cal_time.map(format_hm).unwrap_or_default(),
+                    state.cal_end.clone(),
+                    raw_title.to_string(),
+                )
+            };
             let changed = if let Some(id) = state.cal_editing_id {
                 state
                     .calendar
