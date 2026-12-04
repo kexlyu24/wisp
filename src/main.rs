@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod diagnostics;
+mod gpu;
 mod island;
 mod lyrics;
 mod media;
