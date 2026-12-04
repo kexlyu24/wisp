@@ -8,6 +8,7 @@ pub mod notch;
 pub mod notif;
 pub mod pomo;
 pub mod quick;
+pub mod settings;
 pub mod shelf;
 pub mod todo;
 
