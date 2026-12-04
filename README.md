@@ -18,6 +18,7 @@ What's playing, synced lyrics, notifications, a calendar, to-dos, a Pomodoro tim
 
 ## Features
 
+- ⚡ **GPU-accelerated UI**: rendered 100% with `egui` + `wgpu` (DirectX 12 + DirectComposition) with WGSL Dual Kawase glass blur, analytical SDF silhouettes, and 0 idle GPU frames when settled
 - 🎵 **Now Playing** for Spotify, Apple Music, Spotifast, the SoundCloud app, and Chrome or Edge, with artwork, seeking, controls and a volume slider for that app only
 - 🎤 **Synced & plain lyrics** in the panel (scrollable with a **Follow** button to jump back; unsynced lyrics auto-scroll by track progress) and synced lyrics in the closed notch, from LRCLIB with NetEase as a fallback, cached for offline use (desktop players, YouTube, and web music platforms; skips social video sites)
 - 🔔 **Notifications** from any app pop up in the notch, and a Notification Center tab keeps the recent ones

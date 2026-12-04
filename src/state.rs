@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::host::region::HostFullscreen;
 use crate::island::{self, BubbleKind, IslandCenterOverride, IslandGeometry, IslandSlots};
-use crate::{diagnostics, lyrics, media, notify, settings, tasks, updater, volume};
+use crate::{lyrics, media, notify, settings, tasks, updater};
 
 pub(crate) type Hwnd = *mut c_void;
 pub(crate) type Handle = *mut c_void;

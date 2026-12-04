@@ -46,9 +46,9 @@ use crate::island::{BubbleKind, ISLAND_TOP_GAP};
 use crate::settings::effective_bg_blur;
 use crate::state::{
     backdrop_capture_action, local_now, needs_backdrop_capture, save_shelf_items, style_rgb,
-    AppState, BackdropAction, BackdropJob, BackdropWorker, CoverJob, CoverWorker, CustomBgJob,
-    CustomBgWorker, ScreenRect, ShelfItem, TextFocusTarget, WakeEvent, CANVAS_H, CANVAS_W, CLOCK_W,
-    COL_H, EXP_H, NP_W, PACE_AMBIENT, PACE_IDLE, PACE_MOTION, TAB_SHELF,
+    AppState, BackdropJob, BackdropWorker, CoverJob, CoverWorker, CustomBgJob, CustomBgWorker,
+    ScreenRect, ShelfItem, TextFocusTarget, WakeEvent, CANVAS_H, CANVAS_W, CLOCK_W, COL_H, EXP_H,
+    NP_W, PACE_AMBIENT, PACE_IDLE, PACE_MOTION, TAB_SHELF,
 };
 use crate::ui::settings::{is_titlebar_drag, SettingsActions, SettingsWindowGpu};
 use crate::ui::UiActions;
@@ -193,6 +193,8 @@ extern "system" {
     fn CreateMutexW(attrs: *mut c_void, owner: i32, name: *const u16) -> Handle;
     fn GetLastError() -> u32;
     fn CloseHandle(h: Handle) -> i32;
+    pub(crate) fn LoadLibraryW(name: *const u16) -> Handle;
+    pub(crate) fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn SetUnhandledExceptionFilter(
         handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
     ) -> *mut c_void;
@@ -527,8 +529,7 @@ struct AppHost {
     _notify_stop: Option<notify::StopHandle>,
     volume: volume::Volume,
     backdrop_worker: Option<BackdropWorker>,
-    backdrop_gen: u64,
-    backdrop_in_flight: bool,
+    backdrop_busy: Arc<AtomicBool>,
     cover_worker: Option<CoverWorker>,
     cover_gen: u64,
     cover_in_flight: bool,
@@ -565,7 +566,7 @@ impl AppHost {
         let surface = if smoke {
             SurfaceHost::new_offscreen(&gpu, w_px, h_px)
         } else {
-            SurfaceHost::new_for_hwnd(&gpu, hwnd, w_px, h_px).unwrap_or_else(|e| {
+            SurfaceHost::new_for_hwnd(&gpu, hwnd, w_px, h_px, false).unwrap_or_else(|e| {
                 diagnostics::error(
                     "gpu",
                     &format!("DirectComposition surface failed ({e}); using offscreen fallback"),
@@ -594,10 +595,14 @@ impl AppHost {
             (mrx, Some(ltx), Some(lrx), Some(nrx), Some(nstop), Some(t))
         };
 
+        let backdrop_busy = Arc::new(AtomicBool::new(false));
         let backdrop_worker = if smoke {
             None
         } else {
-            Some(BackdropWorker::start(state.wake.clone()))
+            Some(BackdropWorker::start(
+                state.wake.clone(),
+                backdrop_busy.clone(),
+            ))
         };
         let cover_worker = if smoke {
             None
@@ -641,8 +646,7 @@ impl AppHost {
             _notify_stop: notify_stop,
             volume: volume::Volume::none(),
             backdrop_worker,
-            backdrop_gen: 0,
-            backdrop_in_flight: false,
+            backdrop_busy,
             cover_worker,
             cover_gen: 0,
             cover_in_flight: false,
@@ -695,12 +699,11 @@ impl AppHost {
             top_bridge_hold: self.state.island_top_bridge_hold,
             fullscreen: self.state.fullscreen_mode,
             geom,
+            bubble_l_t: self.state.bubble_l_t,
+            bubble_r_t: self.state.bubble_r_t,
         };
         let shapes = compute_active_region_shapes(&inp);
-        if self.last_region.as_ref() != Some(&shapes) {
-            apply_window_region(self.hwnd, &shapes);
-            self.last_region = Some(shapes);
-        }
+        apply_window_region(self.hwnd, &shapes, &mut self.last_region);
     }
 
     fn request_custom_bg_load(
@@ -878,51 +881,55 @@ impl AppHost {
 
         // 6. Backdrop worker results + throttled capture dispatch
         if let Some(worker) = &self.backdrop_worker {
-            while let Ok(rep) = worker.rx.try_recv() {
-                if rep.generation == self.backdrop_gen {
-                    self.backdrop_in_flight = false;
-                    if let Some(frame) = rep.frame {
-                        self.backdrop
-                            .upload_raw_bgra(&self.gpu, &frame.bgra, frame.w, frame.h);
-                        self.state.backdrop_has_frame = true;
-                        self.state.backdrop_params_dirty = true;
-                        self.dirty = true;
-                    }
-                    self.state.backdrop_at = Some(now);
+            while let Ok(frame) = worker.rx.try_recv() {
+                self.backdrop
+                    .upload_raw_bgra(&self.gpu, &frame.bgra, frame.w, frame.h);
+                self.state.backdrop_has_frame = true;
+                self.state.backdrop_params_dirty = true;
+                self.state.backdrop_at = Some(now);
+                if frame.changed {
+                    self.state.backdrop_active_until = Some(now + Duration::from_millis(600));
                 }
+                self.dirty = true;
             }
         }
         if !self.state.smoke
-            && !self.backdrop_in_flight
+            && self.state.progress > 0.05
+            && !self.backdrop_busy.load(Ordering::Acquire)
             && needs_backdrop_capture(
+                self.state.smoke,
                 self.state.settings.bg_style,
                 self.state.settings.bg_opacity,
-                self.state.progress,
-                self.state.expanded,
+                self.state.settings.bg_blur,
             )
         {
             let active_window = self.state.backdrop_active_until.is_some_and(|u| now < u);
-            let act = backdrop_capture_action(
-                self.state.backdrop_at,
-                now,
-                active_window,
+            let elapsed_ms = self
+                .state
+                .backdrop_at
+                .map(|t| now.duration_since(t).as_millis() as u64);
+            let resizing = self.state.velocity.abs() > 0.01;
+            let in_motion = self.state.pace.load(Ordering::Acquire) == PACE_MOTION;
+            if let Some(true) = backdrop_capture_action(
                 self.state.backdrop_has_frame,
-            );
-            if matches!(act, BackdropAction::CaptureNow) {
+                self.state.backdrop_params_dirty,
+                resizing,
+                in_motion,
+                active_window,
+                elapsed_ms,
+            ) {
                 if let Some(worker) = &self.backdrop_worker {
                     let mut wr = WinRect::default();
                     if GetWindowRect(self.hwnd, &mut wr) != 0 {
-                        self.backdrop_gen += 1;
-                        self.backdrop_in_flight = true;
+                        let (w_px, h_px) = self.surface.size();
+                        self.backdrop_busy.store(true, Ordering::Release);
                         let _ = worker.tx.send(BackdropJob {
-                            own_hwnd: self.hwnd as usize,
-                            rect: ScreenRect {
-                                left: wr.left,
-                                top: wr.top,
-                                right: wr.right,
-                                bottom: wr.bottom,
-                            },
-                            generation: self.backdrop_gen,
+                            exclude_hwnd: self.hwnd as usize,
+                            x0: wr.left,
+                            y0: wr.top,
+                            w: w_px,
+                            h: h_px,
+                            force_output: !self.state.backdrop_has_frame,
                         });
                     }
                 }
@@ -1331,7 +1338,7 @@ impl AppHost {
             && self.state.backdrop_params_dirty
         {
             let blur_px =
-                effective_bg_blur(self.state.settings.bg_style, self.state.settings.bg_blur) as f32;
+                effective_bg_blur(self.state.settings.bg_style, self.state.settings.bg_blur);
             let (tr, tg, tb) = style_rgb(self.state.settings.bg_style, self.state.album_tint);
             let opacity = (self.state.settings.bg_opacity.clamp(70, 100) as f32) / 100.0;
             self.backdrop.render_blur(
@@ -1927,7 +1934,7 @@ fn spawn_pacer_thread(
                     PACE_AMBIENT => 33,
                     _ => 500,
                 };
-                wake.wait_timeout_ms(wait_ms);
+                wake.wait(wait_ms);
                 if !running.load(Ordering::Acquire) {
                     break;
                 }

@@ -1113,7 +1113,7 @@ impl SettingsWindowGpu {
         }
 
         if self.surface.is_none() || self.phys_w != w_px || self.phys_h != h_px {
-            let surf = SurfaceHost::new_for_hwnd(gpu, self.hwnd, w_px, h_px)
+            let surf = SurfaceHost::new_for_hwnd(gpu, self.hwnd, w_px, h_px, false)
                 .unwrap_or_else(|_| SurfaceHost::new_offscreen(gpu, w_px, h_px));
             let pass = EguiPass::new(gpu, w_px, h_px);
             self.surface = Some(surf);

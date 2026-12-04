@@ -2,7 +2,14 @@
 
 Detailed behavior and implementation notes. For an overview, see the [README](../README.md).
 
-Original Rust Windows notch using Win32/GDI+, Windows media-session APIs, and the image crate. No forked application code.
+Original Rust Windows notch rendered 100% on the GPU with `egui` + `wgpu` (DirectX 12 + DirectComposition), Windows media-session APIs, and the `image` crate. Zero GDI/GDI+ UI code; no forked application code.
+
+## GPU Rendering & Hosting
+
+- **Pipeline**: Both the main notch (`736×380 pt` fixed canvas) and the lazy standalone Settings popup (`620×420 pt`) render via `wgpu` (DX12 hardware adapter with WARP software fallback) onto `WS_EX_NOREDIRECTIONBITMAP` DirectComposition visuals (`CompositeAlphaMode::PreMultiplied`).
+- **3-Pass Frame**: (1) WGSL Dual Kawase 3-level pyramid blur (`backdrop_blur.wgsl`) for Frost/Aura/Slate glass and Image backgrounds; (2) `egui-wgpu` offscreen UI scene (`Bgra8UnormSrgb`) with local `SF Pro Display` Regular/Medium or embedded `Inter` fonts and native `egui::TextEdit` + Win32 IME (`WM_IME_*`) support; (3) analytical SDF silhouette composite (`silhouette.wgsl`) with `6 pt` Classic Notch concave shoulders, Floating Island 4-corner rounding, detached circular side bubbles, and Porter-Duff `SrcOver`.
+- **Click-Through & Drag-Through**: Fixed canvas HWNDs are never resized during animations (`SetWindowPos` runs only on startup / `WM_DPICHANGED` / `WM_DISPLAYCHANGE`); cross-process click-through and OLE drag-through use quantized `SetWindowRgn` matching the active pill + side bubbles (+2 px outer AA pad, excluding the 8 pt Island gap and outer transparent canvas, and empty `0×0` in fullscreen).
+- **Idle Power**: Event-driven frame pacing (`PACE_MOTION` / `PACE_AMBIENT` / `PACE_IDLE`) submits **0 GPU frames** while settled idle, and hiding Settings drops its swapchain immediately to free VRAM.
 
 ## Run
 
