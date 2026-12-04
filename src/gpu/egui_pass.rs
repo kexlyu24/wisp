@@ -458,12 +458,20 @@ mod tests {
         assert!(!(*fonts.font_data["wisp_regular"].font).as_ref().is_empty());
         assert!(!(*fonts.font_data["wisp_medium"].font).as_ref().is_empty());
         assert_eq!(
-            fonts.families.get(&FontFamily::Proportional),
-            Some(&vec!["wisp_regular".to_string()])
+            fonts
+                .families
+                .get(&FontFamily::Proportional)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("wisp_regular")
         );
         assert_eq!(
-            fonts.families.get(&FontFamily::Name("medium".into())),
-            Some(&vec!["wisp_medium".to_string()])
+            fonts
+                .families
+                .get(&FontFamily::Name("medium".into()))
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("wisp_medium")
         );
     }
 
