@@ -82,6 +82,8 @@ impl Win32InputBridge {
         self.events.push(Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,
             delta: vec2(dx_lines, dy_lines),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers,
         });
     }
@@ -126,11 +128,17 @@ impl Win32InputBridge {
     }
 
     pub fn push_ime_start(&mut self) {
-        self.events.push(Event::Ime(ImeEvent::Enabled));
+        self.events.push(Event::Ime(ImeEvent::Preedit {
+            text: String::new(),
+            active_range_chars: None,
+        }));
     }
 
     pub fn push_ime_preedit(&mut self, text: String) {
-        self.events.push(Event::Ime(ImeEvent::Preedit(text)));
+        self.events.push(Event::Ime(ImeEvent::Preedit {
+            text,
+            active_range_chars: None,
+        }));
     }
 
     pub fn push_ime_commit(&mut self, text: String) {
@@ -138,7 +146,10 @@ impl Win32InputBridge {
     }
 
     pub fn push_ime_end(&mut self) {
-        self.events.push(Event::Ime(ImeEvent::Disabled));
+        self.events.push(Event::Ime(ImeEvent::Preedit {
+            text: String::new(),
+            active_range_chars: None,
+        }));
     }
 
     pub fn has_pending_events(&self) -> bool {
@@ -158,7 +169,6 @@ impl Win32InputBridge {
                 vec2(canvas_w, canvas_h),
             )),
             time: Some(time_s),
-            modifiers: self.modifiers,
             focused: self.focused,
             events: std::mem::take(&mut self.events),
             ..Default::default()
@@ -338,10 +348,19 @@ mod tests {
         bridge.push_char('\r'); // control char filtered
 
         let raw = bridge.take_raw_input(736.0, 380.0, 1.5, 1.0);
-        assert!(matches!(raw.events[0], Event::Ime(ImeEvent::Enabled)));
-        assert!(matches!(&raw.events[1], Event::Ime(ImeEvent::Preedit(s)) if s == "nihon"));
+        assert!(matches!(
+            &raw.events[0],
+            Event::Ime(ImeEvent::Preedit { text, .. }) if text.is_empty()
+        ));
+        assert!(matches!(
+            &raw.events[1],
+            Event::Ime(ImeEvent::Preedit { text, .. }) if text == "nihon"
+        ));
         assert!(matches!(&raw.events[2], Event::Ime(ImeEvent::Commit(s)) if s == "日本"));
-        assert!(matches!(raw.events[3], Event::Ime(ImeEvent::Disabled)));
+        assert!(matches!(
+            &raw.events[3],
+            Event::Ime(ImeEvent::Preedit { text, .. }) if text.is_empty()
+        ));
         assert!(matches!(
             raw.events[4],
             Event::PointerButton {
