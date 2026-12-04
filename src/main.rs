@@ -12,6 +12,7 @@ mod settings_win;
 mod tasks;
 mod todo_input;
 mod tray;
+mod ui;
 mod updater;
 mod volume;
 mod web_drop;

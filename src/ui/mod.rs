@@ -1,0 +1,366 @@
+//! Apple dark-mode `egui` design tokens and custom vector widgets matching Wisp's visual language.
+#![allow(dead_code)]
+
+pub mod theme {
+    use egui::{Color32, Context, FontFamily, FontId, Margin, Stroke, Visuals};
+
+    pub const WHITE: Color32 = Color32::from_rgb(245, 245, 247);
+    pub const SECONDARY: Color32 = Color32::from_rgb(152, 152, 157);
+    pub const TERTIARY: Color32 = Color32::from_rgb(99, 99, 102);
+    pub const RED: Color32 = Color32::from_rgb(255, 69, 58);
+    pub const BLUE: Color32 = Color32::from_rgb(10, 132, 255);
+    pub const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
+    pub const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
+    pub const CARD_BG: Color32 = Color32::from_rgb(28, 28, 30);
+    pub const PILL_BG: Color32 = Color32::from_rgb(38, 38, 41);
+    pub const HAIRLINE: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 20);
+
+    pub fn font_regular(size: f32) -> FontId {
+        FontId::new(size, FontFamily::Proportional)
+    }
+
+    pub fn font_medium(size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name("medium".into()))
+    }
+
+    pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
+        let a = (c.a() as f32 * alpha.clamp(0.0, 1.0)).round() as u8;
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+    }
+
+    pub fn from_rgb_u32(rgb: u32, alpha: f32) -> Color32 {
+        let r = ((rgb >> 16) & 255) as u8;
+        let g = ((rgb >> 8) & 255) as u8;
+        let b = (rgb & 255) as u8;
+        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    }
+
+    pub fn apply_apple_dark_style(ctx: &Context) {
+        let mut style = (*ctx.style()).clone();
+        let mut v = Visuals::dark();
+        v.panel_fill = Color32::TRANSPARENT;
+        v.window_fill = Color32::TRANSPARENT;
+        v.window_stroke = Stroke::NONE;
+        v.extreme_bg_color = PILL_BG;
+        v.selection.bg_fill = with_alpha(BLUE, 0.35);
+        v.selection.stroke = Stroke::new(1.0, BLUE);
+        v.widgets.noninteractive.bg_stroke = Stroke::NONE;
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.hovered.bg_stroke = Stroke::NONE;
+        v.widgets.active.bg_stroke = Stroke::NONE;
+        style.visuals = v;
+        style.spacing.window_margin = Margin::ZERO;
+        style.spacing.item_spacing = egui::vec2(0.0, 0.0);
+        ctx.set_style(style);
+    }
+}
+
+pub mod widgets {
+    use std::f32::consts::PI;
+
+    use egui::{pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke};
+
+    use super::theme::{with_alpha, BLUE, GREEN, RED, WHITE};
+
+    /// iOS-style 36×20 pill switch with spring-interpolated `t` (`0.0..=1.0`).
+    pub fn ios_switch(painter: &Painter, rect: Rect, t: f32, alpha: f32) {
+        let t = t.clamp(0.0, 1.0);
+        let r_off = 56.0 + (GREEN.r() as f32 - 56.0) * t;
+        let g_off = 56.0 + (GREEN.g() as f32 - 56.0) * t;
+        let b_off = 58.0 + (GREEN.b() as f32 - 58.0) * t;
+        let track = Color32::from_rgba_unmultiplied(
+            r_off.round() as u8,
+            g_off.round() as u8,
+            b_off.round() as u8,
+            (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+        let radius = (rect.height() * 0.5).round() as u8;
+        painter.rect_filled(rect, CornerRadius::same(radius), track);
+
+        let pad = 2.0;
+        let knob_r = rect.height() * 0.5 - pad;
+        let cx = rect.left() + pad + knob_r + t * (rect.width() - 2.0 * (pad + knob_r));
+        painter.circle_filled(pos2(cx, rect.center().y), knob_r, with_alpha(WHITE, alpha));
+    }
+
+    /// Apple-style horizontal slider track with blue active fill and spring-expanded knob.
+    pub fn apple_slider(
+        painter: &Painter,
+        x0: f32,
+        x1: f32,
+        cy: f32,
+        frac: f32,
+        hover_t: f32,
+        alpha: f32,
+    ) {
+        let frac = frac.clamp(0.0, 1.0);
+        let ht = hover_t.clamp(0.0, 1.0);
+        let th = 4.0 + 2.0 * ht;
+        let full = Rect::from_min_max(pos2(x0, cy - th * 0.5), pos2(x1, cy + th * 0.5));
+        let r = (th * 0.5).ceil() as u8;
+        painter.rect_filled(
+            full,
+            CornerRadius::same(r),
+            with_alpha(Color32::from_rgb(52, 52, 55), alpha),
+        );
+        let thumb_x = x0 + frac * (x1 - x0);
+        if frac > 0.005 {
+            let active = Rect::from_min_max(
+                pos2(x0, cy - th * 0.5),
+                pos2((thumb_x).max(x0 + th), cy + th * 0.5),
+            );
+            painter.rect_filled(active, CornerRadius::same(r), with_alpha(BLUE, alpha));
+        }
+        let knob_r = 7.0 + 1.0 * ht;
+        painter.circle_filled(pos2(thumb_x, cy), knob_r, with_alpha(WHITE, alpha));
+    }
+
+    /// Circular progress ring (background track + clockwise sweep starting at 12 o'clock).
+    pub fn progress_ring(
+        painter: &Painter,
+        center: Pos2,
+        radius: f32,
+        thickness: f32,
+        frac: f32,
+        color: Color32,
+        alpha: f32,
+    ) {
+        if alpha <= 0.001 {
+            return;
+        }
+        painter.circle_stroke(
+            center,
+            radius,
+            Stroke::new(thickness, with_alpha(color, alpha * 0.30)),
+        );
+        let frac = frac.clamp(0.0, 1.0);
+        if frac <= 0.001 {
+            return;
+        }
+        let segs = ((frac * 48.0).ceil() as usize).max(4);
+        let start = -PI * 0.5;
+        let sweep = 2.0 * PI * frac;
+        let pts: Vec<Pos2> = (0..=segs)
+            .map(|i| {
+                let a = start + sweep * (i as f32 / segs as f32);
+                pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+            })
+            .collect();
+        painter.add(Shape::line(
+            pts,
+            Stroke::new(thickness, with_alpha(color, alpha)),
+        ));
+    }
+
+    /// 4-bar animated music equalizer waveform.
+    pub fn waveform_bars(
+        painter: &Painter,
+        x0: f32,
+        cy: f32,
+        max_h: f32,
+        color: Color32,
+        alpha: f32,
+        scale_t: f32,
+        phase_s: f64,
+    ) {
+        if alpha <= 0.001 {
+            return;
+        }
+        let c = with_alpha(color, alpha);
+        const SPEEDS: [f64; 4] = [4.2, 5.7, 3.8, 5.1];
+        const PHASES: [f64; 4] = [0.0, 1.4, 2.7, 0.8];
+        for i in 0..4 {
+            let wave = ((phase_s * SPEEDS[i] + PHASES[i]).sin() * 0.5 + 0.5) as f32;
+            let h = (max_h * (0.28 + 0.72 * wave) * scale_t).max(2.5);
+            let bx = x0 + i as f32 * 4.5;
+            let rect = Rect::from_center_size(pos2(bx + 1.25, cy), vec2(2.5, h));
+            painter.rect_filled(rect, CornerRadius::same(1), c);
+        }
+    }
+
+    /// Clean vector bell icon with optional unread red dot (used in Island Notif bubble & header).
+    pub fn bell_icon(
+        painter: &Painter,
+        center: Pos2,
+        size: f32,
+        color: Color32,
+        alpha: f32,
+        unread: bool,
+    ) {
+        if alpha <= 0.001 {
+            return;
+        }
+        let c = with_alpha(color, alpha);
+        let s = size / 16.0;
+        let stroke = Stroke::new(1.5 * s, c);
+        // Bell dome arc + flared base
+        let dome_pts = [
+            pos2(center.x - 5.2 * s, center.y + 3.2 * s),
+            pos2(center.x - 4.0 * s, center.y + 1.0 * s),
+            pos2(center.x - 3.6 * s, center.y - 2.6 * s),
+            pos2(center.x - 2.0 * s, center.y - 4.6 * s),
+            pos2(center.x, center.y - 5.2 * s),
+            pos2(center.x + 2.0 * s, center.y - 4.6 * s),
+            pos2(center.x + 3.6 * s, center.y - 2.6 * s),
+            pos2(center.x + 4.0 * s, center.y + 1.0 * s),
+            pos2(center.x + 5.2 * s, center.y + 3.2 * s),
+        ];
+        painter.add(Shape::line(dome_pts.to_vec(), stroke));
+        painter.line_segment(
+            [
+                pos2(center.x - 5.8 * s, center.y + 3.2 * s),
+                pos2(center.x + 5.8 * s, center.y + 3.2 * s),
+            ],
+            stroke,
+        );
+        // Clapper
+        painter.circle_filled(pos2(center.x, center.y + 5.2 * s), 1.4 * s, c);
+        if unread {
+            painter.circle_filled(
+                pos2(center.x + 5.0 * s, center.y - 4.6 * s),
+                2.5 * s,
+                with_alpha(RED, alpha),
+            );
+        }
+    }
+
+    /// Clean vector settings gear icon.
+    pub fn gear_icon(painter: &Painter, center: Pos2, radius: f32, color: Color32, alpha: f32) {
+        if alpha <= 0.001 {
+            return;
+        }
+        let c = with_alpha(color, alpha);
+        let r_inner = radius * 0.42;
+        let r_mid = radius * 0.72;
+        painter.circle_stroke(center, r_mid, Stroke::new(1.5, c));
+        painter.circle_stroke(center, r_inner, Stroke::new(1.3, c));
+        for i in 0..8 {
+            let a = (i as f32) * (PI * 0.25);
+            let p0 = pos2(center.x + r_mid * a.cos(), center.y + r_mid * a.sin());
+            let p1 = pos2(center.x + radius * a.cos(), center.y + radius * a.sin());
+            painter.line_segment([p0, p1], Stroke::new(1.8, c));
+        }
+    }
+
+    /// Clean vector icons for the 7 header tabs (0 Music, 1 Calendar, 2 To-do, 3 Pomo, 4 Shelf, 5 Quick, 6 Notif).
+    pub fn tab_icon(
+        painter: &Painter,
+        tab: usize,
+        center: Pos2,
+        color: Color32,
+        alpha: f32,
+        unread: bool,
+    ) {
+        if alpha <= 0.001 {
+            return;
+        }
+        let c = with_alpha(color, alpha);
+        let stroke = Stroke::new(1.4, c);
+        match tab {
+            0 => {
+                // Music note
+                painter.circle_filled(pos2(center.x - 3.0, center.y + 3.5), 2.1, c);
+                painter.circle_filled(pos2(center.x + 3.0, center.y + 2.5), 2.1, c);
+                painter.line_segment(
+                    [
+                        pos2(center.x - 1.2, center.y + 3.0),
+                        pos2(center.x - 1.2, center.y - 4.5),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        pos2(center.x + 4.8, center.y + 2.0),
+                        pos2(center.x + 4.8, center.y - 5.5),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        pos2(center.x - 1.2, center.y - 4.5),
+                        pos2(center.x + 4.8, center.y - 5.5),
+                    ],
+                    Stroke::new(1.8, c),
+                );
+            }
+            1 => {
+                // Calendar grid
+                let r = Rect::from_center_size(center, vec2(11.0, 10.0));
+                painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+                painter.line_segment(
+                    [
+                        pos2(r.left(), r.top() + 3.2),
+                        pos2(r.right(), r.top() + 3.2),
+                    ],
+                    stroke,
+                );
+            }
+            2 => {
+                // Checklist
+                for row in [-3.2f32, 0.0, 3.2] {
+                    painter.circle_filled(pos2(center.x - 4.2, center.y + row), 1.1, c);
+                    painter.line_segment(
+                        [
+                            pos2(center.x - 1.5, center.y + row),
+                            pos2(center.x + 5.2, center.y + row),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+            3 => {
+                // Pomodoro stopwatch
+                painter.circle_stroke(pos2(center.x, center.y + 0.8), 5.0, stroke);
+                painter.line_segment(
+                    [
+                        pos2(center.x, center.y + 0.8),
+                        pos2(center.x, center.y - 2.2),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        pos2(center.x, center.y + 0.8),
+                        pos2(center.x + 2.4, center.y + 0.8),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        pos2(center.x - 2.0, center.y - 5.4),
+                        pos2(center.x + 2.0, center.y - 5.4),
+                    ],
+                    stroke,
+                );
+            }
+            4 => {
+                // Shelf tray / folder
+                let r = Rect::from_center_size(pos2(center.x, center.y + 0.8), vec2(12.0, 9.0));
+                painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+                painter.line_segment(
+                    [
+                        pos2(r.left() + 1.0, r.top() - 1.5),
+                        pos2(r.left() + 5.0, r.top() - 1.5),
+                    ],
+                    stroke,
+                );
+            }
+            5 => {
+                // Quick Access lightning bolt
+                let pts = [
+                    pos2(center.x + 1.0, center.y - 5.5),
+                    pos2(center.x - 3.8, center.y + 0.5),
+                    pos2(center.x + 0.2, center.y + 0.5),
+                    pos2(center.x - 1.2, center.y + 5.5),
+                    pos2(center.x + 3.8, center.y - 0.5),
+                    pos2(center.x - 0.2, center.y - 0.5),
+                ];
+                painter.add(Shape::line(pts.to_vec(), stroke));
+            }
+            _ => {
+                bell_icon(painter, center, 13.0, color, alpha, unread);
+            }
+        }
+    }
+}

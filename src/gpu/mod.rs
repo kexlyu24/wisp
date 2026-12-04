@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod backdrop;
+pub mod egui_pass;
 pub mod silhouette;
 pub mod surface;
 
