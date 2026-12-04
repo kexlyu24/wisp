@@ -735,8 +735,10 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 // Logical-pixel geometry shared by painting and hit testing.
 // Collapsed: narrow while only the clock shows, widening to COL_W as playback brings in artwork and waveform.
-const CLOCK_W: f64 = 160.;
-const COL_W: f64 = 280.;
+// Playback chirp: artwork occupies 12..34 pt, the clock box is a fixed 96 pt centred, and the
+// waveform starts at COL_W - 30 pt, so 232 pt still leaves ~44 pt of clearance on each side.
+const CLOCK_W: f64 = 140.;
+const COL_W: f64 = 232.;
 const COL_H: f64 = 36.;
 /// Notification pill: the collapsed notch grows to this size while a notification shows.
 const NOTICE_W: f64 = 380.;
