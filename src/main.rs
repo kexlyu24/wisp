@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod diagnostics;
+mod island;
 mod lyrics;
 mod media;
 mod notify;
@@ -734,8 +735,8 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 // Logical-pixel geometry shared by painting and hit testing.
 // Collapsed: narrow while only the clock shows, widening to COL_W as playback brings in artwork and waveform.
-const CLOCK_W: f64 = 200.;
-const COL_W: f64 = 320.;
+const CLOCK_W: f64 = 160.;
+const COL_W: f64 = 280.;
 const COL_H: f64 = 36.;
 /// Notification pill: the collapsed notch grows to this size while a notification shows.
 const NOTICE_W: f64 = 380.;
@@ -760,7 +761,7 @@ const AGENDA_BTN_Y: f64 = 138.;
 const AGENDA_ROW_H: f64 = 28.;
 /// Steps of the time picker, in minutes.
 const AGENDA_STEP: u32 = 15;
-const DIB_W: f64 = EXP_W + 48.;
+const DIB_W: f64 = EXP_W + 96.;
 const TODO_W: f64 = 440.;
 const POMO_W: f64 = 440.;
 const QUICK_W: f64 = 440.;
@@ -1263,6 +1264,24 @@ struct State {
     backdrop_params_dirty: bool,
     backdrop_at: Option<std::time::Instant>,
     backdrop_active_until: Option<std::time::Instant>,
+    bubble_r_t: f64,
+    bubble_r_v: f64,
+    bubble_r_kind: island::BubbleKind,
+    bubble_r_hover: f64,
+    bubble_r_hover_v: f64,
+    bubble_l_t: f64,
+    bubble_l_v: f64,
+    bubble_l_kind: island::BubbleKind,
+    bubble_l_hover: f64,
+    bubble_l_hover_v: f64,
+    bubble_hovered: i8,
+    island_top_bridge_hold: bool,
+    island_t: f64,
+    island_v: f64,
+    island_center_override: island::IslandCenterOverride,
+    pomo_center_t: f64,
+    pomo_center_v: f64,
+    island_hover_suppress_until: Option<std::time::Instant>,
     autostart: bool,
     switch_t: [f64; 7],
     switch_v: [f64; 7],
@@ -1696,10 +1715,47 @@ impl State {
             backdrop_params_dirty: false,
             backdrop_at: None,
             backdrop_active_until: None,
+            bubble_r_t: 0.,
+            bubble_r_v: 0.,
+            bubble_r_kind: island::BubbleKind::None,
+            bubble_r_hover: 0.,
+            bubble_r_hover_v: 0.,
+            bubble_l_t: 0.,
+            bubble_l_v: 0.,
+            bubble_l_kind: island::BubbleKind::None,
+            bubble_l_hover: 0.,
+            bubble_l_hover_v: 0.,
+            bubble_hovered: 0,
+            island_top_bridge_hold: false,
+            island_t: if loaded_settings.notch_style == 1 {
+                1.
+            } else {
+                0.
+            },
+            island_v: 0.,
+            island_center_override: island::IslandCenterOverride::Auto,
+            pomo_center_t: 0.,
+            pomo_center_v: 0.,
+            island_hover_suppress_until: None,
         }
     }
     fn px(&self, n: f64) -> i32 {
         (n * self.scale).round() as i32
+    }
+    fn is_island(&self) -> bool {
+        self.settings.notch_style == 1
+    }
+    fn top_y_now(&self) -> f64 {
+        island::top_y(self.island_t, self.mini_t, self.progress, self.notice_t)
+    }
+    fn center_timer_t(&self) -> f64 {
+        self.timer_t + (self.pomo_center_t - self.timer_t) * self.island_t.clamp(0., 1.)
+    }
+    unsafe fn cursor_in_island_top_bridge(&self, pt: Point) -> bool {
+        let w = self.px(self.panel_w_now().max(MINI_W));
+        let left = (GetSystemMetrics(0) - w) / 2;
+        let top_y_px = self.px(self.top_y_now().max(island::ISLAND_TOP_GAP));
+        island::cursor_in_top_bridge(pt.x, pt.y, left, left + w, top_y_px, self.px(4.))
     }
     fn reveal(&self) -> f64 {
         let t = ((self.progress - 0.12) / 0.88).clamp(0., 1.);
@@ -1733,11 +1789,24 @@ impl State {
             EXP_H
         }
     }
+    /// True when synced (or loading) lyrics are enabled and playing, giving Lyrics top center
+    /// priority in Island mode over an active Pomodoro timer.
+    fn island_lyrics_priority(&self) -> bool {
+        self.settings.collapsed_lyrics
+            && self.lyrics_on
+            && self.media.playing
+            && matches!(
+                self.lyrics,
+                lyrics::Status::Synced(_) | lyrics::Status::Loading
+            )
+    }
     /// The collapsed notch shows the sung line while lyrics are switched on and a synced line is current.
+    /// In Island mode, Lyrics takes priority over Pomodoro unless the user swaps to Pomodoro via the side bubble.
     fn collapsed_lyrics_active(&self) -> bool {
         self.settings.collapsed_lyrics
             && self.lyrics_on
             && self.media.playing
+            && !(self.is_island() && self.island_slots().center_pomo)
             && matches!(self.lyrics, lyrics::Status::Synced(_))
             && self.lyric_target() >= 0.
     }
@@ -1964,11 +2033,16 @@ impl State {
             self.col_base_w()
         });
         let screen = GetSystemMetrics(0);
+        let top_off = if self.is_island() {
+            self.px(island::ISLAND_TOP_GAP)
+        } else {
+            0
+        };
         let footprint = Rect {
             left: (screen - w) / 2,
-            top: 0,
+            top: top_off,
             right: (screen + w) / 2,
-            bottom: self.px(COL_H),
+            bottom: top_off + self.px(COL_H),
         };
         // A window behind the notch only counts if something is actually drawn there: an empty title bar
         // or tab strip is one flat color, while tabs, text or icons reaching the notch are not. While the
@@ -1978,33 +2052,38 @@ impl State {
         let mut areas = Vec::with_capacity(5);
         areas.push(Rect {
             left: footprint.left - gap - strip,
-            top: 0,
+            top: top_off,
             right: footprint.left - gap,
             bottom,
         });
         areas.push(Rect {
             left: footprint.right + gap,
-            top: 0,
+            top: top_off,
             right: footprint.right + gap + strip,
             bottom,
         });
         if self.covered && self.mini_t > 0.99 {
             let mini = self.px(MINI_W) / 2 + self.px(8.);
+            let sliver_bottom = if self.is_island() {
+                self.px(island::ISLAND_MINI_TOP_GAP + MINI_H)
+            } else {
+                self.px(MINI_H)
+            };
             areas.push(Rect {
                 left: footprint.left,
-                top: 0,
+                top: top_off,
                 right: screen / 2 - mini,
                 bottom,
             });
             areas.push(Rect {
                 left: screen / 2 + mini,
-                top: 0,
+                top: top_off,
                 right: footprint.right,
                 bottom,
             });
             areas.push(Rect {
                 left: screen / 2 - mini,
-                top: self.px(MINI_H) + gap,
+                top: (sliver_bottom + gap).max(top_off),
                 right: screen / 2 + mini,
                 bottom,
             });
@@ -2212,6 +2291,7 @@ impl State {
             4 => self.retry_lyrics(),
             5 => {
                 self.lyrics_on = !self.lyrics_on;
+                self.island_center_override = island::IslandCenterOverride::Auto;
                 if !self.lyrics_on {
                     self.reset_lyric_manual();
                 }
@@ -2247,21 +2327,60 @@ impl State {
             _ => {}
         }
     }
+    fn island_slots(&self) -> island::IslandSlots {
+        let collapsed_clean = !self.expanded
+            && !self.notice_shown()
+            && !self.covered
+            && self.mini_t < 0.05
+            && self.progress < 0.05;
+        island::resolve_island_slots(
+            self.is_island(),
+            collapsed_clean,
+            self.pomo.active(),
+            self.media.playing,
+            self.notif_unread && !self.notif_history.is_empty(),
+            self.island_lyrics_priority(),
+            self.island_center_override,
+        )
+    }
+    fn island_geometry(&self) -> island::IslandGeometry {
+        island::compute_island_geometry(
+            self.is_island() || self.island_t > 0.001,
+            self.main_pill_w_now(),
+            self.panel_h_now(),
+            self.bubble_l_t,
+            self.bubble_r_t,
+            self.progress,
+            DIB_W,
+        )
+    }
     /// Current window width in logical pixels.
     /// The closed notch's normal width (clock, music, timer, lyric line), before minimal mode or a notification.
     fn col_base_w(&self) -> f64 {
-        CLOCK_W
+        let notch_w = CLOCK_W
             + (COL_W - CLOCK_W) * self.play_progress.max(self.timer_t)
-            + (self.lyric_w - COL_W).max(0.) * self.clyric_t
+            + (self.lyric_w - COL_W).max(0.) * self.clyric_t;
+        let ib = self.island_t.clamp(0., 1.);
+        if ib <= 0.001 {
+            return notch_w;
+        }
+        let music_w = CLOCK_W
+            + (COL_W - CLOCK_W) * self.play_progress
+            + (self.lyric_w - COL_W).max(0.) * self.clyric_t;
+        let island_w = music_w + (island::ISLAND_POMO_W - music_w) * self.pomo_center_t;
+        notch_w + (island_w - notch_w) * ib
     }
     fn col_w_now(&self) -> f64 {
         let base = self.col_base_w();
         let mini = base + (MINI_W - base) * self.mini_t;
         mini + (NOTICE_W - mini) * self.notice_t.max(0.)
     }
-    fn panel_w_now(&self) -> f64 {
+    fn main_pill_w_now(&self) -> f64 {
         let c = self.col_w_now();
         (c + (self.panel_w - c) * self.progress).min(DIB_W)
+    }
+    fn panel_w_now(&self) -> f64 {
+        self.island_geometry().total_w
     }
     /// Opacity and horizontal slide for a page during a page switch. The outgoing page fades out
     /// early while the incoming one fades in late, so the two never read as a double exposure.
@@ -3347,9 +3466,45 @@ impl State {
                 dt,
             )
         };
+        if !self.is_island() || !self.pomo.active() || !self.media.playing {
+            self.island_center_override = island::IslandCenterOverride::Auto;
+        }
+        let island_goal = if self.is_island() { 1. } else { 0. };
+        let island_animating = spring_to(
+            &mut self.island_t,
+            &mut self.island_v,
+            island_goal,
+            16.,
+            0.68,
+            self.reduced_motion,
+            dt,
+        );
+        let slots = self.island_slots();
+        let pomo_center_active = if self.is_island() {
+            slots.center_pomo
+        } else {
+            self.pomo.active()
+        };
+        let pomo_center_goal = if pomo_center_active { 1. } else { 0. };
+        let pomo_center_animating = spring_to(
+            &mut self.pomo_center_t,
+            &mut self.pomo_center_v,
+            pomo_center_goal,
+            20.,
+            0.86,
+            self.reduced_motion,
+            dt,
+        );
+        let has_bubble =
+            slots.right != island::BubbleKind::None || slots.left != island::BubbleKind::None;
         let active = self.collapsed_lyrics_active();
         let clyric_target = if active { 1. } else { 0. };
-        let lyric_w_target = if active { self.lyric_w_target } else { COL_W };
+        let lyric_cap = island::effective_lyric_cap(self.is_island(), has_bubble, MAX_LYRIC_W);
+        let lyric_w_target = if active {
+            self.lyric_w_target.min(lyric_cap)
+        } else {
+            COL_W
+        };
         let clyric_animating = if self.reduced_motion {
             let moving = self.clyric_t != clyric_target || self.lyric_w != lyric_w_target;
             self.clyric_t = clyric_target;
@@ -3580,6 +3735,7 @@ impl State {
         };
         let settings_win_animating = self.settings_win.advance(
             self.updater.auto,
+            self.settings.notch_style,
             self.settings.bg_style,
             self.settings.bg_opacity,
             self.settings.bg_pos,
@@ -3620,13 +3776,81 @@ impl State {
         let shelf_animating = self.advance_shelf_anim(dt);
         let quick_ui_animating = self.advance_quick_anim(dt);
         let notif_ui_animating = self.advance_notif_anim(dt);
+        let br_target = if slots.right != island::BubbleKind::None {
+            if slots.left == island::BubbleKind::None && self.bubble_l_kind == slots.right {
+                // Promoting from left to right: clear left icon immediately so two identical
+                // bubbles never appear concurrently while the left circle retracts.
+                self.bubble_l_kind = island::BubbleKind::None;
+            }
+            self.bubble_r_kind = slots.right;
+            1.
+        } else {
+            0.
+        };
+        let bl_target = if slots.left != island::BubbleKind::None {
+            self.bubble_l_kind = slots.left;
+            1.
+        } else {
+            0.
+        };
+        let mut bubble_animating = spring_to(
+            &mut self.bubble_r_t,
+            &mut self.bubble_r_v,
+            br_target,
+            18.,
+            0.85,
+            self.reduced_motion,
+            dt,
+        );
+        bubble_animating |= spring_to(
+            &mut self.bubble_l_t,
+            &mut self.bubble_l_v,
+            bl_target,
+            18.,
+            0.85,
+            self.reduced_motion,
+            dt,
+        );
+        if self.bubble_r_t < 0.005 && slots.right == island::BubbleKind::None {
+            self.bubble_r_kind = island::BubbleKind::None;
+        }
+        if self.bubble_l_t < 0.005 && slots.left == island::BubbleKind::None {
+            self.bubble_l_kind = island::BubbleKind::None;
+        }
+        let mut bubble_hover_animating = spring_to(
+            &mut self.bubble_r_hover,
+            &mut self.bubble_r_hover_v,
+            if self.bubble_hovered == 1 && self.bubble_r_t > 0.2 {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.9,
+            self.reduced_motion,
+            dt,
+        );
+        bubble_hover_animating |= spring_to(
+            &mut self.bubble_l_hover,
+            &mut self.bubble_l_hover_v,
+            if self.bubble_hovered == -1 && self.bubble_l_t > 0.2 {
+                1.
+            } else {
+                0.
+            },
+            24.,
+            0.9,
+            self.reduced_motion,
+            dt,
+        );
         self.ui_animating = pomo_animating
             || music_animating
             || cal_animating
             || todo_animating
             || shelf_animating
             || quick_ui_animating
-            || notif_ui_animating;
+            || notif_ui_animating
+            || bubble_hover_animating;
         geom_animating
             || play_animating
             || tab_animating
@@ -3640,6 +3864,9 @@ impl State {
             || clyric_animating
             || notice_animating
             || mini_animating
+            || island_animating
+            || pomo_center_animating
+            || bubble_animating
             || settings_animating
             || settings_win_animating
             || agenda_animating
@@ -4679,7 +4906,7 @@ impl State {
                 if self.notif_history.len() > 50 {
                     self.notif_history.pop();
                 }
-                if self.active_tab != TAB_NOTIF {
+                if should_mark_notif_unread(self.expanded, self.active_tab) {
                     self.notif_unread = true;
                     self.notif_bell_bounce = 1.0;
                 } else {
@@ -5045,18 +5272,23 @@ impl State {
         let w = self.stride;
         let h = ((DIB_H * self.scale).ceil() as usize).max(16);
         let x0 = (GetSystemMetrics(0) - w as i32) / 2;
+        let y0 = self.px(self.top_y_now());
         let tint = self
             .renderer
             .as_ref()
             .and_then(|r| r.tint())
             .unwrap_or(rgb(210, 210, 215));
-        let (color, blur) = (style_rgb(style, tint), self.settings.bg_blur);
+        let (color, blur) = (
+            style_rgb(style, tint),
+            settings::effective_bg_blur(style, self.settings.bg_blur),
+        );
         let alpha = self.settings.bg_opacity.clamp(50, 100) * 255 / 100;
         if worker
             .tx
             .send(BackdropJob {
                 exclude_hwnd: hwnd as usize,
                 x0,
+                y0,
                 w,
                 h,
                 blur,
@@ -5398,7 +5630,15 @@ impl State {
             self.fullscreen_mode,
             self.modal_dialog_open || self.menu_active,
         );
-        SetWindowPos(hwnd, after, (GetSystemMetrics(0) - w) / 2, 0, w, h, flags);
+        SetWindowPos(
+            hwnd,
+            after,
+            (GetSystemMetrics(0) - w) / 2,
+            self.px(self.top_y_now()),
+            w,
+            h,
+            flags,
+        );
     }
 }
 impl Drop for State {
@@ -6701,14 +6941,17 @@ impl Drop for MagnifierGrabber {
 }
 
 /// True when settings request software frosted-glass screen capture (`Frost`/`Aura`/`Slate` with
-/// opacity < 100% and non-zero blur). `Blur = 0` uses native DWM per-pixel alpha translucency.
+/// opacity < 100%). Those styles always keep blur enabled (`>= 1 px` via `effective_bg_blur`).
 fn needs_backdrop_capture(smoke: bool, bg_style: u32, bg_opacity: u32, bg_blur: u32) -> bool {
-    !smoke && bg_style <= 2 && bg_opacity < 100 && bg_blur > 0
+    !smoke
+        && bg_style <= 2
+        && bg_opacity < 100
+        && settings::effective_bg_blur(bg_style, bg_blur) > 0
 }
 
-/// Premultiplied BGRA pixel for native DWM translucency (`Frost`/`Aura`/`Slate` at opacity < 100%
-/// with `Blur = 0`, or while frosted capture is unavailable/warming up). Closed notch (`progress = 0`)
-/// stays opaque pure black (`0xff00_0000`) and smoothly fades in both style tint and translucency.
+/// Premultiplied BGRA pixel for native DWM translucency while frosted capture is warming up or unavailable.
+/// Closed notch (`progress = 0`) stays opaque pure black (`0xff00_0000`) and smoothly fades in both
+/// style tint and translucency.
 fn translucent_bg_pixel(bg_rgb: (u32, u32, u32), opacity: u32, progress: f64) -> u32 {
     let k = (progress.clamp(0., 1.) * 256.) as u32;
     let target_a = opacity.clamp(50, 100) * 255 / 100;
@@ -6773,9 +7016,14 @@ fn backdrop_capture_action(
     Some(true)
 }
 
+fn backdrop_capture_origin_changed(last_y0: i32, y0: i32) -> bool {
+    last_y0 != y0
+}
+
 struct BackdropJob {
     exclude_hwnd: usize,
     x0: i32,
+    y0: i32,
     w: usize,
     h: usize,
     blur: u32,
@@ -6802,6 +7050,7 @@ impl BackdropWorker {
                 let mut grabber = MagnifierGrabber::new();
                 let mut last_shot: Vec<u32> = Vec::new();
                 let mut last_dims: (usize, usize) = (0, 0);
+                let mut last_y0: i32 = i32::MIN;
                 let mut last_frost_key: Option<(usize, usize, u32, (u32, u32, u32), u32)> = None;
                 let mut scratch_glass: Vec<u32> = Vec::new();
                 let mut scratch_small: Vec<[f32; 3]> = Vec::new();
@@ -6819,20 +7068,27 @@ impl BackdropWorker {
                         job = newer;
                     }
                     let dims = (job.w, job.h);
+                    let origin_changed = backdrop_capture_origin_changed(last_y0, job.y0);
                     let mut shot_changed = false;
-                    if need_capture || last_dims != dims || last_shot.len() != job.w * job.h {
+                    if need_capture
+                        || origin_changed
+                        || last_dims != dims
+                        || last_shot.len() != job.w * job.h
+                    {
                         let area = Rect {
                             left: job.x0,
-                            top: 0,
+                            top: job.y0,
                             right: job.x0 + job.w as i32,
-                            bottom: job.h as i32,
+                            bottom: job.y0 + job.h as i32,
                         };
                         if let Some(shot) = grabber.grab(area, job.exclude_hwnd as Hwnd) {
                             if shot.len() == job.w * job.h {
-                                if last_dims != dims || last_shot.as_slice() != shot {
+                                if origin_changed || last_dims != dims || last_shot.as_slice() != shot
+                                {
                                     last_shot.clear();
                                     last_shot.extend_from_slice(shot);
                                     last_dims = dims;
+                                    last_y0 = job.y0;
                                     shot_changed = true;
                                 }
                             }
@@ -9878,6 +10134,53 @@ fn phase_color(phase: tasks::Phase) -> u32 {
         GREEN
     }
 }
+fn phase_label(phase: tasks::Phase) -> &'static str {
+    match phase {
+        tasks::Phase::Focus => "Focus",
+        tasks::Phase::Short => "Break",
+        tasks::Phase::Long => "Long Break",
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IslandClickAction {
+    None,
+    FocusMusic,
+    FocusPomo,
+    OpenTab(usize),
+}
+fn island_hover_should_expand(is_island: bool, hit: island::IslandHit) -> bool {
+    !is_island || matches!(hit, island::IslandHit::MainPill)
+}
+fn island_click_action(
+    hit: island::IslandHit,
+    slots: island::IslandSlots,
+    current_tab: usize,
+) -> IslandClickAction {
+    match hit {
+        island::IslandHit::LeftBubble(island::BubbleKind::Notif)
+        | island::IslandHit::RightBubble(island::BubbleKind::Notif) => {
+            IslandClickAction::OpenTab(TAB_NOTIF)
+        }
+        island::IslandHit::LeftBubble(island::BubbleKind::Music)
+        | island::IslandHit::RightBubble(island::BubbleKind::Music) => {
+            IslandClickAction::FocusMusic
+        }
+        island::IslandHit::LeftBubble(island::BubbleKind::Pomo)
+        | island::IslandHit::RightBubble(island::BubbleKind::Pomo) => IslandClickAction::FocusPomo,
+        island::IslandHit::LeftBubble(island::BubbleKind::None)
+        | island::IslandHit::RightBubble(island::BubbleKind::None)
+        | island::IslandHit::Gap => IslandClickAction::None,
+        island::IslandHit::MainPill => {
+            if slots.center_pomo {
+                IslandClickAction::OpenTab(TAB_POMO)
+            } else if slots.center_music {
+                IslandClickAction::OpenTab(TAB_MUSIC)
+            } else {
+                IslandClickAction::OpenTab(current_tab)
+            }
+        }
+    }
+}
 /// Pomodoro length stepper, right of the status line.
 const POMO_STEP_X: f64 = 416. - 72.;
 const POMO_STEP_Y: f64 = 100.;
@@ -12008,7 +12311,10 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 copied_bg = true;
             }
         }
-    } else if bg_style <= 2 && s.settings.bg_opacity < 100 && s.settings.bg_blur > 0 {
+    } else if bg_style <= 2
+        && s.settings.bg_opacity < 100
+        && settings::effective_bg_blur(bg_style, s.settings.bg_blur) > 0
+    {
         if let Ok(guard) = s.backdrop.lock() {
             if let Some((bw, bh, src)) = guard.as_ref() {
                 if *bw >= width && *bh > 0 {
@@ -12245,12 +12551,20 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     let p = s.progress;
     let play_t = s.play_progress;
+    let geom = s.island_geometry();
+    let main_x = geom.main_x;
+    let main_w = geom.main_w;
+    let island_blend = s.island_t.clamp(0., 1.);
+    let island_active = s.is_island() || island_blend > 0.001;
+    let center_timer_t = s.center_timer_t();
     let (music_o, music_dx) = s.page_mix(TAB_MUSIC);
-    let collapsed_art_opacity = play_t * (1.0 - rv) * s.collapsed_fade();
+    let island_pomo_hide = 1.0 - center_timer_t * island_blend;
+    let collapsed_art_opacity = play_t * (1.0 - rv) * s.collapsed_fade() * island_pomo_hide;
     let expanded_art_opacity = music_o * rv;
     let art_opacity = (collapsed_art_opacity + expanded_art_opacity).clamp(0.0, 1.0);
     if art_opacity > 0.001 {
-        let base_x = 12. + (page_left(TAB_MUSIC) + MEDIA_X + music_dx - 12.) * p;
+        let col_art_x = main_x + 12.;
+        let base_x = col_art_x + (page_left(TAB_MUSIC) + MEDIA_X + music_dx - col_art_x) * p;
         let full_art = ART_SIZE + (LYRIC_ART - ART_SIZE) * s.lyrics_t;
         let base_y = 7. + 37. * p;
         let base_size = 22. + (full_art - 22.) * p;
@@ -12275,19 +12589,19 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let indicator_p = indicator_p * indicator_p * (3. - 2. * indicator_p) * s.collapsed_fade();
     waveform(
         s,
-        cur_w - 30.,
+        main_x + main_w - 30.,
         COL_H / 2.,
         12.,
         tint,
-        play_t * indicator_p * (1. - s.timer_t),
+        play_t * indicator_p * (1. - center_timer_t),
         0.6 + 0.4 * play_t,
     );
     // Collapsed lyrics: the outgoing line rises and fades as the next rises in, driven by lyric_scroll.
     let lyric_o = s.clyric_t * indicator_p;
     if lyric_o > 0.001 {
         if let lyrics::Status::Synced(lines) = &s.lyrics {
-            let side = if s.timer_t > 0.5 { 100. } else { 50. };
-            let w = (cur_w - 2. * side).max(20.);
+            let side = if center_timer_t > 0.5 { 100. } else { 50. };
+            let w = (main_w - 2. * side).max(20.);
             let sc = s.lyric_scroll.max(0.);
             let i0 = sc.floor() as usize;
             let t = {
@@ -12297,14 +12611,14 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             for (idx, dy, o) in [(i0, -12. * t, 1. - t), (i0 + 1, 12. * (1. - t), t)] {
                 if o > 0.01 {
                     if let Some(line) = lines.get(idx) {
-                        collapsed_line(dc, s, &line.text, side, w, dy, lyric_o * o);
+                        collapsed_line(dc, s, &line.text, main_x + side, w, dy, lyric_o * o);
                     }
                 }
             }
         }
     }
-    // Live timer: countdown on the right; a small progress ring on the left unless artwork is there.
-    let timer_o = s.timer_t * indicator_p;
+    // Live timer: countdown on the right; a small progress ring on the left (plus phase label in Island mode).
+    let timer_o = center_timer_t * indicator_p;
     if timer_o > 0.001 {
         let now = std::time::Instant::now();
         let color = phase_color(s.pomo.phase);
@@ -12314,27 +12628,94 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             0,
             &mmss(s.pomo.remaining(now)),
             color,
-            cur_w - 86.,
+            main_x + main_w - 86.,
             72.,
             2,
             timer_o,
         );
-        let ring_o = timer_o * (1. - play_t);
+        let ring_o = timer_o * (1. - play_t * (1. - island_blend));
         if ring_o > 0.001 {
             let r = s.renderer.as_ref().unwrap();
-            r.ring_alpha(24., COL_H / 2., 8., 2.2, 0., 360., color, 0.3 * ring_o);
+            let ring_cx = main_x + 24. - 2. * island_blend;
+            r.ring_alpha(ring_cx, COL_H / 2., 7.5, 2.2, 0., 360., color, 0.3 * ring_o);
             let f = s.pomo.fraction(now);
             if f > 0.001 {
-                r.ring_alpha(24., COL_H / 2., 8., 2.2, -90., 360. * f, color, ring_o);
+                r.ring_alpha(ring_cx, COL_H / 2., 7.5, 2.2, -90., 360. * f, color, ring_o);
             }
         }
+        let label_o = timer_o * island_blend;
+        if label_o > 0.001 {
+            collapsed_text(
+                dc,
+                s,
+                0,
+                phase_label(s.pomo.phase),
+                WHITE,
+                main_x + 38.,
+                (main_w - 118.).max(20.),
+                0,
+                label_o,
+            );
+        }
     }
-    // The clock stays centered while music plays; only a collapsed lyric line takes its place.
-    let clock_opacity = ((1.0 - s.clyric_t) * (1.0 - p / 0.5)).clamp(0.0, 1.0) * s.collapsed_fade();
+    // Detached circular side bubbles in collapsed Island mode (click-only, subtle hover lift).
+    if island_active {
+        let draw_bubble = |circle: Option<island::BubbleCircle>,
+                           t: f64,
+                           kind: island::BubbleKind,
+                           hover_t: f64| {
+            let Some(c) = circle else { return };
+            let o = t.clamp(0., 1.) * indicator_p;
+            if o <= 0.001 || kind == island::BubbleKind::None {
+                return;
+            }
+            if hover_t > 0.001 {
+                if let Some(ren) = s.renderer.as_ref() {
+                    ren.round_alpha(
+                        c.cx - c.r,
+                        c.cy - c.r,
+                        c.r * 2.,
+                        c.r * 2.,
+                        c.r,
+                        WHITE,
+                        0.10 * hover_t.clamp(0., 1.) * o,
+                    );
+                }
+            }
+            match kind {
+                island::BubbleKind::Notif => {
+                    cached_icon(s, 13, c.cx - 9., c.cy - 9., WHITE, o);
+                    if let Some(ren) = s.renderer.as_ref() {
+                        ren.round_alpha(c.cx + 4., c.cy - 9., 5., 5., 2.5, RED, o);
+                    }
+                }
+                island::BubbleKind::Music => {
+                    waveform(s, c.cx - 8., c.cy, 12., tint, o, 1.0);
+                }
+                island::BubbleKind::Pomo => {
+                    let now = std::time::Instant::now();
+                    let color = phase_color(s.pomo.phase);
+                    if let Some(ren) = s.renderer.as_ref() {
+                        ren.ring_alpha(c.cx, c.cy, 8.5, 2.3, 0., 360., color, 0.3 * o);
+                        let f = s.pomo.fraction(now);
+                        if f > 0.001 {
+                            ren.ring_alpha(c.cx, c.cy, 8.5, 2.3, -90., 360. * f, color, o);
+                        }
+                    }
+                }
+                island::BubbleKind::None => {}
+            }
+        };
+        draw_bubble(geom.left, s.bubble_l_t, s.bubble_l_kind, s.bubble_l_hover);
+        draw_bubble(geom.right, s.bubble_r_t, s.bubble_r_kind, s.bubble_r_hover);
+    }
+    // The clock stays centered while music plays; only a collapsed lyric line (or Island Pomodoro) takes its place.
+    let clock_opacity = ((1.0 - s.clyric_t) * island_pomo_hide * (1.0 - p / 0.5)).clamp(0.0, 1.0)
+        * s.collapsed_fade();
     if clock_opacity > 0. {
         clock(dc, s, clock_opacity);
     }
-    notice_view(dc, s, cur_w);
+    notice_view(dc, s, main_x, main_w);
     if s.expanded {
         shelf_alert_view(dc, s);
     }
@@ -12343,51 +12724,62 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     let width = r.right as usize;
     let height = r.bottom as usize;
-    // The bottom corners open up as the notch grows, like the hardware notch flowing into a panel.
-    let shoulder = 6. * s.scale;
-    let radius = ((10. + 16. * p) * s.scale).min(r.bottom as f64 / 2.);
-    for y in 0..height {
-        // Integrate coverage vertically only at the silhouette; no full-surface supersampling.
-        let insets: [f64; 8] = std::array::from_fn(|sample| {
-            let fy = y as f64 + (sample as f64 + 0.5) / 8.;
-            if fy < shoulder {
-                (shoulder * shoulder - (fy - shoulder).powi(2))
-                    .max(0.)
-                    .sqrt()
-            } else if fy > height as f64 - radius {
-                shoulder + radius
-                    - (radius * radius - (fy - (height as f64 - radius)).powi(2))
+    let top_y_px = s.px(s.top_y_now());
+    if island::use_island_silhouette(island_active, top_y_px) {
+        let max_h = (DIB_H * s.scale).ceil() as usize;
+        let h = height.min(max_h);
+        let w = width.min(s.stride);
+        let pixels = std::slice::from_raw_parts_mut(s.pixels, h * s.stride);
+        let (top_r, bot_r) =
+            island::island_corner_radii(s.panel_h_now(), p, s.notice_t, s.island_t, s.scale);
+        island::apply_island_silhouette(pixels, s.stride, w, h, s.scale, geom, top_r, bot_r);
+    } else {
+        // The bottom corners open up as the notch grows, like the hardware notch flowing into a panel.
+        let shoulder = 6. * s.scale;
+        let radius = ((10. + 16. * p) * s.scale).min(r.bottom as f64 / 2.);
+        for y in 0..height {
+            // Integrate coverage vertically only at the silhouette; no full-surface supersampling.
+            let insets: [f64; 8] = std::array::from_fn(|sample| {
+                let fy = y as f64 + (sample as f64 + 0.5) / 8.;
+                if fy < shoulder {
+                    (shoulder * shoulder - (fy - shoulder).powi(2))
                         .max(0.)
                         .sqrt()
-            } else {
-                shoulder
+                } else if fy > height as f64 - radius {
+                    shoulder + radius
+                        - (radius * radius - (fy - (height as f64 - radius)).powi(2))
+                            .max(0.)
+                            .sqrt()
+                } else {
+                    shoulder
+                }
+            });
+            let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
+            // Only the silhouette band at each end of the row needs coverage; the interior is already opaque
+            // (the frame starts opaque black, GDI+ fills are opaque, and text goes through `cached_text`).
+            let band = (insets.iter().cloned().fold(0., f64::max) + 1.).ceil() as usize;
+            let band = band.min(width / 2);
+            for x in (0..band).chain(width - band..width) {
+                let pixel = &mut row[x];
+                let edge = (x + 1).min(width - x) as f64;
+                let coverage = insets
+                    .iter()
+                    .map(|inset| (edge - inset).clamp(0., 1.))
+                    .sum::<f64>()
+                    / 8.;
+                let c = *pixel;
+                let cur_a = ((c >> 24) & 255) as f64;
+                let a = (coverage * cur_a).round() as u32;
+                let r_chan = (((c >> 16) & 255) as f64 * coverage).round() as u32;
+                let g_chan = (((c >> 8) & 255) as f64 * coverage).round() as u32;
+                let b_chan = ((c & 255) as f64 * coverage).round() as u32;
+                *pixel = (a << 24) | (r_chan << 16) | (g_chan << 8) | b_chan;
             }
-        });
-        let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
-        // Only the silhouette band at each end of the row needs coverage; the interior is already opaque
-        // (the frame starts opaque black, GDI+ fills are opaque, and text goes through `cached_text`).
-        let band = (insets.iter().cloned().fold(0., f64::max) + 1.).ceil() as usize;
-        let band = band.min(width / 2);
-        for x in (0..band).chain(width - band..width) {
-            let pixel = &mut row[x];
-            let edge = (x + 1).min(width - x) as f64;
-            let coverage = insets
-                .iter()
-                .map(|inset| (edge - inset).clamp(0., 1.))
-                .sum::<f64>()
-                / 8.;
-            let c = *pixel;
-            let cur_a = ((c >> 24) & 255) as f64;
-            let a = (coverage * cur_a).round() as u32;
-            let r_chan = (((c >> 16) & 255) as f64 * coverage).round() as u32;
-            let g_chan = (((c >> 8) & 255) as f64 * coverage).round() as u32;
-            let b_chan = ((c & 255) as f64 * coverage).round() as u32;
-            *pixel = (a << 24) | (r_chan << 16) | (g_chan << 8) | b_chan;
         }
     }
     let position = Point {
         x: (GetSystemMetrics(0) - r.right) / 2,
-        y: 0,
+        y: top_y_px,
     };
     let size = Size {
         x: r.right,
@@ -12412,13 +12804,14 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     EndPaint(hwnd, &ps);
 }
 /// The notification pill: app icon (or the sender's picture), title, one line of text, app name.
-unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
+unsafe fn notice_view(dc: Handle, s: &State, main_x: f64, main_w: f64) {
     let Some(notice) = &s.notice else { return };
     let o = ((s.notice_t - 0.35) / 0.65).clamp(0., 1.) * (1. - s.progress);
     if o <= 0.001 {
         return;
     }
     let dy = 6. * (1. - o);
+    let icon_x = main_x + 16.;
     let icon_y = (NOTICE_H - NOTICE_ICON) / 2. + dy;
     let radius = if !notice.picture {
         0.
@@ -12428,12 +12821,19 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
         10.
     };
     let r = s.renderer.as_ref().unwrap();
-    if !r.icon(16., icon_y, NOTICE_ICON, radius, o) {
+    if !r.icon(icon_x, icon_y, NOTICE_ICON, radius, o) {
         if o >= 0.999 {
-            r.round(16., icon_y, NOTICE_ICON, NOTICE_ICON, 10., rgb(44, 44, 48));
+            r.round(
+                icon_x,
+                icon_y,
+                NOTICE_ICON,
+                NOTICE_ICON,
+                10.,
+                rgb(44, 44, 48),
+            );
         } else {
             r.round_alpha(
-                16.,
+                icon_x,
                 icon_y,
                 NOTICE_ICON,
                 NOTICE_ICON,
@@ -12454,7 +12854,7 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
             0,
             &initial,
             WHITE,
-            16.,
+            icon_x,
             icon_y,
             NOTICE_ICON,
             NOTICE_ICON,
@@ -12462,8 +12862,8 @@ unsafe fn notice_view(dc: Handle, s: &State, cur_w: f64) {
             o,
         );
     }
-    let tx = 16. + NOTICE_ICON + 12.;
-    let right = cur_w - 18.;
+    let tx = icon_x + NOTICE_ICON + 12.;
+    let right = main_x + main_w - 18.;
     let app_w = text_width(dc, s, 3, &notice.app).min(110.);
     line_text(
         dc,
@@ -12558,7 +12958,8 @@ unsafe fn clock(dc: Handle, s: &State, opacity: f64) {
     let time = format!("{}:{:02}", hour, now.minute);
     // Keep a fixed centered box width so expand/collapse width animations hit TextCache 100%.
     let clock_w = 96.;
-    let left = s.px((s.panel_w_now() - clock_w) * 0.5);
+    let geom = s.island_geometry();
+    let left = s.px(geom.main_x + (geom.main_w - clock_w) * 0.5);
     let rect = Rect {
         left,
         top: 0,
@@ -12875,6 +13276,42 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let dt = now.duration_since(s.last_frame).as_secs_f64();
                 s.last_frame = now;
                 s.update_fullscreen(hwnd, now);
+                if s.island_top_bridge_hold {
+                    if !s.expanded || !s.is_island() || s.fullscreen_mode != FullscreenMode::None {
+                        s.island_top_bridge_hold = false;
+                    } else {
+                        let mut pt = Point::default();
+                        let in_bridge =
+                            GetCursorPos(&mut pt) != 0 && s.cursor_in_island_top_bridge(pt);
+                        if !in_bridge {
+                            s.island_top_bridge_hold = false;
+                            let dragging = s.vol_drag
+                                || s.is_dragging
+                                || s.drag_source.is_some()
+                                || s.quick_drag.is_some()
+                                || s.dragging_input().is_some();
+                            if !s.smoke
+                                && !s.menu_active
+                                && !s.modal_dialog_open
+                                && s.shelf_alert.is_none()
+                                && !s.todo_editing
+                                && !s.cal_editing
+                                && !s.quick_editing
+                                && !s.quick_add_mode
+                                && !dragging
+                            {
+                                s.expanded = false;
+                                s.pressed = -1;
+                                s.drag_source = None;
+                                s.drag_target = None;
+                                s.is_dragging = false;
+                                s.ole_drag_target = None;
+                                s.layout(hwnd);
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
+                        }
+                    }
+                }
                 let web_result = s.web_drop_rx.as_ref().and_then(|rx| match rx.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -13075,7 +13512,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     s.vol_refreshed = None;
                 }
                 if s.collapsed_lyrics_active() {
-                    let key = (s.lyric_target() as i64, s.timer_t > 0.5);
+                    let key = (s.lyric_target() as i64, s.center_timer_t() > 0.5);
                     if key != s.clyric_key {
                         s.clyric_key = key;
                         let text = match &s.lyrics {
@@ -13179,6 +13616,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let prev_ct = s.clyric_t;
                 let prev_nt = s.notice_t;
                 let prev_mini = s.mini_t;
+                let prev_it = s.island_t;
+                let prev_pct = s.pomo_center_t;
+                let prev_br = s.bubble_r_t;
+                let prev_bl = s.bubble_l_t;
                 let prev_tab = s.tab_t;
                 let prev_lt = s.lyrics_t;
                 let prev_ls = s.lyric_scroll;
@@ -13196,7 +13637,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     || s.lyric_w != prev_lw
                     || s.clyric_t != prev_ct
                     || s.notice_t != prev_nt
-                    || s.mini_t != prev_mini;
+                    || s.mini_t != prev_mini
+                    || s.island_t != prev_it
+                    || s.pomo_center_t != prev_pct
+                    || s.bubble_r_t != prev_br
+                    || s.bubble_l_t != prev_bl;
                 if (animating || backdrop_changed) && s.fullscreen_mode != FullscreenMode::Exclusive
                 {
                     if animating && resized {
@@ -13241,20 +13686,29 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     && s.backdrop_active_until.is_some_and(|t| now < t);
                 s.update_backdrop(hwnd, resized, motion, backdrop_active);
                 let backdrop_ambient = backdrop_active && s.backdrop_active_until.is_some();
+                let center_timer_t = s.center_timer_t();
+                let music_bubble_visible = (s.bubble_r_kind == island::BubbleKind::Music
+                    && s.bubble_r_t > 0.05)
+                    || (s.bubble_l_kind == island::BubbleKind::Music && s.bubble_l_t > 0.05);
                 let visual_ambient = ambient_visual_active(
                     s.expanded,
                     s.active_tab,
                     s.media.playing,
                     s.reduced_motion,
                     s.collapsed_fade(),
-                    s.timer_t,
+                    center_timer_t,
+                    music_bubble_visible,
                 );
                 let downloading_visible =
                     s.settings_win.is_open() && s.updater.phase == updater::Phase::Downloading;
                 let ambient = if exclusive_hidden {
                     downloading_visible
                 } else {
-                    animating || visual_ambient || downloading_visible || backdrop_ambient
+                    animating
+                        || visual_ambient
+                        || downloading_visible
+                        || backdrop_ambient
+                        || s.island_top_bridge_hold
                 };
                 let pace_target = if motion {
                     PACE_MOTION
@@ -13397,21 +13851,56 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     hover_time: 0,
                 };
                 TrackMouseEvent(&mut tracking);
+                s.island_top_bridge_hold = false;
                 if s.notice_shown() {
                     s.notice_hover = true;
                     return 0;
                 }
-                if !s.smoke
-                    && !s.expanded
-                    && s.settings.open_on_hover
-                    && s.fullscreen_mode == FullscreenMode::None
-                {
-                    s.expanded = true;
-                    s.layout(hwnd);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
                 let x = (l as i16) as f64 / s.scale;
                 let y = ((l >> 16) as i16) as f64 / s.scale;
+                if !s.expanded {
+                    let hit = if s.is_island() {
+                        island::island_collapsed_hit(
+                            x,
+                            y,
+                            s.island_geometry(),
+                            s.bubble_l_t,
+                            s.bubble_r_t,
+                            s.bubble_l_kind,
+                            s.bubble_r_kind,
+                        )
+                    } else {
+                        island::IslandHit::MainPill
+                    };
+                    let next_bh = match hit {
+                        island::IslandHit::LeftBubble(_) => -1,
+                        island::IslandHit::RightBubble(_) => 1,
+                        _ => 0,
+                    };
+                    if s.bubble_hovered != next_bh {
+                        s.bubble_hovered = next_bh;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    let hover_suppressed = s
+                        .island_hover_suppress_until
+                        .is_some_and(|t| std::time::Instant::now() < t);
+                    if !s.smoke
+                        && s.settings.open_on_hover
+                        && !hover_suppressed
+                        && s.fullscreen_mode == FullscreenMode::None
+                        && island_hover_should_expand(s.is_island(), hit)
+                    {
+                        s.expanded = true;
+                        if s.active_tab == TAB_NOTIF {
+                            s.notif_unread = false;
+                        }
+                        s.bubble_hovered = 0;
+                        s.layout(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                } else if s.bubble_hovered != 0 {
+                    s.bubble_hovered = 0;
+                }
                 if let Some(id) = s.dragging_input() {
                     s.input_pointer(id, x, true);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -13793,13 +14282,15 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.shelf_remove_hover != -1
                         || s.tab_hover != -1
                         || s.add_button_hover
-                        || s.breadcrumb_hover;
+                        || s.breadcrumb_hover
+                        || s.bubble_hovered != 0;
                     s.hover = -1;
                     s.shelf_hover = -1;
                     s.shelf_remove_hover = -1;
                     s.tab_hover = -1;
                     s.add_button_hover = false;
                     s.breadcrumb_hover = false;
+                    s.bubble_hovered = 0;
                     if had_hover {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
@@ -13814,6 +14305,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     && !s.quick_add_mode
                     && !dragging
                 {
+                    if s.is_island() && s.expanded {
+                        let mut pt = Point::default();
+                        if GetCursorPos(&mut pt) != 0 && s.cursor_in_island_top_bridge(pt) {
+                            s.island_top_bridge_hold = true;
+                            return 0;
+                        }
+                    }
+                    s.island_top_bridge_hold = false;
                     s.expanded = false;
                     s.pressed = -1;
                     s.drag_source = None;
@@ -14022,9 +14521,63 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         }
                     }
                     if !s.expanded && s.fullscreen_mode == FullscreenMode::None {
-                        s.expanded = true;
-                        s.layout(hwnd);
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if s.is_island() {
+                            let hit = island::island_collapsed_hit(
+                                x,
+                                y,
+                                s.island_geometry(),
+                                s.bubble_l_t,
+                                s.bubble_r_t,
+                                s.bubble_l_kind,
+                                s.bubble_r_kind,
+                            );
+                            match island_click_action(hit, s.island_slots(), s.active_tab) {
+                                IslandClickAction::FocusMusic => {
+                                    s.island_center_override =
+                                        island::IslandCenterOverride::PreferMusic;
+                                    if s.settings.collapsed_lyrics && !s.lyrics_on {
+                                        s.lyrics_on = true;
+                                        s.request_lyrics();
+                                    }
+                                    s.island_hover_suppress_until = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_millis(450),
+                                    );
+                                    s.bubble_hovered = 0;
+                                    s.wake_motion();
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
+                                IslandClickAction::FocusPomo => {
+                                    s.island_center_override =
+                                        island::IslandCenterOverride::PreferPomo;
+                                    s.island_hover_suppress_until = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_millis(450),
+                                    );
+                                    s.bubble_hovered = 0;
+                                    s.wake_motion();
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
+                                IslandClickAction::OpenTab(target_tab) => {
+                                    s.active_tab = target_tab;
+                                    s.tab_from = target_tab;
+                                    s.tab_to = target_tab;
+                                    s.tab_t = 1.;
+                                    if target_tab == TAB_NOTIF {
+                                        s.notif_unread = false;
+                                    }
+                                    s.expanded = true;
+                                    s.bubble_hovered = 0;
+                                    s.layout(hwnd);
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
+                                IslandClickAction::None => {}
+                            }
+                        } else {
+                            s.expanded = true;
+                            s.layout(hwnd);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 } else if s.usable() {
                     if s.active_tab == TAB_MUSIC {
@@ -14802,8 +15355,14 @@ const PACE_MOTION: u8 = 2;
 /// Ambient animation cadence (~30 Hz) for steady waveform / scrubber / download bar updates.
 const AMBIENT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 
-/// True when a continuous ambient visual (playing waveform or Music scrubber) is currently visible
-/// and needs steady `PACE_AMBIENT` repaints even after all springs have settled.
+/// True when an incoming notification should light up the unread badge/bubble: always when
+/// collapsed (even if Notifications was the last opened tab) or when another tab is open.
+fn should_mark_notif_unread(expanded: bool, active_tab: usize) -> bool {
+    !expanded || active_tab != TAB_NOTIF
+}
+
+/// True when a continuous ambient visual (playing waveform, Music scrubber, or Music side bubble)
+/// is currently visible and needs steady `PACE_AMBIENT` repaints even after all springs settle.
 fn ambient_visual_active(
     expanded: bool,
     active_tab: usize,
@@ -14811,6 +15370,7 @@ fn ambient_visual_active(
     reduced_motion: bool,
     collapsed_fade: f64,
     timer_t: f64,
+    music_bubble_visible: bool,
 ) -> bool {
     if !media_playing || reduced_motion {
         return false;
@@ -14818,7 +15378,7 @@ fn ambient_visual_active(
     if expanded {
         active_tab == TAB_MUSIC
     } else {
-        collapsed_fade > 0.001 && timer_t < 0.999
+        collapsed_fade > 0.001 && (timer_t < 0.999 || music_bubble_visible)
     }
 }
 
@@ -16370,6 +16930,24 @@ mod tests {
             backdrop_params_dirty: false,
             backdrop_at: None,
             backdrop_active_until: None,
+            bubble_r_t: 0.,
+            bubble_r_v: 0.,
+            bubble_r_kind: island::BubbleKind::None,
+            bubble_r_hover: 0.,
+            bubble_r_hover_v: 0.,
+            bubble_l_t: 0.,
+            bubble_l_v: 0.,
+            bubble_l_kind: island::BubbleKind::None,
+            bubble_l_hover: 0.,
+            bubble_l_hover_v: 0.,
+            bubble_hovered: 0,
+            island_top_bridge_hold: false,
+            island_t: 0.,
+            island_v: 0.,
+            island_center_override: island::IslandCenterOverride::Auto,
+            pomo_center_t: 0.,
+            pomo_center_v: 0.,
+            island_hover_suppress_until: None,
         }
     }
 
@@ -16461,14 +17039,28 @@ mod tests {
             update_downloading: false,
         };
         let layout = settings_win::appearance_layout(false, 4);
-        assert_eq!(settings_win::blur_from_x(settings_win::BLUR_TRACK_X0), 0);
-        assert_eq!(settings_win::blur_from_x(settings_win::BLUR_TRACK_X1), 30);
+        assert_eq!(settings_win::blur_from_x(settings_win::BLUR_TRACK_X0, 4), 0);
+        assert_eq!(
+            settings_win::blur_from_x(settings_win::BLUR_TRACK_X1, 4),
+            30
+        );
         assert_eq!(
             settings_win::blur_from_x(
-                (settings_win::BLUR_TRACK_X0 + settings_win::BLUR_TRACK_X1) * 0.5
+                (settings_win::BLUR_TRACK_X0 + settings_win::BLUR_TRACK_X1) * 0.5,
+                4
             ),
             15
         );
+        for glass_style in 0..=2 {
+            assert_eq!(
+                settings_win::blur_from_x(settings_win::BLUR_TRACK_X0, glass_style),
+                1
+            );
+            assert_eq!(
+                settings_win::blur_from_x(settings_win::BLUR_TRACK_X1, glass_style),
+                30
+            );
+        }
         for i in 0..4 {
             let r = settings_win::opacity_pill_rect(layout.opacity_row_y, i);
             assert_eq!(
@@ -18261,26 +18853,40 @@ mod tests {
     #[test]
     fn ambient_visual_active_gates_paused_hidden_and_inactive_tabs() {
         // Playing music on the active Music page animates the waveform/scrubber.
-        assert!(ambient_visual_active(true, TAB_MUSIC, true, false, 0., 0.));
+        assert!(ambient_visual_active(
+            true, TAB_MUSIC, true, false, 0., 0., false
+        ));
         // Paused music never triggers ambient repaints, even on the Music page.
         assert!(!ambient_visual_active(
-            true, TAB_MUSIC, false, false, 1., 0.
+            true, TAB_MUSIC, false, false, 1., 0., false
         ));
         // Expanded non-Music tabs do not show the waveform, so they drop to PACE_IDLE once settled.
         for tab in [TAB_CAL, TAB_TODO, TAB_POMO, TAB_SHELF, TAB_QUICK, TAB_NOTIF] {
-            assert!(!ambient_visual_active(true, tab, true, false, 1., 0.));
+            assert!(!ambient_visual_active(
+                true, tab, true, false, 1., 0., false
+            ));
         }
         // Collapsed playing notch only needs ambient repaints while the waveform is visible.
-        assert!(ambient_visual_active(false, TAB_MUSIC, true, false, 1., 0.));
-        assert!(!ambient_visual_active(
-            false, TAB_MUSIC, true, false, 0., 0.
+        assert!(ambient_visual_active(
+            false, TAB_MUSIC, true, false, 1., 0., false
         ));
         assert!(!ambient_visual_active(
-            false, TAB_MUSIC, true, false, 1., 1.
+            false, TAB_MUSIC, true, false, 0., 0., false
+        ));
+        assert!(!ambient_visual_active(
+            false, TAB_MUSIC, true, false, 1., 1., false
+        ));
+        // Island Music side bubble keeps waveform at PACE_AMBIENT even while Pomodoro fills center pill.
+        assert!(ambient_visual_active(
+            false, TAB_POMO, true, false, 1., 1., true
         ));
         // Reduced motion disables continuous ambient repaints in all states.
-        assert!(!ambient_visual_active(true, TAB_MUSIC, true, true, 1., 0.));
-        assert!(!ambient_visual_active(false, TAB_MUSIC, true, true, 1., 0.));
+        assert!(!ambient_visual_active(
+            true, TAB_MUSIC, true, true, 1., 0., false
+        ));
+        assert!(!ambient_visual_active(
+            false, TAB_MUSIC, true, true, 1., 0., true
+        ));
     }
 
     #[test]
@@ -18740,11 +19346,13 @@ mod tests {
 
     #[test]
     fn backdrop_capture_policy_and_translucent_pixel_math() {
-        // Only Frost/Aura/Slate with opacity < 100% AND blur > 0 need screen capture.
+        // Frost/Aura/Slate below 100% opacity always keep blur enabled (minimum 1 px, even if 0 is passed).
         assert!(needs_backdrop_capture(false, 0, 80, 16));
         assert!(needs_backdrop_capture(false, 1, 70, 1));
         assert!(needs_backdrop_capture(false, 2, 90, 30));
-        assert!(!needs_backdrop_capture(false, 0, 80, 0));
+        assert!(needs_backdrop_capture(false, 0, 80, 0));
+        assert!(needs_backdrop_capture(false, 1, 80, 0));
+        assert!(needs_backdrop_capture(false, 2, 80, 0));
         assert!(!needs_backdrop_capture(false, 0, 100, 16));
         assert!(!needs_backdrop_capture(false, 3, 80, 16));
         assert!(!needs_backdrop_capture(false, 4, 80, 16));
@@ -18877,6 +19485,251 @@ mod tests {
         assert_eq!(out, expected);
         assert_eq!(out.as_ptr(), ptr_before);
         assert_eq!(out.capacity(), cap_before);
+    }
+
+    #[test]
+    fn island_top_y_and_backdrop_origin_invalidation() {
+        let mut s = create_test_state();
+        s.expanded = false;
+        s.progress = 0.0;
+        s.settings.notch_style = 0;
+        s.island_t = 0.0;
+        assert_eq!(s.top_y_now(), 0.0);
+
+        // Switching Notch -> Island drives a smooth, subtly bouncy spring (overshoots > 1.0, then settles).
+        s.settings.notch_style = 1;
+        let mut max_island_t = 0.0_f64;
+        for _ in 0..120 {
+            s.advance(0.016);
+            max_island_t = max_island_t.max(s.island_t);
+        }
+        assert!(
+            max_island_t > 1.02 && max_island_t < 1.15,
+            "expected gentle overshoot in Notch->Island spring, got max {max_island_t}"
+        );
+        assert!((s.island_t - 1.0).abs() < 0.01);
+        assert!((s.top_y_now() - island::ISLAND_TOP_GAP).abs() < 0.1);
+
+        s.mini_t = 1.0;
+        assert_eq!(s.top_y_now(), island::ISLAND_MINI_TOP_GAP);
+        s.progress = 1.0;
+        assert!((s.top_y_now() - island::ISLAND_TOP_GAP).abs() < 0.1);
+
+        // Reduced motion snaps Notch <-> Island immediately without overshoot.
+        s.reduced_motion = true;
+        s.settings.notch_style = 0;
+        s.advance(0.016);
+        assert_eq!(s.island_t, 0.0);
+        assert_eq!(s.top_y_now(), 0.0);
+
+        assert!(backdrop_capture_origin_changed(0, 10));
+        assert!(!backdrop_capture_origin_changed(10, 10));
+    }
+
+    #[test]
+    fn notif_unread_marks_when_collapsed_even_if_last_tab_was_notif() {
+        assert!(should_mark_notif_unread(false, TAB_NOTIF));
+        assert!(should_mark_notif_unread(true, TAB_MUSIC));
+        assert!(!should_mark_notif_unread(true, TAB_NOTIF));
+    }
+
+    #[test]
+    fn island_bubble_springs_promote_notif_from_left_to_right_without_duplicates() {
+        let mut s = create_test_state();
+        s.expanded = false;
+        s.progress = 0.0;
+        s.settings.notch_style = 1;
+        s.island_t = 1.0;
+        s.settings.collapsed_lyrics = true;
+        s.lyrics_on = true;
+        s.lyrics = sample_synced_lyrics(3);
+        s.play_pos = 1.0;
+        s.pomo.toggle(std::time::Instant::now());
+        s.media.playing = true;
+        s.notif_unread = true;
+        s.notif_history.push(notify::Notice {
+            aumid: String::new(),
+            app: "Mail".into(),
+            title: "Hello".into(),
+            body: "World".into(),
+            icon: None,
+            picture: false,
+            circle: false,
+            arrival: 0,
+        });
+        for _ in 0..120 {
+            s.advance(0.016);
+        }
+        // Synced lyrics active -> Lyrics takes priority in the center pill, Pomodoro moves to the right bubble.
+        assert_eq!(s.bubble_r_kind, island::BubbleKind::Pomo);
+        assert_eq!(s.bubble_l_kind, island::BubbleKind::Notif);
+        assert!(s.bubble_r_t > 0.99);
+        assert!(s.bubble_l_t > 0.99);
+        assert!(s.pomo_center_t < 0.01);
+        assert!(s.collapsed_lyrics_active());
+        assert!(s.clyric_t > 0.99);
+
+        // Clicking the Pomodoro bubble overrides to Pomodoro in the center pill and Music in the right bubble.
+        s.island_center_override = island::IslandCenterOverride::PreferPomo;
+        assert!(!s.collapsed_lyrics_active());
+        for _ in 0..120 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.bubble_r_kind, island::BubbleKind::Music);
+        assert_eq!(s.bubble_l_kind, island::BubbleKind::Notif);
+        assert!(s.pomo_center_t > 0.99);
+        assert!(s.clyric_t < 0.01);
+
+        // Clicking the Music bubble swaps Lyrics back into the center pill and Pomodoro into the right bubble.
+        s.island_center_override = island::IslandCenterOverride::PreferMusic;
+        assert!(s.collapsed_lyrics_active());
+        for _ in 0..120 {
+            s.advance(0.016);
+        }
+        assert_eq!(s.bubble_r_kind, island::BubbleKind::Pomo);
+        assert!(s.pomo_center_t < 0.01);
+        assert!(s.clyric_t > 0.99);
+
+        // Stopping music resets override to Auto and promotes Notif cleanly from left to right with no duplicates.
+        s.media.playing = false;
+        for _ in 0..120 {
+            s.advance(0.016);
+            assert!(
+                !(s.bubble_l_t > 0.01
+                    && s.bubble_r_t > 0.01
+                    && s.bubble_l_kind != island::BubbleKind::None
+                    && s.bubble_l_kind == s.bubble_r_kind),
+                "duplicate bubble kind {:?} while left retracting ({:.3}) and right active ({:.3})",
+                s.bubble_r_kind,
+                s.bubble_l_t,
+                s.bubble_r_t
+            );
+        }
+        assert_eq!(s.island_center_override, island::IslandCenterOverride::Auto);
+        assert_eq!(s.bubble_r_kind, island::BubbleKind::Notif);
+        assert!(s.bubble_r_t > 0.99);
+        assert!(s.bubble_l_t < 0.01);
+        assert_eq!(s.bubble_l_kind, island::BubbleKind::None);
+
+        // Wide synced lyrics spring smoothly down to ISLAND_BUBBLE_MAX_LYRIC_W (no 1-frame snap) when a bubble activates.
+        let mut s2 = create_test_state();
+        s2.expanded = false;
+        s2.progress = 0.0;
+        s2.settings.notch_style = 1;
+        s2.island_t = 1.0;
+        s2.settings.collapsed_lyrics = true;
+        s2.lyrics_on = true;
+        s2.media.playing = true;
+        s2.play_progress = 1.0;
+        s2.play_pos = 1.0;
+        s2.clyric_t = 1.0;
+        s2.lyrics = sample_synced_lyrics(3);
+        s2.lyric_w_target = 600.0;
+        s2.lyric_w = 600.0;
+        let before_w = s2.col_base_w();
+        s2.notif_unread = true;
+        s2.notif_history.push(notify::Notice {
+            aumid: String::new(),
+            app: "Mail".into(),
+            title: "Ping".into(),
+            body: String::new(),
+            icon: None,
+            picture: false,
+            circle: false,
+            arrival: 0,
+        });
+        s2.advance(0.016);
+        let after_one_frame = s2.col_base_w();
+        assert!(
+            (before_w - after_one_frame) < 40.0,
+            "lyric width snapped in 1 frame: {before_w} -> {after_one_frame}"
+        );
+        for _ in 0..120 {
+            s2.advance(0.016);
+        }
+        assert!(
+            (s2.col_base_w() - island::ISLAND_BUBBLE_MAX_LYRIC_W).abs() < 1.5,
+            "expected lyric width to settle at {}, got {}",
+            island::ISLAND_BUBBLE_MAX_LYRIC_W,
+            s2.col_base_w()
+        );
+    }
+
+    #[test]
+    fn island_click_routing_and_click_only_bubble_hover() {
+        let slots_pomo = island::resolve_island_slots(
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            island::IslandCenterOverride::Auto,
+        );
+        let slots_music = island::resolve_island_slots(
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            island::IslandCenterOverride::Auto,
+        );
+        assert!(island_hover_should_expand(false, island::IslandHit::Gap));
+        assert!(island_hover_should_expand(
+            true,
+            island::IslandHit::MainPill
+        ));
+        assert!(!island_hover_should_expand(
+            true,
+            island::IslandHit::RightBubble(island::BubbleKind::Music)
+        ));
+        assert!(!island_hover_should_expand(
+            true,
+            island::IslandHit::RightBubble(island::BubbleKind::Pomo)
+        ));
+        assert!(!island_hover_should_expand(
+            true,
+            island::IslandHit::LeftBubble(island::BubbleKind::Notif)
+        ));
+        assert!(!island_hover_should_expand(true, island::IslandHit::Gap));
+
+        assert_eq!(
+            island_click_action(
+                island::IslandHit::LeftBubble(island::BubbleKind::Notif),
+                slots_pomo,
+                TAB_CAL
+            ),
+            IslandClickAction::OpenTab(TAB_NOTIF)
+        );
+        assert_eq!(
+            island_click_action(
+                island::IslandHit::RightBubble(island::BubbleKind::Music),
+                slots_pomo,
+                TAB_CAL
+            ),
+            IslandClickAction::FocusMusic
+        );
+        assert_eq!(
+            island_click_action(
+                island::IslandHit::RightBubble(island::BubbleKind::Pomo),
+                slots_music,
+                TAB_CAL
+            ),
+            IslandClickAction::FocusPomo
+        );
+        assert_eq!(
+            island_click_action(island::IslandHit::MainPill, slots_pomo, TAB_CAL),
+            IslandClickAction::OpenTab(TAB_POMO)
+        );
+        assert_eq!(
+            island_click_action(island::IslandHit::MainPill, slots_music, TAB_CAL),
+            IslandClickAction::OpenTab(TAB_MUSIC)
+        );
+        assert_eq!(
+            island_click_action(island::IslandHit::Gap, slots_pomo, TAB_CAL),
+            IslandClickAction::None
+        );
     }
 
     #[test]
