@@ -13,7 +13,7 @@ pub mod theme {
     pub const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
     pub const CARD_BG: Color32 = Color32::from_rgb(28, 28, 30);
     pub const PILL_BG: Color32 = Color32::from_rgb(38, 38, 41);
-    pub const HAIRLINE: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 20);
+    pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 
     pub fn font_regular(size: f32) -> FontId {
         FontId::new(size, FontFamily::Proportional)
@@ -37,7 +37,8 @@ pub mod theme {
     }
 
     pub fn apply_apple_dark_style(ctx: &Context) {
-        let mut style = (*ctx.style()).clone();
+        ctx.set_theme(egui::Theme::Dark);
+        let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
         let mut v = Visuals::dark();
         v.panel_fill = Color32::TRANSPARENT;
         v.window_fill = Color32::TRANSPARENT;
@@ -52,7 +53,7 @@ pub mod theme {
         style.visuals = v;
         style.spacing.window_margin = Margin::ZERO;
         style.spacing.item_spacing = egui::vec2(0.0, 0.0);
-        ctx.set_style(style);
+        ctx.set_style_of(egui::Theme::Dark, style);
     }
 }
 

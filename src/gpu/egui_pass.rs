@@ -335,9 +335,11 @@ impl EguiPass {
             ui_fn(ui, textures);
         });
 
-        for (id, delta) in &full_output.textures_delta.set {
-            self.renderer
-                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        for (id, deltas) in &full_output.textures_delta.set {
+            for delta in deltas {
+                self.renderer
+                    .update_texture(&gpu.device, &gpu.queue, *id, delta);
+            }
         }
 
         let screen = ScreenDescriptor {
@@ -415,8 +417,8 @@ mod tests {
         let fonts = load_wisp_fonts();
         assert!(fonts.font_data.contains_key("wisp_regular"));
         assert!(fonts.font_data.contains_key("wisp_medium"));
-        assert!(!fonts.font_data["wisp_regular"].font.is_empty());
-        assert!(!fonts.font_data["wisp_medium"].font.is_empty());
+        assert!(!(*fonts.font_data["wisp_regular"].font).as_ref().is_empty());
+        assert!(!(*fonts.font_data["wisp_medium"].font).as_ref().is_empty());
         assert_eq!(
             fonts.families.get(&FontFamily::Proportional),
             Some(&vec!["wisp_regular".to_string()])

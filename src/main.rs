@@ -2,6 +2,7 @@
 
 mod diagnostics;
 mod gpu;
+mod host;
 mod island;
 mod lyrics;
 mod media;
