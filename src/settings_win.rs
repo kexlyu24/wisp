@@ -74,13 +74,15 @@ const GENERAL_ROWS: [(&str, &str); 3] = [
 ];
 
 const NAV_LABELS: [&str; 4] = ["Notch", "General", "Appearance", "Updates"];
-const BG_STYLE_NAMES: [&str; 5] = ["Frost", "Aura", "Slate", "OLED", "Image"];
-const BG_SWATCH_COLORS: [u32; 5] = [
+const BG_STYLE_NAMES: [&str; 6] = ["Frost", "Aura", "Slate", "OLED", "Image", "Liquid Glass"];
+const BG_STYLE_COUNT: usize = BG_STYLE_NAMES.len();
+const BG_SWATCH_COLORS: [u32; BG_STYLE_COUNT] = [
     0x342d28, // Frost cool steel
     0x38212a, // Aura subtle plum
     0x2d2927, // Slate charcoal
     0x000000, // OLED pure black
     0x684b26, // Image blue-slate preview
+    0x535154, // Liquid Glass neutral highlight
 ];
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -127,8 +129,8 @@ pub struct SettingsWindow {
     quit_hover_v: f64,
     notch_style_hover: [f64; 2],
     notch_style_hover_v: [f64; 2],
-    style_hover: [f64; 5],
-    style_hover_v: [f64; 5],
+    style_hover: [f64; BG_STYLE_COUNT],
+    style_hover_v: [f64; BG_STYLE_COUNT],
     framing_hover: [f64; 3],
     framing_hover_v: [f64; 3],
     opacity_hover: [f64; 4],
@@ -186,8 +188,8 @@ impl SettingsWindow {
             quit_hover_v: 0.,
             notch_style_hover: [0.; 2],
             notch_style_hover_v: [0.; 2],
-            style_hover: [0.; 5],
-            style_hover_v: [0.; 5],
+            style_hover: [0.; BG_STYLE_COUNT],
+            style_hover_v: [0.; BG_STYLE_COUNT],
             framing_hover: [0.; 3],
             framing_hover_v: [0.; 3],
             opacity_hover: [0.; 4],
@@ -259,8 +261,8 @@ impl SettingsWindow {
         self.quit_hover_v = 0.;
         self.notch_style_hover = [0.; 2];
         self.notch_style_hover_v = [0.; 2];
-        self.style_hover = [0.; 5];
-        self.style_hover_v = [0.; 5];
+        self.style_hover = [0.; BG_STYLE_COUNT];
+        self.style_hover_v = [0.; BG_STYLE_COUNT];
         self.framing_hover = [0.; 3];
         self.framing_hover_v = [0.; 3];
         self.opacity_hover = [0.; 4];
@@ -506,7 +508,7 @@ impl SettingsWindow {
                 );
             }
             let on_app = self.section == SettingsSection::Appearance;
-            for i in 0..5 {
+            for i in 0..BG_STYLE_COUNT {
                 let hit = HIT_BG_STYLE_BASE + i as i32;
                 let hot = on_app && (self.hover == hit || self.pressed == hit);
                 moving |= crate::spring_to(
@@ -920,7 +922,7 @@ impl SettingsWindow {
                     }
                 }
             }
-            h if (HIT_BG_STYLE_BASE..HIT_BG_STYLE_BASE + 5).contains(&h) => {
+            h if (HIT_BG_STYLE_BASE..HIT_BG_STYLE_BASE + BG_STYLE_COUNT as i32).contains(&h) => {
                 let style = (h - HIT_BG_STYLE_BASE) as u32;
                 if style == 4 && !state.has_custom_image() {
                     if !state.smoke && !main_hwnd.is_null() {
@@ -1491,7 +1493,7 @@ impl SettingsWindow {
                     cf(CARD_BG),
                 );
                 // Smooth hover fills behind the gliding active style tile highlight
-                for i in 0..BG_STYLE_NAMES.len() {
+                for i in 0..BG_STYLE_COUNT {
                     let tr = style_tile_rect(i);
                     let h = sw.style_hover[i].clamp(0., 1.);
                     if h > 0.005 {
@@ -1508,7 +1510,8 @@ impl SettingsWindow {
                 }
                 let tr0 = style_tile_rect(0);
                 let tr1 = style_tile_rect(1);
-                let style_x = tr0.0 + sw.style_t.clamp(0., 4.) * (tr1.0 - tr0.0);
+                let style_x =
+                    tr0.0 + sw.style_t.clamp(0., (BG_STYLE_COUNT - 1) as f64) * (tr1.0 - tr0.0);
                 r.round(
                     style_x,
                     cy_off(tr0.1),
@@ -2585,7 +2588,8 @@ pub fn appearance_layout(has_custom_image: bool, bg_style: u32) -> AppearanceLay
 }
 
 pub fn style_tile_rect(i: usize) -> (f64, f64, f64, f64) {
-    let tile_w = (CONTENT_W - 2. * STYLE_TILE_PAD - 4. * STYLE_TILE_GAP) / 5.;
+    let tile_w = (CONTENT_W - 2. * STYLE_TILE_PAD - (BG_STYLE_COUNT - 1) as f64 * STYLE_TILE_GAP)
+        / BG_STYLE_COUNT as f64;
     let x = CONTENT_X + STYLE_TILE_PAD + i as f64 * (tile_w + STYLE_TILE_GAP);
     (x, STYLE_CARD_Y + 8., tile_w, STYLE_CARD_H - 16.)
 }
@@ -2674,7 +2678,7 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
             HIT_NONE
         }
         SettingsSection::Appearance => {
-            for i in 0..5 {
+            for i in 0..BG_STYLE_COUNT {
                 if in_rect(x, y, style_tile_rect(i)) {
                     return HIT_BG_STYLE_BASE + i as i32;
                 }
@@ -2765,7 +2769,7 @@ pub fn clamp_window_pos(
 }
 
 fn style_index(bg_style: u32) -> f64 {
-    bg_style.min(4) as f64
+    bg_style.min((BG_STYLE_COUNT - 1) as u32) as f64
 }
 
 fn opacity_index(bg_opacity: u32) -> f64 {
@@ -2878,6 +2882,30 @@ mod tests {
     }
 
     #[test]
+    fn liquid_glass_tile_is_clickable() {
+        let ctx = HitContext {
+            section: SettingsSection::Appearance,
+            has_custom_image: false,
+            bg_style: 5,
+            update_action_enabled: false,
+            update_downloading: false,
+        };
+        let mut previous_right = CONTENT_X;
+        for i in 0..6 {
+            let (x, y, w, h) = style_tile_rect(i);
+            assert_eq!(
+                hit_test(ctx, x + w / 2., y + h / 2.),
+                HIT_BG_STYLE_BASE + i as i32
+            );
+            assert!(x >= previous_right && x + w <= CONTENT_X + CONTENT_W);
+            previous_right = x + w;
+        }
+        let layout = appearance_layout(false, 5);
+        assert!(layout.blur_row_y.is_some());
+        assert!(layout.framing_row_y.is_none());
+    }
+
+    #[test]
     fn appearance_conditional_hit_targets_and_blur_slider() {
         // OLED hides Blur and Image/Framing rows; only Opacity row appears in options card
         let oled = HitContext {
@@ -2891,15 +2919,6 @@ mod tests {
         assert!(oled_layout.blur_row_y.is_none());
         assert!(oled_layout.image_row_y.is_none());
         assert!(oled_layout.framing_row_y.is_none());
-        for i in 0..5 {
-            let tile_w = (CONTENT_W - 2. * STYLE_TILE_PAD - 4. * STYLE_TILE_GAP) / 5.;
-            let tx =
-                CONTENT_X + STYLE_TILE_PAD + i as f64 * (tile_w + STYLE_TILE_GAP) + tile_w * 0.5;
-            assert_eq!(
-                hit_test(oled, tx, STYLE_CARD_Y + 34.),
-                HIT_BG_STYLE_BASE + i as i32
-            );
-        }
         // Opacity pills (70, 80, 90, 100) right-aligned in opacity row
         for i in 0..4 {
             let ox = CONTENT_X + CONTENT_W - 14. - 4. * 52. - 3. * 4. + i as f64 * 56. + 26.;
@@ -3212,10 +3231,10 @@ mod tests {
             assert_eq!(s.settings_win.pressed, HIT_NONE);
             assert_eq!(s.settings_win.hover, HIT_NONE);
 
-            // Switching from Image (blur=0) to Frost/Aura/Slate clamps blur up to minimum 1 px.
+            // Switching from a sharp Image to a desktop glass style enables at least 1 px of blur.
             s.settings.bg_style = 4;
             s.settings.bg_blur = 0;
-            for glass_style in 0..=2 {
+            for glass_style in [0, 1, 2, crate::settings::BG_STYLE_LIQUID_GLASS] {
                 s.settings.bg_blur = 0;
                 SettingsWindow::handle_click(&mut s, HIT_BG_STYLE_BASE + glass_style as i32);
                 assert_eq!(s.settings.bg_style, glass_style);

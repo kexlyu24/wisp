@@ -2,6 +2,7 @@
 
 mod diagnostics;
 mod island;
+mod liquid_glass;
 mod lyrics;
 mod media;
 mod notify;
@@ -6571,6 +6572,7 @@ fn style_rgb(style: u32, tint: u32) -> (u32, u32, u32) {
         }
         0 => (14, 15, 18),
         2 => (26, 27, 30),
+        settings::BG_STYLE_LIQUID_GLASS => (19, 20, 24),
         _ => (0, 0, 0),
     }
 }
@@ -6962,11 +6964,10 @@ impl Drop for MagnifierGrabber {
     }
 }
 
-/// True when settings request software frosted-glass screen capture (`Frost`/`Aura`/`Slate` with
-/// opacity < 100%). Those styles always keep blur enabled (`>= 1 px` via `effective_bg_blur`).
+/// Desktop glass styles below full opacity use the real backdrop when capture is available.
 fn needs_backdrop_capture(smoke: bool, bg_style: u32, bg_opacity: u32, bg_blur: u32) -> bool {
     !smoke
-        && bg_style <= 2
+        && settings::is_desktop_glass_style(bg_style)
         && bg_opacity < 100
         && settings::effective_bg_blur(bg_style, bg_blur) > 0
 }
@@ -12289,6 +12290,21 @@ unsafe fn shelf_alert_view(dc: Handle, s: &State) {
     pill_opt(s, x, y, bw, bh, BLUE, 1., 0.);
     text_opt(dc, s, 2, "Yes", WHITE, x, y, bw, bh, true, 1., 0.);
 }
+fn classic_notch_row_inset(y: f64, height: f64, shoulder: f64, radius: f64) -> f64 {
+    if y < shoulder {
+        (shoulder * shoulder - (y - shoulder).powi(2))
+            .max(0.)
+            .sqrt()
+    } else if y > height - radius {
+        shoulder + radius
+            - (radius * radius - (y - (height - radius)).powi(2))
+                .max(0.)
+                .sqrt()
+    } else {
+        shoulder
+    }
+}
+
 unsafe fn paint(hwnd: Hwnd, s: &State) {
     let mut ps: Paint = std::mem::zeroed();
     BeginPaint(hwnd, &mut ps);
@@ -12313,6 +12329,46 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     };
     let solid = dim(0xff00_0000 | (bg_r << 16) | (bg_g << 8) | bg_b);
     let (width, height) = (r.right as usize, r.bottom as usize);
+    let p = s.progress;
+    let geom = s.island_geometry();
+    let island_blend = s.island_t.clamp(0., 1.);
+    let top_y_px = s.px(s.top_y_now());
+    let island_active = s.is_island() || island_blend > 0.001;
+    let island_shape = island::use_island_silhouette(island_active, top_y_px);
+    let apply_glass_rim = |backdrop: Option<(usize, usize, &[u32])>| {
+        if bg_style != settings::BG_STYLE_LIQUID_GLASS || k == 0 {
+            return;
+        }
+        let w = width.min(s.stride);
+        let h = height.min((DIB_H * s.scale).ceil() as usize);
+        let pixels = std::slice::from_raw_parts_mut(s.pixels, h * s.stride);
+        let h = h as f64;
+        let bounds = |left: f64, right: f64, inset| (left + inset, right - inset);
+        if island_shape {
+            let x0 = geom.main_x * s.scale;
+            let x1 = (geom.main_x + geom.main_w) * s.scale;
+            let (top, bottom) =
+                island::island_corner_radii(s.panel_h_now(), p, s.notice_t, s.island_t, s.scale);
+            let max_radius = ((x1 - x0) * 0.5).min(h * 0.5);
+            liquid_glass::apply_rim(pixels, s.stride, w, h as usize, s.scale, p, backdrop, |y| {
+                bounds(
+                    x0,
+                    x1,
+                    island::pill_row_inset(y, h, top.min(max_radius), bottom.min(max_radius)),
+                )
+            });
+        } else {
+            let shoulder = 6. * s.scale;
+            let radius = ((10. + 16. * p) * s.scale).min(h * 0.5);
+            liquid_glass::apply_rim(pixels, s.stride, w, h as usize, s.scale, p, backdrop, |y| {
+                bounds(
+                    0.,
+                    w as f64,
+                    classic_notch_row_inset(y, h, shoulder, radius),
+                )
+            });
+        }
+    };
     let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
         // Both are captured for the centred DIB width; the window is centred too.
         let ox = (bw - width) / 2;
@@ -12333,21 +12389,19 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 copied_bg = true;
             }
         }
-    } else if bg_style <= 2
-        && s.settings.bg_opacity < 100
-        && settings::effective_bg_blur(bg_style, s.settings.bg_blur) > 0
-    {
+    } else if needs_backdrop_capture(s.smoke, bg_style, s.settings.bg_opacity, s.settings.bg_blur) {
         if let Ok(guard) = s.backdrop.lock() {
             if let Some((bw, bh, src)) = guard.as_ref() {
                 if *bw >= width && *bh > 0 {
                     copy_bg_rows(*bw, *bh, src);
+                    apply_glass_rim(Some((*bw, *bh, src.as_slice())));
                     copied_bg = true;
                 }
             }
         }
     }
     if !copied_bg {
-        let fill_px = if bg_style <= 2 && s.settings.bg_opacity < 100 {
+        let fill_px = if settings::is_desktop_glass_style(bg_style) && s.settings.bg_opacity < 100 {
             translucent_bg_pixel((bg_r, bg_g, bg_b), s.settings.bg_opacity, s.progress)
         } else {
             solid
@@ -12355,6 +12409,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         for y in 0..height {
             std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(fill_px);
         }
+        apply_glass_rim(None);
     }
     SetBkMode(dc, 1);
     let rv = s.reveal();
@@ -12571,13 +12626,9 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             }
         }
     }
-    let p = s.progress;
     let play_t = s.play_progress;
-    let geom = s.island_geometry();
     let main_x = geom.main_x;
     let main_w = geom.main_w;
-    let island_blend = s.island_t.clamp(0., 1.);
-    let island_active = s.is_island() || island_blend > 0.001;
     let center_timer_t = s.center_timer_t();
     let (music_o, music_dx) = s.page_mix(TAB_MUSIC);
     let island_pomo_hide = 1.0 - center_timer_t * island_blend;
@@ -12744,10 +12795,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     if let Some(ren) = s.renderer.as_ref() {
         ren.flush();
     }
-    let width = r.right as usize;
-    let height = r.bottom as usize;
-    let top_y_px = s.px(s.top_y_now());
-    if island::use_island_silhouette(island_active, top_y_px) {
+    if island_shape {
         let max_h = (DIB_H * s.scale).ceil() as usize;
         let h = height.min(max_h);
         let w = width.min(s.stride);
@@ -12763,18 +12811,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             // Integrate coverage vertically only at the silhouette; no full-surface supersampling.
             let insets: [f64; 8] = std::array::from_fn(|sample| {
                 let fy = y as f64 + (sample as f64 + 0.5) / 8.;
-                if fy < shoulder {
-                    (shoulder * shoulder - (fy - shoulder).powi(2))
-                        .max(0.)
-                        .sqrt()
-                } else if fy > height as f64 - radius {
-                    shoulder + radius
-                        - (radius * radius - (fy - (height as f64 - radius)).powi(2))
-                            .max(0.)
-                            .sqrt()
-                } else {
-                    shoulder
-                }
+                classic_notch_row_inset(fy, height as f64, shoulder, radius)
             });
             let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
             // Only the silhouette band at each end of the row needs coverage; the interior is already opaque
@@ -19375,6 +19412,14 @@ mod tests {
         assert!(!needs_backdrop_capture(false, 3, 80, 16));
         assert!(!needs_backdrop_capture(false, 4, 80, 16));
         assert!(!needs_backdrop_capture(true, 0, 80, 16));
+        assert!(needs_backdrop_capture(false, 5, 80, 0));
+        assert!(!needs_backdrop_capture(false, 5, 100, 16));
+        assert!(!needs_backdrop_capture(true, 5, 80, 16));
+        assert_eq!(translucent_bg_pixel(style_rgb(5, 0), 80, 0.0), 0xff00_0000);
+        assert_ne!(
+            translucent_bg_pixel(style_rgb(5, 0), 80, 1.0) & 0x00ff_ffff,
+            0
+        );
 
         // Closed notch (progress = 0) stays opaque pure black; expanded notch is premultiplied.
         assert_eq!(translucent_bg_pixel((14, 15, 18), 80, 0.0), 0xff00_0000);
