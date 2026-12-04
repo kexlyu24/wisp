@@ -414,6 +414,7 @@ mod tests {
 
         // Rendering the Quick Access add form in headless egui should succeed cleanly.
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::gpu::egui_pass::load_wisp_fonts());
         let textures = TextureRegistry::default();
         let mut actions = UiActions::default();
         let rect = Rect::from_min_size(
@@ -425,8 +426,9 @@ mod tests {
             time: Some(0.2),
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw.take(), |ui| {
+        let mut out = ctx.run_ui(raw.take(), |ui| {
             draw_quick_tab(ui, &mut state, rect, 1.0, &textures, &mut actions);
         });
+        out.textures_delta.clear();
     }
 }

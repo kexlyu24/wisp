@@ -569,6 +569,7 @@ mod tests {
         );
 
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::gpu::egui_pass::load_wisp_fonts());
         let textures = TextureRegistry::default();
         let mut actions = UiActions::default();
 
@@ -587,9 +588,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw_down.take(), |ui| {
+        let mut out = ctx.run_ui(raw_down.take(), |ui| {
             draw_collapsed(ui, &mut state, &textures, &mut actions);
         });
+        out.textures_delta.clear();
 
         // Frame 2: pointer release -> click!
         let mut raw_up = RawInput {
@@ -603,9 +605,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw_up.take(), |ui| {
+        let mut out = ctx.run_ui(raw_up.take(), |ui| {
             draw_collapsed(ui, &mut state, &textures, &mut actions);
         });
+        out.textures_delta.clear();
 
         assert_eq!(
             state.island_center_override,

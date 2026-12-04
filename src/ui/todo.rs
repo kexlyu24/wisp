@@ -226,6 +226,7 @@ mod tests {
     #[test]
     fn text_edit_activation_resets_on_collapse_or_blur() {
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::gpu::egui_pass::load_wisp_fonts());
         let textures = TextureRegistry::default();
         let mut state = AppState::new(Settings::default(), 1.0, true);
         state.expanded = true;
@@ -259,9 +260,10 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw.take(), |ui| {
+            let mut out = ctx.run_ui(raw.take(), |ui| {
                 actions = draw_notch_ui(ui, &mut state, &textures);
             });
+            out.textures_delta.clear();
         }
 
         assert_eq!(state.text_focus, TextFocusTarget::Todo);
@@ -275,9 +277,10 @@ mod tests {
             time: Some(0.25),
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw_collapse.take(), |ui| {
+        let mut out = ctx.run_ui(raw_collapse.take(), |ui| {
             actions = draw_notch_ui(ui, &mut state, &textures);
         });
+        out.textures_delta.clear();
 
         assert_eq!(state.text_focus, TextFocusTarget::None);
         assert_eq!(actions.request_focus_hwnd, Some(false));

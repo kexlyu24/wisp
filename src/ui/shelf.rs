@@ -267,12 +267,14 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw.take(), f);
+        let mut out = ctx.run_ui(raw.take(), f);
+        out.textures_delta.clear();
     }
 
     #[test]
     fn calendar_todo_shelf_tabs_render_and_mutate_state() {
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::gpu::egui_pass::load_wisp_fonts());
         let textures = TextureRegistry::default();
         let mut state = AppState::new(Settings::default(), 1.0, true);
         let mut actions = UiActions::default();

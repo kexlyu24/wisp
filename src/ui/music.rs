@@ -611,12 +611,14 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw.take(), f);
+        let mut out = ctx.run_ui(raw.take(), f);
+        out.textures_delta.clear();
     }
 
     #[test]
     fn music_pomo_notif_tabs_render_cleanly_across_all_states() {
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::gpu::egui_pass::load_wisp_fonts());
         let textures = TextureRegistry::default();
         let mut state = AppState::new(Settings::default(), 1.0, true);
         state.expanded = true;

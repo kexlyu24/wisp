@@ -331,7 +331,7 @@ impl EguiPass {
         mut ui_fn: impl FnMut(&mut egui::Ui, &mut TextureRegistry),
     ) -> egui::PlatformOutput {
         let textures = &mut self.textures;
-        let full_output = self.ctx.run_ui(raw_input, |ui| {
+        let mut full_output = self.ctx.run_ui(raw_input, |ui| {
             ui_fn(ui, textures);
         });
 
@@ -378,6 +378,7 @@ impl EguiPass {
         for id in &full_output.textures_delta.free {
             self.renderer.free_texture(id);
         }
+        full_output.textures_delta.clear();
 
         full_output.platform_output
     }

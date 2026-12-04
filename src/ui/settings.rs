@@ -1236,9 +1236,10 @@ mod tests {
             ..Default::default()
         };
         let mut actions = SettingsActions::default();
-        let _ = ctx.run_ui(raw.take(), |ui| {
+        let mut out = ctx.run_ui(raw.take(), |ui| {
             actions = draw_settings_ui(ui, section, state, springs);
         });
+        out.textures_delta.clear();
         actions
     }
 
@@ -1253,6 +1254,7 @@ mod tests {
 
         // Start on Image with 0 px blur, then click Frost card -> must bump bg_blur to 1
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::gpu::egui_pass::load_wisp_fonts());
         let mut s = Settings::default();
         s.bg_style = 4;
         s.bg_blur = 0;
@@ -1298,6 +1300,7 @@ mod tests {
     #[test]
     fn settings_all_four_sections_render_and_respect_modal_guard() {
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::gpu::egui_pass::load_wisp_fonts());
         let mut state = AppState::new(Settings::default(), 1.0, true);
         let mut springs = SettingsSprings::default();
 
