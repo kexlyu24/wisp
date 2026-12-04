@@ -1,6 +1,8 @@
 //! Shared `wgpu` DX12/WARP device context and GPU rendering passes.
 #![allow(dead_code)]
 
+pub mod backdrop;
+pub mod silhouette;
 pub mod surface;
 
 use std::future::Future;
