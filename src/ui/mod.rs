@@ -26,6 +26,9 @@ use crate::state::{
 pub(crate) struct UiActions {
     pub open_settings: bool,
     pub start_shelf_drag: Option<Vec<String>>,
+    pub open_shelf_path: Option<String>,
+    pub reveal_shelf_path: Option<String>,
+    pub add_shelf_files: bool,
     pub open_quick_browse: bool,
     pub open_notice_aumid: Option<String>,
     pub launch_quick_cmd: Option<String>,

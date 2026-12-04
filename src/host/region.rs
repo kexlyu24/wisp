@@ -127,9 +127,12 @@ impl ActiveRegionShapes {
 }
 
 /// Computes the exact physical-pixel `HRGN` shape union for the current notch/island state.
+/// `HostFullscreen::Exclusive` produces an empty `0×0` region (hidden + click-through);
+/// `HostFullscreen::Borderless` keeps the visible collapsed pill region while click-through is
+/// provided by `WS_EX_TRANSPARENT` + `WM_NCHITTEST -> HTTRANSPARENT` so DirectComposition is never clipped.
 pub(crate) fn compute_active_region_shapes(inp: &RegionInput) -> ActiveRegionShapes {
     let mut out = ActiveRegionShapes::default();
-    if inp.fullscreen != HostFullscreen::None {
+    if inp.fullscreen == HostFullscreen::Exclusive {
         return out;
     }
 
@@ -330,26 +333,47 @@ mod tests {
     #[test]
     fn active_region_is_empty_in_fullscreen_modes() {
         let geom = compute_island_geometry(true, 460.0, 196.0, 0.0, 0.0, 1.0, 736.0);
-        for fs in [HostFullscreen::Borderless, HostFullscreen::Exclusive] {
-            let shapes = compute_active_region_shapes(&RegionInput {
-                canvas_w: 736.0,
-                canvas_h: 380.0,
-                scale: 1.0,
-                fullscreen: fs,
-                is_island: true,
-                expanded: true,
-                progress: 1.0,
-                notice_shown: false,
-                top_y: ISLAND_TOP_GAP,
-                panel_h: 196.0,
-                geom,
-                bubble_l_t: 0.0,
-                bubble_r_t: 0.0,
-                top_bridge_hold: false,
-            });
-            assert!(shapes.is_empty());
-            assert!(!shapes.contains(368, 100));
-        }
+        // Exclusive fullscreen hides the notch with an empty 0x0 region.
+        let excl = compute_active_region_shapes(&RegionInput {
+            canvas_w: 736.0,
+            canvas_h: 380.0,
+            scale: 1.0,
+            fullscreen: HostFullscreen::Exclusive,
+            is_island: true,
+            expanded: true,
+            progress: 1.0,
+            notice_shown: false,
+            top_y: ISLAND_TOP_GAP,
+            panel_h: 196.0,
+            geom,
+            bubble_l_t: 0.0,
+            bubble_r_t: 0.0,
+            top_bridge_hold: false,
+        });
+        assert!(excl.is_empty());
+        assert!(!excl.contains(368, 100));
+
+        // Borderless fullscreen keeps the collapsed pill visually unclipped (click-through via WS_EX_TRANSPARENT).
+        let col_geom = compute_island_geometry(true, 140.0, 36.0, 0.0, 0.0, 0.0, 736.0);
+        let borderless = compute_active_region_shapes(&RegionInput {
+            canvas_w: 736.0,
+            canvas_h: 380.0,
+            scale: 1.0,
+            fullscreen: HostFullscreen::Borderless,
+            is_island: true,
+            expanded: false,
+            progress: 0.0,
+            notice_shown: false,
+            top_y: ISLAND_TOP_GAP,
+            panel_h: 36.0,
+            geom: col_geom,
+            bubble_l_t: 0.0,
+            bubble_r_t: 0.0,
+            top_bridge_hold: false,
+        });
+        assert!(!borderless.is_empty());
+        assert!(borderless.contains(368, (ISLAND_TOP_GAP + 18.0) as i32));
+        assert!(!borderless.contains(368, 120));
 
         // Top-edge bridge strip is included when expanding from Minimal sliver.
         let bridged = compute_active_region_shapes(&RegionInput {

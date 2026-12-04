@@ -56,15 +56,16 @@ fn sdf_classic_notch(p: vec2<f32>, rect: vec4<f32>, bot_r: f32, shoulder_r: f32)
         return body;
     }
     var d = body;
-    // Left concave shoulder in [pill_x - shoulder_r, pill_x] x [0, shoulder_r]
-    if (p.y >= 0.0 && p.y <= shoulder_r && p.x >= rect.x - shoulder_r && p.x <= rect.x) {
+    let inner_cap = min(shoulder_r, rect.z * 0.5);
+    // Left concave shoulder smoothly blended across the interior seam at rect.x
+    if (p.y >= 0.0 && p.y <= shoulder_r && p.x >= rect.x - shoulder_r && p.x <= rect.x + inner_cap) {
         let c = vec2<f32>(rect.x - shoulder_r, shoulder_r);
         let sd = shoulder_r - length(p - c);
         d = min(d, sd);
     }
-    // Right concave shoulder in [pill_x + pill_w, pill_x + pill_w + shoulder_r] x [0, shoulder_r]
+    // Right concave shoulder smoothly blended across the interior seam at rect.x + rect.z
     let right_x = rect.x + rect.z;
-    if (p.y >= 0.0 && p.y <= shoulder_r && p.x >= right_x && p.x <= right_x + shoulder_r) {
+    if (p.y >= 0.0 && p.y <= shoulder_r && p.x >= right_x - inner_cap && p.x <= right_x + shoulder_r) {
         let c = vec2<f32>(right_x + shoulder_r, shoulder_r);
         let sd = shoulder_r - length(p - c);
         d = min(d, sd);
@@ -119,7 +120,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let lift = clamp(bubble_hover, 0.0, 1.0) * 0.04;
         bg = vec4<f32>(lift, lift, lift, 1.0);
     } else if (u.bg_params.x > 0.5 && u.bg_params.x < 1.5 && progress > 0.001) {
-        let bd = textureSample(backdrop_tex, lin_samp, in.uv).rgb;
+        let bd = textureSampleLevel(backdrop_tex, lin_samp, in.uv, 0.0).rgb;
         // Fade from pure black (closed) into blurred backdrop as `progress` opens.
         bg = vec4<f32>(bd * progress, 1.0);
     } else {
@@ -127,7 +128,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Premultiplied Porter-Duff SrcOver: scene OVER bg, then masked by SDF coverage.
-    let scene = textureSample(scene_tex, lin_samp, in.uv);
+    let scene = textureSampleLevel(scene_tex, lin_samp, in.uv, 0.0);
     let out_rgb = scene.rgb + bg.rgb * (1.0 - scene.a);
     let out_a = scene.a + bg.a * (1.0 - scene.a);
     return vec4<f32>(out_rgb * cov, out_a * cov);

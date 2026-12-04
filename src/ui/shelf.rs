@@ -55,10 +55,11 @@ pub(crate) fn draw_shelf_tab(
     };
 
     if items.is_empty() {
+        let empty_resp = ui.interact(tray_rect, Id::unique("wisp_shelf_empty"), Sense::click());
         let hint = if state.shelf_drag_over {
             "Drop files to stash on Shelf"
         } else {
-            "Drag files here to keep them handy"
+            "Drag files here or click to add"
         };
         ui.painter().text(
             tray_rect.center(),
@@ -68,12 +69,17 @@ pub(crate) fn draw_shelf_tab(
             with_alpha(
                 if state.shelf_drag_over {
                     BLUE
+                } else if empty_resp.hovered() {
+                    SECONDARY
                 } else {
                     TERTIARY
                 },
                 alpha,
             ),
         );
+        if empty_resp.clicked() && !state.modal_dialog_open {
+            actions.add_shelf_files = true;
+        }
         return;
     }
 
@@ -198,22 +204,27 @@ pub(crate) fn draw_shelf_tab(
 
                         if del_resp.clicked() {
                             remove_idx = Some(idx);
-                        } else if resp.clicked() && item.is_group() && in_folder.is_none() {
-                            open_folder_idx = Some(idx);
+                        } else if resp.secondary_clicked()
+                            && !item.is_group()
+                            && !item.path.is_empty()
+                        {
+                            actions.reveal_shelf_path = Some(item.path.clone());
+                        } else if resp.clicked() {
+                            if item.is_group() && in_folder.is_none() {
+                                open_folder_idx = Some(idx);
+                            } else if !item.path.is_empty() {
+                                actions.open_shelf_path = Some(item.path.clone());
+                            }
                         } else if resp.dragged() {
-                            // Drag-out threshold >= 6 pt starts native OLE drag-out
-                            let delta = resp.drag_delta();
-                            if delta.length() >= 6.0 {
-                                // Check if dropped onto another root tile for folder grouping
-                                let pointer = resp.interact_pointer_pos();
-                                let over_other = in_folder.is_none()
-                                    && pointer.is_some_and(|pt| {
-                                        tile_rects
-                                            .iter()
-                                            .enumerate()
-                                            .any(|(j, r)| j != idx && r.contains(pt))
-                                    });
-                                if !over_other {
+                            // Use cumulative distance from press_origin so smooth 60-240 Hz drags work,
+                            // and only start native OLE drag-out once the pointer leaves the Shelf tray
+                            // (or in folder view), preserving intra-shelf drags for folder grouping.
+                            let origin = ui.input(|i| i.pointer.press_origin());
+                            let pointer = resp.interact_pointer_pos();
+                            if let (Some(orig), Some(pt)) = (origin, pointer) {
+                                let moved = (pt - orig).length();
+                                let left_tray = !tray_rect.contains(pt);
+                                if moved >= 6.0 && (left_tray || in_folder.is_some()) {
                                     let paths = item.all_paths();
                                     if !paths.is_empty() {
                                         actions.start_shelf_drag = Some(paths);
@@ -390,7 +401,7 @@ mod tests {
         frame(&ctx, vec![], |ui| {
             draw_shelf_tab(ui, &mut state, shelf_rect, 1.0, &textures, &mut actions);
         });
-        // Drag > 6 pt downward from tile_center -> emits start_shelf_drag with both paths
+        // Drag outside tray_rect (> 6 pt below shelf bottom) -> emits start_shelf_drag with both paths
         frame(
             &ctx,
             vec![
@@ -410,7 +421,7 @@ mod tests {
             &ctx,
             vec![Event::PointerMoved(pos2(
                 tile_center.x,
-                tile_center.y + 18.0,
+                shelf_rect.bottom() + 24.0,
             ))],
             |ui| {
                 draw_shelf_tab(ui, &mut state, shelf_rect, 1.0, &textures, &mut actions);

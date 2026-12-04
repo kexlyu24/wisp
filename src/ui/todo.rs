@@ -81,6 +81,12 @@ pub(crate) fn draw_todo_tab(
         );
         state.todo_input.clear();
         actions.todos_changed = true;
+        if submitted {
+            // Keep typing active after Enter so consecutive tasks can be added seamlessly.
+            state.request_text_focus = Some(TextFocusTarget::Todo);
+            text_focused = true;
+            state.text_focus = TextFocusTarget::Todo;
+        }
         state.wake_motion();
     }
 

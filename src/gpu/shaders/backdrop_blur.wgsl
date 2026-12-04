@@ -60,10 +60,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let blurred = kawase_up(in.uv, hp);
         let a = clamp(u.opacity, 0.0, 1.0);
         rgb = blurred * (1.0 - a) + u.tint_rgb * a;
-    } else {
+    } else if (u.pass_mode == 3u) {
         let base = textureSample(src_tex, src_samp, in.uv).rgb;
         let a = clamp(u.opacity, 0.0, 1.0);
         rgb = base * (1.0 - a) + u.tint_rgb * a;
+    } else if (u.pass_mode == 4u) {
+        let blurred = kawase_up(in.uv, hp);
+        let dim = clamp(u.opacity, 0.0, 1.0);
+        rgb = blurred * dim;
+    } else {
+        let base = textureSample(src_tex, src_samp, in.uv).rgb;
+        let dim = clamp(u.opacity, 0.0, 1.0);
+        rgb = base * dim;
     }
     return vec4<f32>(rgb, 1.0);
 }

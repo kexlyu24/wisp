@@ -28,6 +28,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+    fn GlobalFree(mem: Handle) -> Handle;
     fn GlobalLock(mem: Handle) -> *mut c_void;
     fn GlobalUnlock(mem: Handle) -> i32;
 }
@@ -90,7 +91,7 @@ impl Win32InputBridge {
 
     pub fn push_key(&mut self, vk: u32, pressed: bool, repeat: bool, modifiers: Modifiers) {
         self.modifiers = modifiers;
-        if pressed && modifiers.ctrl {
+        if pressed && modifiers.ctrl && !modifiers.alt {
             match vk {
                 0x43 => {
                     self.events.push(Event::Copy);
@@ -190,6 +191,12 @@ impl Win32InputBridge {
             self.last_cursor = output.cursor_icon;
             apply_win32_cursor(output.cursor_icon);
         }
+    }
+
+    /// Re-applies the current cursor icon on `WM_SETCURSOR` so `DefWindowProcW` does not revert
+    /// `PointingHand` / `Text` cursors back to `IDC_ARROW`.
+    pub fn reapply_cursor(&self) {
+        apply_win32_cursor(self.last_cursor);
     }
 }
 
@@ -320,7 +327,11 @@ pub(crate) fn write_clipboard_text(hwnd: Hwnd, text: &str) {
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 GlobalUnlock(h);
-                SetClipboardData(CF_UNICODETEXT, h);
+                if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                    GlobalFree(h);
+                }
+            } else {
+                GlobalFree(h);
             }
         }
         CloseClipboard();

@@ -33,27 +33,29 @@ Current version: **0.2.4**. Releases: <https://github.com/kexlyu24/wisp/releases
 
 ## How it's built
 
-A single native Rust executable with no UI framework. Everything is drawn into a premultiplied BGRA bitmap and shown with `UpdateLayeredWindow`.
+A single native Rust executable rendered **100% on the GPU with `egui` + `wgpu` (DX12 + DirectComposition)** — zero GDI/GDI+ UI code remains.
 
 | File | Role |
 |---|---|
-| `src/main.rs` | Window, the big `State`, the frame loop, `paint`, every page, input handling |
-| `src/render.rs` | Thin GDI+ wrapper (loaded at runtime): shapes, icons, artwork |
+| `src/main.rs` | Thin Win32 host loop, event-driven high-res pacer, worker polling, `--smoke-test` |
+| `src/gpu/` | `GpuContext` (DX12 + WARP fallback), DirectComposition `SurfaceHost`, Dual Kawase WGSL `BackdropGpu`, `EguiPass`, analytical SDF `SilhouettePass` |
+| `src/host/` | Fixed-canvas `WS_EX_NOREDIRECTIONBITMAP` HWNDs, quantized `SetWindowRgn`, `Win32InputBridge` (mouse/wheel/key/IME), COM `ole_drop` |
+| `src/state.rs` | Pure `AppState`, springs, `Magnification.dll` `BackdropWorker` & `CoverWorker`, `CustomBgWorker` |
+| `src/ui/` | 100% `egui` Apple dark-mode views (`notch`, `header`, `music`, `pomo`, `notif`, `calendar`, `todo`, `quick`, `shelf`, lazy `620×420` `settings`) |
+| `src/island.rs` | Pure Floating Island geometry, slot priority (`Lyrics > Pomodoro > Music > Clock`), bubble hit tests |
 | `src/media.rs` | Windows media sessions: which player to follow, track info, transport controls |
 | `src/lyrics.rs` | LRCLIB with a NetEase fallback, LRC parsing, disk cache |
 | `src/volume.rs` | The player's own volume: Spotifast via its CLI, others via their Volume Mixer session |
 | `src/notify.rs` | Reads new toasts from the Action Center database |
 | `src/tasks.rs` | To-do, Pomodoro, Calendar and Quick Access state (Win32-free, unit tested) |
-| `src/todo_input.rs` | Shared single-line text editing (caret, selection, clipboard) |
 | `src/settings.rs` | `settings.txt` and Start with Windows |
-| `src/settings_win.rs` | Standalone 620×420 Settings popup window (layout, hit-testing, GDI+ paint, Win32 lifecycle) |
-| `src/tray.rs` | Tray icon (embedded Wisp brand icons) and menu |
+| `src/tray.rs` | Tray icon (PNG `HICON` via `CreateIconFromResourceEx`) and menu |
 | `build.rs` | Compiles `assets/icons/wisp.rc` (`wisp.ico`) into `wisp.exe` via `windres` |
 | `src/updater.rs` | In-app updates from GitHub Releases (HTTPS + SHA-256 verified) |
 | `src/web_drop.rs` | Downloading and validating images dropped from a browser |
 | `src/diagnostics.rs` | Local, privacy-safe log (`wisp.log`) |
 
-- **Animation** runs on springs. A worker thread ticks the UI once per compositor frame while something moves, and about 10 times a second at rest. Expensive drawing (text, icons, artwork) is cached.
+- **Animation** runs on damped springs driven by a high-resolution waitable timer (`CreateWaitableTimerExW`) and submits **0 idle GPU frames** once settled.
 - **User data** lives in `%APPDATA%\Wisp\`: settings, to-dos, calendar, shelf, Quick Access shortcuts, the custom background, cached lyrics and web images, and logs.
 
 ## Decisions worth knowing (and why)

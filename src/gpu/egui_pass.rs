@@ -148,6 +148,38 @@ pub(crate) fn load_wisp_fonts() -> FontDefinitions {
         .or_default()
         .push("wisp_regular".into());
 
+    // Append Windows system fallback fonts for symbols, Emoji, and CJK titles/lyrics.
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys_fonts = windir.join("Fonts");
+    for (key, file) in [
+        ("sys_segoe", "segoeui.ttf"),
+        ("sys_emoji", "seguiemj.ttf"),
+        ("sys_sym", "seguisym.ttf"),
+        ("sys_cjk_sc", "msyh.ttc"),
+        ("sys_cjk_jp", "YuGothR.ttc"),
+        ("sys_cjk_kr", "malgun.ttf"),
+    ] {
+        if let Ok(bytes) = std::fs::read(sys_fonts.join(file)) {
+            if bytes.len() >= 1024 {
+                fonts
+                    .font_data
+                    .insert(key.into(), Arc::new(FontData::from_owned(bytes)));
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push(key.into());
+                fonts
+                    .families
+                    .entry(FontFamily::Name("medium".into()))
+                    .or_default()
+                    .push(key.into());
+            }
+        }
+    }
+
     fonts
 }
 
@@ -221,7 +253,12 @@ fn enumerate_fonts_registry(
                 Some(&mut data_len),
             )
         };
-        if res.is_err() {
+        if let Err(err) = res {
+            // ERROR_MORE_DATA (234): skip oversized unrelated registry value instead of aborting scan.
+            if err.code().0 as u32 & 0xFFFF == 234 {
+                index += 1;
+                continue;
+            }
             break;
         }
         index += 1;

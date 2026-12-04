@@ -40,7 +40,8 @@ use crate::host::region::{
     RegionInput,
 };
 use crate::host::{
-    create_notch_window, position_notch_canvas, set_notch_text_activation, Hwnd, SETTINGS_W,
+    create_notch_window, position_notch_canvas, set_click_through, set_notch_text_activation, Hwnd,
+    SETTINGS_W,
 };
 use crate::island::{BubbleKind, ISLAND_TOP_GAP};
 use crate::settings::effective_bg_blur;
@@ -48,7 +49,7 @@ use crate::state::{
     backdrop_capture_action, local_now, needs_backdrop_capture, save_shelf_items, style_rgb,
     AppState, BackdropJob, BackdropWorker, CoverJob, CoverWorker, CustomBgJob, CustomBgWorker,
     ScreenRect, ShelfItem, TextFocusTarget, WakeEvent, CANVAS_H, CANVAS_W, CLOCK_W, COL_H, EXP_H,
-    NP_W, PACE_AMBIENT, PACE_IDLE, PACE_MOTION, TAB_SHELF,
+    NP_W, PACE_AMBIENT, PACE_IDLE, PACE_MOTION, TAB_MUSIC, TAB_POMO, TAB_SHELF,
 };
 use crate::ui::settings::{is_titlebar_drag, SettingsActions, SettingsWindowGpu};
 use crate::ui::UiActions;
@@ -56,10 +57,13 @@ use crate::ui::UiActions;
 const WM_TICK: u32 = 0x8001;
 const WM_QUICK_BROWSE: u32 = 0x8009;
 const WM_SETTINGS_IMPORT_BG: u32 = 0x800A;
+const WM_SHELF_ADD_FILES: u32 = 0x800B;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_CLOSE: u32 = 0x0010;
+const WM_SETCURSOR: u32 = 0x0020;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_NCHITTEST: u32 = 0x0084;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -176,11 +180,14 @@ extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn GetWindowRect(hwnd: Hwnd, rect: *mut WinRect) -> i32;
+    fn IsIconic(hwnd: Hwnd) -> i32;
     fn IsWindowVisible(hwnd: Hwnd) -> i32;
+    fn MessageBeep(kind: u32) -> i32;
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn PostQuitMessage(code: i32);
     fn SetProcessDPIAware() -> i32;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, val: isize) -> isize;
+    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, flags: u32) -> i32;
     fn TrackMouseEvent(tme: *mut TrackMouseEventStruct) -> i32;
@@ -191,6 +198,21 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateMutexW(attrs: *mut c_void, owner: i32, name: *const u16) -> Handle;
+    fn CreateWaitableTimerExW(
+        attrs: *mut c_void,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> Handle;
+    fn SetWaitableTimer(
+        timer: Handle,
+        due_time: *const i64,
+        period: i32,
+        completion: *mut c_void,
+        arg: *mut c_void,
+        resume: i32,
+    ) -> i32;
+    fn WaitForMultipleObjects(count: u32, handles: *const Handle, wait_all: i32, ms: u32) -> u32;
     fn GetLastError() -> u32;
     fn CloseHandle(h: Handle) -> i32;
     pub(crate) fn LoadLibraryW(name: *const u16) -> Handle;
@@ -198,6 +220,11 @@ extern "system" {
     fn SetUnhandledExceptionFilter(
         handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
     ) -> *mut c_void;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(hwnd: Hwnd, attr: u32, pv: *mut c_void, cb: u32) -> i32;
 }
 
 #[link(name = "ole32")]
@@ -219,6 +246,7 @@ extern "system" {
         dir: *const u16,
         show: i32,
     ) -> Handle;
+    fn SHQueryUserNotificationState(state: *mut u32) -> i32;
 }
 
 #[link(name = "comdlg32")]
@@ -259,11 +287,13 @@ unsafe fn read_imm_string(hwnd: Hwnd, index: u32) -> Option<String> {
         return None;
     }
     let byte_len = ImmGetCompositionStringW(himc, index, null_mut(), 0);
-    let result = if byte_len > 0 {
+    let result = if byte_len == 0 {
+        Some(String::new())
+    } else if byte_len > 0 {
         let mut units = vec![0u16; (byte_len as usize) / 2];
         let copied =
             ImmGetCompositionStringW(himc, index, units.as_mut_ptr().cast(), byte_len as u32);
-        if copied > 0 {
+        if copied >= 0 {
             units.truncate((copied as usize) / 2);
             Some(String::from_utf16_lossy(&units))
         } else {
@@ -290,8 +320,25 @@ unsafe fn query_reduced_motion(follow: bool) -> bool {
 }
 
 unsafe fn detect_fullscreen_mode(own_hwnd: Hwnd, settings_hwnd: Hwnd) -> HostFullscreen {
+    let mut quns: u32 = 0;
+    // QUNS_RUNNING_D3D_FULL_SCREEN = 3 (covers exclusive & stretched 4:3 DX fullscreen)
+    let quns_d3d = SHQueryUserNotificationState(&mut quns) == 0 && quns == 3;
+
     let fg = GetForegroundWindow();
-    if fg.is_null() || fg == own_hwnd || fg == settings_hwnd || IsWindowVisible(fg) == 0 {
+    if fg.is_null()
+        || fg == own_hwnd
+        || fg == settings_hwnd
+        || IsWindowVisible(fg) == 0
+        || IsIconic(fg) != 0
+    {
+        return if quns_d3d {
+            HostFullscreen::Exclusive
+        } else {
+            HostFullscreen::None
+        };
+    }
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(fg, 14, (&mut cloaked as *mut u32).cast(), 4) == 0 && cloaked != 0 {
         return HostFullscreen::None;
     }
     let mut cls = [0u16; 64];
@@ -306,11 +353,32 @@ unsafe fn detect_fullscreen_mode(own_hwnd: Hwnd, settings_hwnd: Hwnd) -> HostFul
         }
     }
     let mut r = WinRect::default();
-    if GetWindowRect(fg, &mut r) == 0 {
+    // Prefer DWMWA_EXTENDED_FRAME_BOUNDS (9) over GetWindowRect to exclude invisible shadow borders.
+    if DwmGetWindowAttribute(
+        fg,
+        9,
+        (&mut r as *mut WinRect).cast(),
+        size_of::<WinRect>() as u32,
+    ) != 0
+        && GetWindowRect(fg, &mut r) == 0
+    {
         return HostFullscreen::None;
     }
     let sw = GetSystemMetrics(0);
     let sh = GetSystemMetrics(1);
+    let cx = (r.left + r.right) / 2;
+    let cy = (r.top + r.bottom) / 2;
+    let on_primary = cx >= 0 && cx < sw && cy >= 0 && cy < sh;
+    if !on_primary {
+        return if quns_d3d {
+            HostFullscreen::Exclusive
+        } else {
+            HostFullscreen::None
+        };
+    }
+    if quns_d3d {
+        return HostFullscreen::Exclusive;
+    }
     if r.left <= 0 && r.top <= 0 && r.right >= sw && r.bottom >= sh {
         let style = GetWindowLongPtrW(fg, -16) as u32; // GWL_STYLE
         let ex = GetWindowLongPtrW(fg, -20) as u32; // GWL_EXSTYLE
@@ -367,9 +435,68 @@ unsafe fn open_file_dialog(
 }
 
 unsafe fn shell_open(target: &str) {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return;
+    }
     let op = wide("open");
-    let file = wide(target);
-    ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), 5);
+    // Split quoted executable + optional arguments, or unquoted path/URL
+    let (exe, params) = if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            (&rest[..end], rest[end + 1..].trim())
+        } else {
+            (trimmed, "")
+        }
+    } else if std::path::Path::new(trimmed).exists()
+        || trimmed.contains("://")
+        || trimmed.starts_with("shell:")
+    {
+        (trimmed, "")
+    } else if let Some((head, tail)) = trimmed.split_once(char::is_whitespace) {
+        (head, tail.trim())
+    } else {
+        (trimmed, "")
+    };
+    let file_w = wide(exe);
+    let params_w = if params.is_empty() {
+        None
+    } else {
+        Some(wide(params))
+    };
+    let res = ShellExecuteW(
+        null_mut(),
+        op.as_ptr(),
+        file_w.as_ptr(),
+        params_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null()),
+        null(),
+        5,
+    );
+    if (res as usize) <= 32 {
+        let cmd_w = wide("cmd.exe");
+        let arg_w = wide(&format!("/C start \"\" {trimmed}"));
+        ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            cmd_w.as_ptr(),
+            arg_w.as_ptr(),
+            null(),
+            0,
+        );
+    }
+}
+
+unsafe fn shell_reveal_in_explorer(path: &str) {
+    let op = wide("open");
+    let exe = wide("explorer.exe");
+    let arg = wide(&format!("/select,\"{path}\""));
+    ShellExecuteW(
+        null_mut(),
+        op.as_ptr(),
+        exe.as_ptr(),
+        arg.as_ptr(),
+        null(),
+        5,
+    );
 }
 
 fn argb_to_rgba_bytes(pixels: &[u32]) -> Vec<u8> {
@@ -471,10 +598,17 @@ fn build_notch_silhouette(
         [0.0; 4]
     };
 
-    // OLED (3) and collapsed pill use solid/opaque background; expanded glass/image uses blurred backdrop texture.
+    // OLED (3) and collapsed pill use solid/opaque background; expanded glass/image uses blurred backdrop texture,
+    // gracefully degrading glass styles (0/1/2) to premultiplied native DWM translucency while warming up.
     let use_backdrop_tex = has_backdrop && state.settings.bg_style != 3 && state.progress > 0.05;
     let (r, g, b) = style_rgb(state.settings.bg_style, state.album_tint);
     let bg_mode = if use_backdrop_tex { 1.0 } else { 0.0 };
+    let fallback_alpha = if state.settings.bg_style <= 2 && !has_backdrop && state.progress > 0.05 {
+        let op = (state.settings.bg_opacity.clamp(70, 100) as f32) / 100.0;
+        1.0 + (op - 1.0) * progress
+    } else {
+        1.0
+    };
 
     SilhouetteUniforms {
         canvas_scale_mode: [
@@ -493,7 +627,7 @@ fn build_notch_silhouette(
             state.bubble_r_hover as f32,
             0.0,
         ],
-        bg_color_premul: SilhouetteUniforms::premul_from_srgb(r, g, b, 1.0),
+        bg_color_premul: SilhouetteUniforms::premul_from_srgb(r, g, b, fallback_alpha),
     }
 }
 
@@ -511,8 +645,14 @@ struct AppHost {
     last_region: Option<ActiveRegionShapes>,
     dirty: bool,
     settings_dirty: bool,
+    settings_moving: bool,
     tracking_mouse: bool,
+    settings_tracking_mouse: bool,
+    dragging_out: bool,
     allow_activate_hwnd: bool,
+    last_media_pos_sample: f64,
+    last_bg_style: u32,
+    last_bg_pos: u32,
     last_tick: Instant,
     last_clock_min: u16,
     last_fullscreen_check: Instant,
@@ -614,6 +754,8 @@ impl AppHost {
         let drop_target = register_drop_target(hwnd);
         let now_t = local_now();
 
+        let init_bg_style = state.settings.bg_style;
+        let init_bg_pos = state.settings.bg_pos;
         let mut host = Self {
             hwnd,
             drop_target,
@@ -628,8 +770,14 @@ impl AppHost {
             last_region: None,
             dirty: true,
             settings_dirty: false,
+            settings_moving: false,
             tracking_mouse: false,
+            settings_tracking_mouse: false,
+            dragging_out: false,
             allow_activate_hwnd: false,
+            last_media_pos_sample: -1.0,
+            last_bg_style: init_bg_style,
+            last_bg_pos: init_bg_pos,
             last_tick: Instant::now(),
             last_clock_min: now_t.minute,
             last_fullscreen_check: Instant::now(),
@@ -775,13 +923,40 @@ impl AppHost {
                     self.egui_pass
                         .textures
                         .set_artwork(&ctx, key, side, side, &rgba);
-                    self.state.album_tint = dominant_tint(art);
+                    let new_tint = dominant_tint(art);
+                    if new_tint != self.state.album_tint {
+                        self.state.album_tint = new_tint;
+                        if self.state.settings.bg_style == 1 {
+                            self.state.backdrop_params_dirty = true;
+                        }
+                    }
                 }
             } else if track_changed {
                 self.egui_pass.textures.clear_artwork();
             }
+            let app_changed = m.app != self.state.media.app;
             self.volume.refresh(&m.app);
-            self.state.play_pos = m.pos_secs;
+            if app_changed || track_changed {
+                if self.volume.is_supported() {
+                    if let Some((lvl, muted)) = self.volume.get() {
+                        self.state.vol_level = lvl;
+                        self.state.vol_muted = muted;
+                    }
+                } else {
+                    self.state.vol_level = -1.0;
+                }
+            }
+            // Smooth playback clock: snap on track change or fresh non-stale timeline jump.
+            let sample_changed = (m.pos_secs - self.last_media_pos_sample).abs() > 0.05;
+            if track_changed
+                || !m.playing
+                || (sample_changed && (m.pos_secs - self.state.play_pos).abs() > 1.5)
+            {
+                self.state.play_pos = m.pos_secs;
+            } else if sample_changed {
+                self.state.play_pos += (m.pos_secs - self.state.play_pos) * 0.35;
+            }
+            self.last_media_pos_sample = m.pos_secs;
             self.state.media = m;
             if track_changed {
                 self.request_lyrics(false);
@@ -888,6 +1063,7 @@ impl AppHost {
             }
         }
         if !self.state.smoke
+            && self.state.fullscreen_mode == HostFullscreen::None
             && self.state.progress > 0.05
             && !self.backdrop_busy.load(Ordering::Acquire)
             && needs_backdrop_capture(
@@ -966,6 +1142,7 @@ impl AppHost {
             }
         }
         if !self.state.smoke
+            && self.state.fullscreen_mode == HostFullscreen::None
             && self.state.settings.minimal_when_covering
             && !self.state.expanded
             && !self.cover_in_flight
@@ -1028,12 +1205,40 @@ impl AppHost {
             self.last_fullscreen_check = now;
             let fs = detect_fullscreen_mode(self.hwnd, self.settings_win.hwnd);
             if fs != self.state.fullscreen_mode {
+                let prev = self.state.fullscreen_mode;
                 self.state.fullscreen_mode = fs;
-                if fs != HostFullscreen::None {
-                    self.state.expanded = false;
-                    ShowWindow(self.hwnd, 0);
-                } else {
-                    ShowWindow(self.hwnd, 4);
+                match fs {
+                    HostFullscreen::Exclusive => {
+                        self.state.expanded = false;
+                        self.state.notice_until = None;
+                        set_click_through(self.hwnd, true);
+                        ShowWindow(self.hwnd, 0);
+                    }
+                    HostFullscreen::Borderless => {
+                        // Passive visible click-through HUD: stay collapsed & visible, never steal clicks.
+                        self.state.expanded = false;
+                        self.state.covered = false;
+                        set_click_through(self.hwnd, true);
+                        if prev == HostFullscreen::Exclusive {
+                            ShowWindow(self.hwnd, 4);
+                        }
+                    }
+                    HostFullscreen::None => {
+                        set_click_through(self.hwnd, false);
+                        if prev == HostFullscreen::Exclusive {
+                            ShowWindow(self.hwnd, 4);
+                        }
+                        // Restore HWND_TOPMOST cleanly on desktop return
+                        SetWindowPos(
+                            self.hwnd,
+                            (-1isize) as Hwnd,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0x0001 | 0x0002 | 0x0010, // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+                        );
+                    }
                 }
                 self.last_region = None;
                 self.update_region();
@@ -1113,10 +1318,14 @@ impl AppHost {
 
     unsafe fn apply_notch_actions(&mut self, actions: UiActions) {
         if actions.open_settings {
-            self.settings_win
-                .open(&self.gpu, &mut self.state, settings_wnd_proc);
-            SetWindowLongPtrW(self.settings_win.hwnd, -21, (self as *mut AppHost) as isize);
-            self.settings_dirty = true;
+            if self.settings_win.visible {
+                self.settings_win.hide(&mut self.state);
+            } else {
+                self.settings_win
+                    .open(&self.gpu, &mut self.state, settings_wnd_proc);
+                SetWindowLongPtrW(self.settings_win.hwnd, -21, (self as *mut AppHost) as isize);
+                self.settings_dirty = true;
+            }
         }
         if actions.media_play_pause {
             media::play_pause();
@@ -1145,8 +1354,29 @@ impl AppHost {
         if let Some(cmd) = actions.launch_quick_cmd {
             shell_open(&cmd);
         }
+        if let Some(path) = actions.open_shelf_path {
+            shell_open(&path);
+        }
+        if let Some(path) = actions.reveal_shelf_path {
+            shell_reveal_in_explorer(&path);
+        }
+        if actions.add_shelf_files {
+            PostMessageW(self.hwnd, WM_SHELF_ADD_FILES, 0, 0);
+        }
         if let Some(paths) = actions.start_shelf_drag {
+            self.dragging_out = true;
             start_file_drag_out(self.hwnd, &paths);
+            self.dragging_out = false;
+            // Release egui pointer state consumed inside SHDoDragDrop's modal loop
+            self.input.push_mouse_button(
+                0.0,
+                0.0,
+                PointerButton::Primary,
+                false,
+                egui::Modifiers::NONE,
+            );
+            self.input.push_mouse_leave();
+            self.dirty = true;
         }
         if actions.open_quick_browse {
             PostMessageW(self.hwnd, WM_QUICK_BROWSE, 0, 0);
@@ -1192,6 +1422,25 @@ impl AppHost {
             if !self.state.smoke {
                 self.state.settings.save();
             }
+            let cur_style = self.state.settings.bg_style;
+            let cur_pos = self.state.settings.bg_pos;
+            if cur_style == 4
+                && (self.last_bg_style != 4
+                    || self.last_bg_pos != cur_pos
+                    || !self.state.bg_custom_loaded)
+            {
+                if let Some(p) = tasks::data_path("background.png") {
+                    if p.exists() {
+                        self.request_custom_bg_load(p.to_string_lossy().into_owned(), None, false);
+                    }
+                }
+            } else if self.last_bg_style == 4 && cur_style != 4 {
+                self.backdrop.clear_frame();
+                self.state.backdrop_has_frame = false;
+                self.state.bg_custom_loaded = false;
+            }
+            self.last_bg_style = cur_style;
+            self.last_bg_pos = cur_pos;
             self.state.reduced_motion =
                 query_reduced_motion(self.state.settings.follow_windows_animations);
             self.state.backdrop_params_dirty = true;
@@ -1266,6 +1515,13 @@ impl AppHost {
 
         let pomo_finished = self.state.pomo.tick(now);
         if pomo_finished {
+            if !self.state.smoke {
+                MessageBeep(0x40);
+                if self.state.fullscreen_mode == HostFullscreen::None {
+                    self.state.active_tab = TAB_POMO;
+                    self.state.expanded = true;
+                }
+            }
             self.dirty = true;
             self.state.wake_motion();
         }
@@ -1273,9 +1529,16 @@ impl AppHost {
         let moving = self.state.advance(dt);
         self.update_region();
 
-        let ambient_anim = self.state.media.playing || self.state.pomo.running;
+        // Only keep ambient GPU animation alive when an animated visual is actually visible.
+        let collapsed_visible = !self.state.expanded && self.state.mini_t < 0.95;
+        let music_anim_visible =
+            self.state.media.playing && (collapsed_visible || self.state.active_tab == TAB_MUSIC);
+        let pomo_anim_visible =
+            self.state.pomo.running && (collapsed_visible || self.state.active_tab == TAB_POMO);
+        let ambient_anim = music_anim_visible || pomo_anim_visible;
         let has_input = self.input.has_pending_events();
-        let need_notch_frame = self.state.fullscreen_mode == HostFullscreen::None
+        // Exclusive fullscreen hides and skips GPU rendering; Borderless stays visible as a passive HUD.
+        let need_notch_frame = self.state.fullscreen_mode != HostFullscreen::Exclusive
             && (self.dirty || moving || ambient_anim || has_input);
 
         if need_notch_frame {
@@ -1284,21 +1547,24 @@ impl AppHost {
         }
 
         // Settings popup (if open)
-        let mut settings_moving = false;
         if self.settings_win.visible
-            && (self.settings_dirty || self.settings_win.input.has_pending_events() || moving)
+            && (self.settings_dirty
+                || self.settings_moving
+                || self.settings_win.input.has_pending_events())
         {
             let (s_actions, sm) =
                 self.settings_win
                     .render_frame(&self.gpu, &self.silhouette, &mut self.state, dt);
-            settings_moving = sm;
+            self.settings_moving = sm;
             self.settings_dirty = false;
             self.apply_settings_actions(s_actions);
+        } else if !self.settings_win.visible {
+            self.settings_moving = false;
         }
 
         // Event-driven frame pacing: 0 idle GPU frames when settled!
         let next_pace = if moving
-            || settings_moving
+            || self.settings_moving
             || has_input
             || self.settings_win.input.has_pending_events()
         {
@@ -1312,6 +1578,12 @@ impl AppHost {
     }
 
     unsafe fn render_notch_frame(&mut self) {
+        // Acquire swapchain target BEFORE encoding so transient Timeout/Occluded frames waste 0 GPU work.
+        let frame = match self.surface.begin_frame(&self.gpu) {
+            Ok(Some(f)) => f,
+            _ => return,
+        };
+
         let scale = self.state.scale.max(0.5) as f32;
         let time_s = self.state.clock_start.elapsed().as_secs_f64();
         let raw_input = self
@@ -1331,6 +1603,7 @@ impl AppHost {
             && self.state.progress > 0.05
             && self.state.backdrop_params_dirty
         {
+            let is_image = self.state.settings.bg_style == 4;
             let blur_px =
                 effective_bg_blur(self.state.settings.bg_style, self.state.settings.bg_blur);
             let (tr, tg, tb) = style_rgb(self.state.settings.bg_style, self.state.album_tint);
@@ -1341,6 +1614,7 @@ impl AppHost {
                 blur_px,
                 [tr as f32 / 255.0, tg as f32 / 255.0, tb as f32 / 255.0],
                 opacity,
+                is_image,
             );
             self.state.backdrop_params_dirty = false;
         }
@@ -1365,18 +1639,16 @@ impl AppHost {
             self.silhouette.dummy_view()
         };
 
-        if let Ok(Some(frame)) = self.surface.begin_frame(&self.gpu) {
-            self.silhouette.render(
-                &self.gpu,
-                &mut encoder,
-                frame.view(),
-                self.egui_pass.scene_view(),
-                backdrop_view,
-                &uniforms,
-            );
-            self.gpu.queue.submit(Some(encoder.finish()));
-            self.surface.present(&self.gpu, frame);
-        }
+        self.silhouette.render(
+            &self.gpu,
+            &mut encoder,
+            frame.view(),
+            self.egui_pass.scene_view(),
+            backdrop_view,
+            &uniforms,
+        );
+        self.gpu.queue.submit(Some(encoder.finish()));
+        self.surface.present(&self.gpu, frame);
 
         self.apply_notch_actions(actions);
     }
@@ -1399,6 +1671,25 @@ unsafe extern "system" fn notch_wnd_proc(
         WM_TICK => {
             host.tick_and_render();
             0
+        }
+        WM_NCHITTEST => {
+            if host.state.fullscreen_mode == HostFullscreen::Borderless {
+                return -1; // HTTRANSPARENT: passive HUD click-through without clipping visuals
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEACTIVATE => {
+            if !host.allow_activate_hwnd {
+                return 3; // MA_NOACTIVATE
+            }
+            1 // MA_ACTIVATE
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) == 1 {
+                host.input.reapply_cursor();
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
             if !host.tracking_mouse {
@@ -1461,6 +1752,19 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if pressed
+                && wparam == 0x1B
+                && host.state.expanded
+                && host.state.text_focus == TextFocusTarget::None
+                && !host.state.cal_editing
+                && !host.state.quick_add_mode
+                && !host.state.modal_dialog_open
+            {
+                host.state.expanded = false;
+                host.dirty = true;
+                host.state.wake_motion();
+                return 0;
+            }
             let repeat = pressed && ((lparam >> 30) & 1) != 0;
             host.input
                 .push_key(wparam as u32, pressed, repeat, current_win32_modifiers());
@@ -1506,11 +1810,19 @@ unsafe extern "system" fn notch_wnd_proc(
         WM_ACTIVATE => {
             let active = (wparam & 0xFFFF) != 0;
             host.input.set_focused(active);
-            if !active && host.state.text_focus != TextFocusTarget::None {
-                host.state.text_focus = TextFocusTarget::None;
-                host.allow_activate_hwnd = false;
-                set_notch_text_activation(hwnd, false);
-                host.dirty = true;
+            if !active {
+                // Explicitly surrender egui widget focus so TextEdit never steals focus back on the next frame.
+                host.egui_pass.ctx().memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                if host.state.text_focus != TextFocusTarget::None || host.allow_activate_hwnd {
+                    host.state.text_focus = TextFocusTarget::None;
+                    host.allow_activate_hwnd = false;
+                    set_notch_text_activation(hwnd, false);
+                    host.dirty = true;
+                }
             }
             0
         }
@@ -1527,6 +1839,9 @@ unsafe extern "system" fn notch_wnd_proc(
             0
         }
         WM_OLE_DRAG_ENTER | WM_OLE_DRAG_OVER => {
+            if host.dragging_out || host.state.fullscreen_mode != HostFullscreen::None {
+                return 0;
+            }
             host.state.shelf_drag_over = true;
             host.state.active_tab = TAB_SHELF;
             host.state.expanded = true;
@@ -1543,10 +1858,12 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_OLE_DRAG_DROP => {
             host.state.shelf_drag_over = false;
-            if lparam != 0 {
-                let paths = *Box::from_raw(lparam as *mut Vec<String>);
+            if !host.dragging_out && wparam != 0 {
+                // Synchronous SendMessageW contract from `host::ole_drop::dt_drop`:
+                // `wparam` holds `&Vec<String>` on the caller's stack (never heap-owned).
+                let paths = &*(wparam as *const Vec<String>);
                 for p in paths {
-                    host.state.shelf_items.push(ShelfItem::from_path(&p));
+                    host.state.shelf_items.push(ShelfItem::from_path(p));
                 }
                 if !host.state.smoke {
                     save_shelf_items(&host.state.shelf_items);
@@ -1558,9 +1875,13 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_OLE_WEB_DROP => {
             host.state.shelf_drag_over = false;
-            if lparam != 0 {
-                let url = *Box::from_raw(lparam as *mut String);
-                host.web_drop_rx = Some(web_drop::start(url));
+            if !host.dragging_out && wparam != 0 {
+                // Synchronous SendMessageW contract from `host::ole_drop::dt_drop`:
+                // `wparam` holds `&Option<String>` on the caller's stack.
+                let opt = &*(wparam as *const Option<String>);
+                if let Some(url) = opt {
+                    host.web_drop_rx = Some(web_drop::start(url.clone()));
+                }
             }
             host.dirty = true;
             host.state.wake_motion();
@@ -1635,6 +1956,23 @@ unsafe extern "system" fn notch_wnd_proc(
             }
             0
         }
+        WM_SHELF_ADD_FILES => {
+            if !host.state.modal_dialog_open {
+                host.state.modal_dialog_open = true;
+                if let Some(chosen) =
+                    open_file_dialog(hwnd, &[("All Files (*.*)", "*.*")], "Add file to Shelf")
+                {
+                    host.state.shelf_items.push(ShelfItem::from_path(&chosen));
+                    if !host.state.smoke {
+                        save_shelf_items(&host.state.shelf_items);
+                    }
+                    host.dirty = true;
+                }
+                host.state.modal_dialog_open = false;
+                host.state.wake_motion();
+            }
+            0
+        }
         tray::CALLBACK => {
             if let Some(t) = &host.tray {
                 match t.handle(lparam) {
@@ -1700,6 +2038,16 @@ unsafe extern "system" fn settings_wnd_proc(
             1 // HTCLIENT
         }
         WM_MOUSEMOVE => {
+            if !host.settings_tracking_mouse {
+                let mut tme = TrackMouseEventStruct {
+                    size: size_of::<TrackMouseEventStruct>() as u32,
+                    flags: 0x0002, // TME_LEAVE
+                    hwnd,
+                    hover_time: 0,
+                };
+                TrackMouseEvent(&mut tme);
+                host.settings_tracking_mouse = true;
+            }
             host.settings_win
                 .input
                 .push_mouse_move(loword_i16(lparam) / scale, hiword_i16(lparam) / scale);
@@ -1708,7 +2056,26 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_MOUSELEAVE => {
+            host.settings_tracking_mouse = false;
             host.settings_win.input.push_mouse_leave();
+            host.settings_dirty = true;
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) == 1 {
+                host.settings_win.input.reapply_cursor();
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DPICHANGED => {
+            let dpi = GetDpiForWindow(hwnd);
+            let new_scale = if dpi > 0 {
+                dpi as f64 / 96.0
+            } else {
+                host.state.scale
+            };
+            host.settings_win.on_dpi_changed(&host.gpu, new_scale);
             host.settings_dirty = true;
             0
         }
@@ -1830,11 +2197,13 @@ unsafe fn run_smoke_test(host: &mut AppHost) {
     if host.state.shelf_drag_over {
         errors.push("WM_OLE_DRAG_LEAVE did not clear shelf_drag_over".into());
     }
-    let dropped = Box::into_raw(Box::new(vec![
-        r"C:\smoke\a.txt".to_string(),
-        r"C:\smoke\b.txt".to_string(),
-    ]));
-    notch_wnd_proc(host.hwnd, WM_OLE_DRAG_DROP, 0, dropped as isize);
+    let dropped = vec![r"C:\smoke\a.txt".to_string(), r"C:\smoke\b.txt".to_string()];
+    notch_wnd_proc(
+        host.hwnd,
+        WM_OLE_DRAG_DROP,
+        (&dropped as *const Vec<String>) as usize,
+        0,
+    );
     if host.state.shelf_items.len() != 2 {
         errors.push(format!(
             "expected 2 dropped shelf items, got {}",
@@ -1921,20 +2290,31 @@ fn spawn_pacer_thread(
     let hwnd_val = hwnd as usize;
     let _ = std::thread::Builder::new()
         .name("wisp-pacer".into())
-        .spawn(move || {
+        .spawn(move || unsafe {
+            // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (0x2) | MANUAL_RESET (0x1)
+            let timer = CreateWaitableTimerExW(null_mut(), null(), 0x0000_0003, 0x001F_0003);
+            let wake_h = wake.raw_handle();
             while running.load(Ordering::Acquire) {
                 let wait_ms = match pace.load(Ordering::Acquire) {
-                    PACE_MOTION => 8,
-                    PACE_AMBIENT => 33,
-                    _ => 500,
+                    PACE_MOTION => 8i64,
+                    PACE_AMBIENT => 33i64,
+                    _ => 500i64,
                 };
-                wake.wait(wait_ms);
+                if !timer.is_null() && !wake_h.is_null() {
+                    let due = -(wait_ms * 10_000); // relative 100-ns ticks
+                    SetWaitableTimer(timer, &due, 0, null_mut(), null_mut(), 0);
+                    let handles = [wake_h, timer];
+                    WaitForMultipleObjects(2, handles.as_ptr(), 0, 0xFFFF_FFFF);
+                } else {
+                    wake.wait(wait_ms as u32);
+                }
                 if !running.load(Ordering::Acquire) {
                     break;
                 }
-                unsafe {
-                    PostMessageW(hwnd_val as Hwnd, WM_TICK, 0, 0);
-                }
+                PostMessageW(hwnd_val as Hwnd, WM_TICK, 0, 0);
+            }
+            if !timer.is_null() {
+                CloseHandle(timer);
             }
         });
 }

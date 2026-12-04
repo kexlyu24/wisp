@@ -298,6 +298,9 @@ impl WakeEvent {
             std::thread::sleep(Duration::from_millis(ms as u64));
         }
     }
+    pub fn raw_handle(&self) -> Handle {
+        self.0
+    }
 }
 
 impl Drop for WakeEvent {

@@ -25,7 +25,7 @@ const MONTH_NAMES: [&str; 12] = [
     "November",
     "December",
 ];
-const DAY_HEADERS: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
+const DAY_HEADERS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 
 fn format_hm(mins: u32) -> String {
     let clamped = mins % (24 * 60);
@@ -86,6 +86,36 @@ pub(crate) fn draw_calendar_tab(
         Rect::from_center_size(pos2(left_rect.right() - 34.0, header_y), vec2(20.0, 20.0));
     let next_rect =
         Rect::from_center_size(pos2(left_rect.right() - 10.0, header_y), vec2(20.0, 20.0));
+    let today_rect =
+        Rect::from_center_size(pos2(prev_rect.left() - 24.0, header_y), vec2(38.0, 18.0));
+    let today_resp = ui.interact(today_rect, Id::unique("wisp_cal_today"), Sense::click());
+    if state.calendar.view_year != today.year as i32
+        || state.calendar.view_month != today.month as u32
+        || state.calendar.selected_day != today.day as u32
+    {
+        ui.painter().rect_filled(
+            today_rect,
+            CornerRadius::same(9),
+            with_alpha(
+                PILL_BG,
+                (if today_resp.hovered() { 1.0 } else { 0.72 }) * alpha,
+            ),
+        );
+        ui.painter().text(
+            today_rect.center(),
+            Align2::CENTER_CENTER,
+            "Today",
+            font_medium(9.5),
+            with_alpha(if today_resp.hovered() { WHITE } else { RED }, alpha),
+        );
+        if today_resp.clicked() {
+            state
+                .calendar
+                .select_date(today.year as i32, today.month as u32, today.day as u32);
+            state.calendar.view_year = today.year as i32;
+            state.calendar.view_month = today.month as u32;
+        }
+    }
     let prev_resp = ui.interact(prev_rect, Id::unique("wisp_cal_prev"), Sense::click());
     let next_resp = ui.interact(next_rect, Id::unique("wisp_cal_next"), Sense::click());
     for (r, resp, glyph) in [(prev_rect, &prev_resp, "‹"), (next_rect, &next_resp, "›")] {
@@ -346,9 +376,17 @@ pub(crate) fn draw_calendar_tab(
             state.cal_input.clear();
             text_focused = false;
         } else if (save_resp.clicked() || submitted) && can_save {
-            let start_str = state.cal_time.map(format_hm).unwrap_or_default();
-            let title = state.cal_input.trim().to_string();
-            let end_str = state.cal_end.clone();
+            let raw_title = state.cal_input.trim();
+            let (start_str, end_str, title) =
+                if let Some((st, en, rest)) = crate::tasks::split_leading_time(raw_title) {
+                    (st, en, rest.to_string())
+                } else {
+                    (
+                        state.cal_time.map(format_hm).unwrap_or_default(),
+                        state.cal_end.clone(),
+                        raw_title.to_string(),
+                    )
+                };
             let changed = if let Some(id) = state.cal_editing_id {
                 state
                     .calendar
@@ -529,4 +567,18 @@ pub(crate) fn draw_calendar_tab(
 
     let _ = BLUE;
     text_focused
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_headers_are_monday_first_matching_tasks() {
+        assert_eq!(DAY_HEADERS, ["M", "T", "W", "T", "F", "S", "S"]);
+        // 2026-12-01 is a Tuesday -> first_weekday_of_month returns 1 (Monday=0, Tuesday=1)
+        let dow = first_weekday_of_month(2026, 12) as usize;
+        assert_eq!(dow, 1);
+        assert_eq!(DAY_HEADERS[dow], "T");
+    }
 }

@@ -243,10 +243,12 @@ pub(crate) fn draw_quick_tab(
             .collect()
     };
 
-    // Pressing Enter in search launches the first match
+    // Pressing Enter in search launches the first match (or the typed command directly if no match)
     if search_enter {
         if let Some((_, _, cmd)) = filtered.first() {
             actions.launch_quick_cmd = Some(cmd.clone());
+        } else if !state.quick_search.trim().is_empty() {
+            actions.launch_quick_cmd = Some(state.quick_search.trim().to_string());
         }
     }
 

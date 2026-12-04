@@ -261,6 +261,8 @@ impl BackdropGpu {
 
     /// Runs the Dual Kawase blur chain + style tint/opacity into `self.output`.
     /// `tint_srgb` holds `[r, g, b]` in `0.0..=1.0` sRGB; converted to linear for `Bgra8UnormSrgb`.
+    /// When `is_image` is true (`bg_style == 4`), `opacity` acts as a brightness multiplier (`0.7..=1.0`)
+    /// rather than blending toward `tint_rgb`, and blur is preserved even at `opacity == 1.0`.
     pub fn render_blur(
         &self,
         gpu: &GpuContext,
@@ -268,6 +270,7 @@ impl BackdropGpu {
         blur_px: u32,
         tint_srgb: [f32; 3],
         opacity: f32,
+        is_image: bool,
     ) {
         let tint_lin = [
             srgb_to_linear(tint_srgb[0]),
@@ -276,7 +279,7 @@ impl BackdropGpu {
         ];
         let op = opacity.clamp(0.0, 1.0);
 
-        if blur_px == 0 || op >= 0.999 {
+        if blur_px == 0 || (!is_image && op >= 0.999) {
             self.run_pass(
                 gpu,
                 enc,
@@ -288,7 +291,7 @@ impl BackdropGpu {
                     offset: 1.0,
                     opacity: op,
                     tint_rgb: tint_lin,
-                    pass_mode: 3,
+                    pass_mode: if is_image { 5 } else { 3 },
                 },
             );
             return;
@@ -363,6 +366,7 @@ impl BackdropGpu {
         }
 
         // Upsample passes (final upsample writes `self.output` with tint & opacity)
+        let final_mode = if is_image { 4 } else { 2 };
         if levels == 3 {
             self.run_pass(
                 gpu,
@@ -405,7 +409,7 @@ impl BackdropGpu {
                     offset,
                     opacity: op,
                     tint_rgb: tint_lin,
-                    pass_mode: 2,
+                    pass_mode: final_mode,
                 },
             );
         } else if levels == 2 {
@@ -435,7 +439,7 @@ impl BackdropGpu {
                     offset,
                     opacity: op,
                     tint_rgb: tint_lin,
-                    pass_mode: 2,
+                    pass_mode: final_mode,
                 },
             );
         } else {
@@ -450,7 +454,7 @@ impl BackdropGpu {
                     offset,
                     opacity: op,
                     tint_rgb: tint_lin,
-                    pass_mode: 2,
+                    pass_mode: final_mode,
                 },
             );
         }
@@ -595,7 +599,7 @@ mod tests {
 
         // blur = 1 px softens edges compared to sharp checkerboard.
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        bg.render_blur(&gpu, &mut enc, 1, [0.0, 0.0, 0.0], 0.0);
+        bg.render_blur(&gpu, &mut enc, 1, [0.0, 0.0, 0.0], 0.0, false);
         gpu.queue.submit(Some(enc.finish()));
         let blur1 = readback_texture_bgra(&gpu, bg.output_texture(), w, h);
         let c1 = local_contrast(&blur1, w as usize, h as usize);
@@ -606,7 +610,7 @@ mod tests {
 
         // blur = 16 px softens significantly further.
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        bg.render_blur(&gpu, &mut enc, 16, [0.0, 0.0, 0.0], 0.0);
+        bg.render_blur(&gpu, &mut enc, 16, [0.0, 0.0, 0.0], 0.0, false);
         gpu.queue.submit(Some(enc.finish()));
         let blur16 = readback_texture_bgra(&gpu, bg.output_texture(), w, h);
         let c16 = local_contrast(&blur16, w as usize, h as usize);
@@ -615,9 +619,9 @@ mod tests {
             "blur=16 must soften more than blur=1 (blur1={c1:.2}, blur16={c16:.2})"
         );
 
-        // opacity = 1.0 fills solid tint_rgb.
+        // Glass opacity = 1.0 fills solid tint_rgb.
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        bg.render_blur(&gpu, &mut enc, 16, [0.2, 0.4, 0.8], 1.0);
+        bg.render_blur(&gpu, &mut enc, 16, [0.2, 0.4, 0.8], 1.0, false);
         gpu.queue.submit(Some(enc.finish()));
         let solid = readback_texture_bgra(&gpu, bg.output_texture(), w, h);
         let mid = (32 * 64 + 32) * 4;
@@ -625,5 +629,20 @@ mod tests {
         assert!((solid[mid + 1] as i32 - 102).abs() <= 2); // G ~ 0.4
         assert!((solid[mid + 2] as i32 - 51).abs() <= 2); // R ~ 0.2
         assert_eq!(solid[mid + 3], 255);
+
+        // Image mode at 100% opacity keeps wallpaper bright (not solid black!) and still blurs when blur > 0.
+        let white_img = vec![255u8; (w * h * 4) as usize];
+        bg.upload_raw_bgra(&gpu, &white_img, w, h);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        bg.render_blur(&gpu, &mut enc, 8, [0.0, 0.0, 0.0], 1.0, true);
+        gpu.queue.submit(Some(enc.finish()));
+        let img100 = readback_texture_bgra(&gpu, bg.output_texture(), w, h);
+        assert!(img100[mid] >= 250 && img100[mid + 1] >= 250 && img100[mid + 2] >= 250);
+
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        bg.render_blur(&gpu, &mut enc, 0, [0.0, 0.0, 0.0], 0.7, true);
+        gpu.queue.submit(Some(enc.finish()));
+        let img70 = readback_texture_bgra(&gpu, bg.output_texture(), w, h);
+        assert!(img70[mid] < img100[mid] && img70[mid] > 180);
     }
 }

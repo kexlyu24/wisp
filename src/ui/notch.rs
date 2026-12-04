@@ -9,12 +9,9 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Id, Image, Rect, Sense, Ui
 use crate::gpu::egui_pass::TextureRegistry;
 use crate::island::{BubbleKind, IslandCenterOverride};
 use crate::lyrics;
-use crate::state::{
-    format_clock_str, format_mmss, AppState, CANVAS_W, COL_H, TAB_MUSIC, TAB_NOTIF, TAB_POMO,
-};
+use crate::state::{format_clock_str, format_mmss, AppState, CANVAS_W, TAB_MUSIC, TAB_NOTIF};
 use crate::ui::theme::{
-    font_medium, font_regular, from_rgb_u32, with_alpha, GREEN, ORANGE, RED, SECONDARY, TERTIARY,
-    WHITE,
+    font_medium, font_regular, from_rgb_u32, with_alpha, GREEN, ORANGE, SECONDARY, TERTIARY, WHITE,
 };
 use crate::ui::widgets::{bell_icon, progress_ring, waveform_bars};
 use crate::ui::UiActions;
@@ -524,11 +521,6 @@ pub(crate) fn paint_artwork_thumb(
 pub(crate) fn accent_color(rgb: (u32, u32, u32), alpha: f32) -> Color32 {
     let packed = ((rgb.0.min(255)) << 16) | ((rgb.1.min(255)) << 8) | rgb.2.min(255);
     from_rgb_u32(packed, alpha)
-}
-
-#[allow(dead_code)]
-fn _keep_imports() {
-    let _ = (CANVAS_W, COL_H, RED, TAB_POMO);
 }
 
 #[cfg(test)]

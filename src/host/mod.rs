@@ -22,6 +22,7 @@ const WS_EX_TOPMOST: u32 = 0x0000_0008;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_SHOWWINDOW: u32 = 0x0040;
@@ -196,5 +197,21 @@ pub(crate) unsafe fn set_notch_text_activation(hwnd: Hwnd, allow_activate: bool)
         SetFocus(hwnd);
     } else if ex & WS_EX_NOACTIVATE == 0 {
         SetWindowLongPtrW(hwnd, -20, (ex | WS_EX_NOACTIVATE) as isize);
+    }
+}
+
+/// Toggles `WS_EX_TRANSPARENT` for passive click-through HUD in `HostFullscreen::Borderless`
+/// without clipping the visual DirectComposition output via an empty `SetWindowRgn`.
+pub(crate) unsafe fn set_click_through(hwnd: Hwnd, enable: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let ex = GetWindowLongPtrW(hwnd, -20) as u32;
+    if enable {
+        if ex & WS_EX_TRANSPARENT == 0 {
+            SetWindowLongPtrW(hwnd, -20, (ex | WS_EX_TRANSPARENT) as isize);
+        }
+    } else if ex & WS_EX_TRANSPARENT != 0 {
+        SetWindowLongPtrW(hwnd, -20, (ex & !WS_EX_TRANSPARENT) as isize);
     }
 }

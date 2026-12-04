@@ -25,6 +25,34 @@ pub(crate) fn draw_header(
         Rect::from_min_size(panel_rect.min, vec2(panel_rect.width(), HEADER_H as f32));
     let cy = header_rect.center().y;
 
+    // Scroll wheel or horizontal trackpad swipe over the header bar steps between tabs
+    if ui.rect_contains_pointer(header_rect) {
+        let delta = ui.input(|i| i.smooth_scroll_delta);
+        let step = if delta.y.abs() >= delta.x.abs() {
+            delta.y
+        } else {
+            delta.x
+        };
+        if step.abs() >= 18.0 {
+            let next = if step < 0.0 {
+                (state.active_tab + 1) % TAB_COUNT
+            } else {
+                (state.active_tab + TAB_COUNT - 1) % TAB_COUNT
+            };
+            if next != state.active_tab {
+                state.active_tab = next;
+                if next == TAB_NOTIF {
+                    state.notif_unread = false;
+                }
+                if next != TAB_SHELF {
+                    state.active_folder = None;
+                }
+                state.wake_motion();
+                actions.request_layout_region = true;
+            }
+        }
+    }
+
     // Right-side Settings gear button
     let gear_rect = Rect::from_center_size(
         pos2(header_rect.right() - PAD as f32 - 12.0, cy),

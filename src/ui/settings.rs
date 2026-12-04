@@ -110,7 +110,6 @@ pub(crate) struct SettingsSprings {
     pub auto_switch_t: f64,
     pub auto_switch_v: f64,
     pub blur_th_t: f64,
-    pub blur_th_v: f64,
     pub switch_t: [f64; 7],
     pub switch_v: [f64; 7],
 }
@@ -131,7 +130,6 @@ impl Default for SettingsSprings {
             auto_switch_t: 0.0,
             auto_switch_v: 0.0,
             blur_th_t: 0.0,
-            blur_th_v: 0.0,
             switch_t: [0.0; 7],
             switch_v: [0.0; 7],
         }
@@ -1059,6 +1057,7 @@ pub(crate) struct SettingsWindowGpu {
     egui_pass: Option<EguiPass>,
     phys_w: u32,
     phys_h: u32,
+    last_pos: Option<(i32, i32)>,
 }
 
 impl SettingsWindowGpu {
@@ -1073,10 +1072,11 @@ impl SettingsWindowGpu {
             egui_pass: None,
             phys_w: 0,
             phys_h: 0,
+            last_pos: None,
         }
     }
 
-    /// Lazily creates the HWND and GPU swapchain/pass and shows the Settings window centered on screen.
+    /// Lazily creates the HWND and GPU swapchain/pass and shows the Settings window.
     pub unsafe fn open(
         &mut self,
         gpu: &GpuContext,
@@ -1088,8 +1088,14 @@ impl SettingsWindowGpu {
         let h_px = (SETTINGS_H * scale).round().max(1.0) as u32;
         let screen_w = GetSystemMetrics(0);
         let screen_h = GetSystemMetrics(1);
-        let x = ((screen_w - w_px as i32) / 2).max(0);
-        let y = ((screen_h - h_px as i32) / 2).max(0);
+        let (x, y) = self.last_pos.unwrap_or_else(|| {
+            (
+                ((screen_w - w_px as i32) / 2).max(0),
+                ((screen_h - h_px as i32) / 2).max(0),
+            )
+        });
+        let x = x.clamp(0, (screen_w - w_px as i32).max(0));
+        let y = y.clamp(0, (screen_h - h_px as i32).max(0));
 
         if self.hwnd.is_null() {
             self.hwnd = create_settings_window(
@@ -1129,9 +1135,25 @@ impl SettingsWindowGpu {
         SetForegroundWindow(self.hwnd);
     }
 
-    /// Hides the Settings window and drops its swapchain/targets to free VRAM immediately.
+    /// Saves window position, hides the Settings window, and drops its swapchain/targets to free VRAM.
     pub unsafe fn hide(&mut self, state: &mut AppState) {
         if !self.hwnd.is_null() {
+            #[repr(C)]
+            #[derive(Default)]
+            struct R {
+                l: i32,
+                t: i32,
+                r: i32,
+                b: i32,
+            }
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetWindowRect(hwnd: Hwnd, rect: *mut R) -> i32;
+            }
+            let mut wr = R::default();
+            if GetWindowRect(self.hwnd, &mut wr) != 0 {
+                self.last_pos = Some((wr.l, wr.t));
+            }
             ShowWindow(self.hwnd, 0); // SW_HIDE
         }
         self.visible = false;
@@ -1140,6 +1162,35 @@ impl SettingsWindowGpu {
         self.egui_pass = None;
         self.phys_w = 0;
         self.phys_h = 0;
+    }
+
+    /// Resizes the Settings window GPU targets when DPI changes while open.
+    pub unsafe fn on_dpi_changed(&mut self, gpu: &GpuContext, scale: f64) {
+        if !self.visible || self.hwnd.is_null() {
+            return;
+        }
+        let w_px = (SETTINGS_W * scale.max(0.5)).round().max(1.0) as u32;
+        let h_px = (SETTINGS_H * scale.max(0.5)).round().max(1.0) as u32;
+        if w_px == self.phys_w && h_px == self.phys_h {
+            return;
+        }
+        SetWindowPos(
+            self.hwnd,
+            null_mut(),
+            0,
+            0,
+            w_px as i32,
+            h_px as i32,
+            0x0002 | 0x0004, // SWP_NOMOVE | SWP_NOZORDER
+        );
+        if let Some(s) = &mut self.surface {
+            s.resize(gpu, w_px, h_px);
+        }
+        if let Some(p) = &mut self.egui_pass {
+            p.resize(gpu, w_px, h_px);
+        }
+        self.phys_w = w_px;
+        self.phys_h = h_px;
     }
 
     /// Renders one GPU frame of the Settings window and returns any host actions.
@@ -1157,6 +1208,12 @@ impl SettingsWindowGpu {
         let (Some(surface), Some(egui_pass)) = (self.surface.as_mut(), self.egui_pass.as_mut())
         else {
             return (SettingsActions::default(), moving);
+        };
+
+        // Acquire swapchain frame BEFORE encoding so transient Timeout/Occluded frames waste 0 GPU work.
+        let frame = match surface.begin_frame(gpu) {
+            Ok(Some(f)) => f,
+            _ => return (SettingsActions::default(), moving),
         };
 
         let scale = state.scale.max(0.5) as f32;
@@ -1194,10 +1251,6 @@ impl SettingsWindowGpu {
             bg_color_premul: SilhouetteUniforms::premul_from_srgb(22, 22, 24, 1.0),
         };
 
-        let frame = match surface.begin_frame(gpu) {
-            Ok(Some(f)) => f,
-            _ => return (actions, moving),
-        };
         silhouette.render(
             gpu,
             &mut encoder,

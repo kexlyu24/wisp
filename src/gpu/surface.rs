@@ -69,10 +69,7 @@ impl SurfaceHost {
             return Ok(Self::new_offscreen(gpu, w, h));
         }
 
-        match Self::try_direct_composition(gpu, hwnd, w, h) {
-            Ok(host) => Ok(host),
-            Err(_) => Ok(Self::new_offscreen(gpu, w, h)),
-        }
+        Self::try_direct_composition(gpu, hwnd, w, h)
     }
 
     fn try_direct_composition(
@@ -233,11 +230,9 @@ impl SurfaceHost {
                     Ok(Some(FrameTarget::Surface { texture, view }))
                 }
                 wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
+                    drop(texture);
                     surface.configure(&gpu.device, config);
-                    let view = texture
-                        .texture
-                        .create_view(&wgpu::TextureViewDescriptor::default());
-                    Ok(Some(FrameTarget::Surface { texture, view }))
+                    Ok(None)
                 }
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                     Ok(None)
