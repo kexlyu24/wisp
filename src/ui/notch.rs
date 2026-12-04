@@ -28,9 +28,10 @@ pub(crate) fn draw_collapsed(
     actions: &mut UiActions,
 ) {
     let geom = state.island_geometry();
+    let origin_x = ((CANVAS_W - geom.total_w) * 0.5) as f32;
     let top_y = state.top_y_now() as f32;
     let main_rect = Rect::from_min_size(
-        pos2(geom.main_x as f32, top_y),
+        pos2(origin_x + geom.main_x as f32, top_y),
         vec2(geom.main_w as f32, state.panel_h_now() as f32),
     );
     let collapsed_alpha = (1.0 - (state.progress * 2.4).clamp(0.0, 1.0)) as f32;
@@ -107,7 +108,7 @@ pub(crate) fn draw_collapsed(
                 let (clicked, hovered) = draw_side_bubble(
                     ui,
                     Id::unique("wisp_island_bubble_left"),
-                    pos2(circle.cx as f32, top_y + circle.cy as f32),
+                    pos2(origin_x + circle.cx as f32, top_y + circle.cy as f32),
                     circle.r as f32,
                     kind,
                     alpha,
@@ -135,7 +136,7 @@ pub(crate) fn draw_collapsed(
                 let (clicked, hovered) = draw_side_bubble(
                     ui,
                     Id::unique("wisp_island_bubble_right"),
-                    pos2(circle.cx as f32, top_y + circle.cy as f32),
+                    pos2(origin_x + circle.cx as f32, top_y + circle.cy as f32),
                     circle.r as f32,
                     kind,
                     alpha,
@@ -558,10 +559,14 @@ mod tests {
         }
 
         let geom = state.island_geometry();
+        let origin_x = ((CANVAS_W - geom.total_w) * 0.5) as f32;
         let right = geom
             .right
             .expect("Pomo bubble must appear on right when Lyrics take center");
-        let click_pos = pos2(right.cx as f32, state.top_y_now() as f32 + right.cy as f32);
+        let click_pos = pos2(
+            origin_x + right.cx as f32,
+            state.top_y_now() as f32 + right.cy as f32,
+        );
 
         let ctx = egui::Context::default();
         let textures = TextureRegistry::default();

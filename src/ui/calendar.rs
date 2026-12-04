@@ -221,7 +221,7 @@ pub(crate) fn draw_calendar_tab(
             pos2(inner.left(), inner.top() + 24.0),
             vec2(inner.width(), 28.0),
         );
-        let req_focus = state.request_text_focus == Some(TextFocusTarget::Calendar);
+        let req_focus = state.request_text_focus == Some(TextFocusTarget::CalTitle);
         if req_focus {
             state.request_text_focus = None;
         }
@@ -237,7 +237,7 @@ pub(crate) fn draw_calendar_tab(
         );
         if edit_resp.has_focus() {
             text_focused = true;
-            state.text_focus = TextFocusTarget::Calendar;
+            state.text_focus = TextFocusTarget::CalTitle;
         }
 
         // Time row: All-day toggle + 15-min stepper
@@ -400,7 +400,7 @@ pub(crate) fn draw_calendar_tab(
             state.cal_input.clear();
             state.cal_end.clear();
             state.cal_time = Some(9 * 60);
-            state.request_text_focus = Some(TextFocusTarget::Calendar);
+            state.request_text_focus = Some(TextFocusTarget::CalTitle);
         }
 
         // Scrollable event rows
@@ -522,7 +522,7 @@ pub(crate) fn draw_calendar_tab(
                 state.cal_input = title;
                 state.cal_time = parse_hm(&start);
                 state.cal_end = end;
-                state.request_text_focus = Some(TextFocusTarget::Calendar);
+                state.request_text_focus = Some(TextFocusTarget::CalTitle);
             }
         }
     }

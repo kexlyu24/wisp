@@ -129,6 +129,20 @@ impl ShelfItem {
         !self.children.is_empty()
     }
 
+    pub fn all_paths(&self) -> Vec<String> {
+        if self.is_group() {
+            self.children
+                .iter()
+                .filter(|c| !c.path.is_empty())
+                .map(|c| c.path.clone())
+                .collect()
+        } else if !self.path.is_empty() {
+            vec![self.path.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn paths(&self) -> Vec<String> {
         if self.is_group() {
             self.children.iter().map(|c| c.path.clone()).collect()
@@ -362,7 +376,7 @@ pub(crate) fn style_rgb(bg_style: u32, album_tint: (u32, u32, u32)) -> (u32, u32
 }
 
 /// Pure BGRA sub-rectangle flatness heuristic (used by `CoverWorker` on raw `Magnification.dll`
-/// BGRA frames, completely replacing `BitBlt` + `CreateDIBSection`).
+/// BGRA frames using Windows Magnification API without GDI surface copies).
 pub(crate) fn is_flat_bgra_subrect(
     bgra: &[u8],
     stride_px: usize,
@@ -771,7 +785,7 @@ impl Drop for MagnifierGrabber {
     }
 }
 
-/// Raw-BGRA background capture worker for GPU Dual Kawase blur (no CPU `frost_into`).
+/// Raw-BGRA background capture worker feeding the GPU Dual Kawase blur pass.
 pub(crate) struct BackdropJob {
     pub exclude_hwnd: usize,
     pub x0: i32,
@@ -831,7 +845,7 @@ impl BackdropWorker {
     }
 }
 
-/// Self-excluding Minimal-mode coverage worker using `MagnifierGrabber` (zero `BitBlt`/`CreateDIBSection`).
+/// Self-excluding Minimal-mode coverage worker using `MagnifierGrabber`.
 pub(crate) struct CoverJob {
     pub own_hwnd: usize,
     pub bbox: ScreenRect,
@@ -1462,6 +1476,11 @@ impl AppState {
             self.progress,
             CANVAS_W,
         )
+    }
+
+    /// Logical left offset (`pt`) centering `island_geometry().total_w` inside the fixed `CANVAS_W` canvas.
+    pub fn origin_x(&self) -> f64 {
+        (CANVAS_W - self.island_geometry().total_w) * 0.5
     }
 
     pub fn reveal(&self) -> f64 {

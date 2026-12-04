@@ -1,12 +1,19 @@
 //! Notification-area (tray) icon. Its menu (right-click, or left-click) opens the Settings popup or quits.
-use crate::{
-    wide, AppendMenuW, BitmapInfo, CreateDIBSection, CreatePopupMenu, DeleteObject, DestroyMenu,
-    GetCursorPos, GetSystemMetrics, Point, SetForegroundWindow, TrackPopupMenu,
-};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 type Handle = *mut c_void;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
 
 const TRAY_DARK_PNG: &[u8] = include_bytes!("../assets/icons/wisp-tray-dark.png");
 const TRAY_LIGHT_PNG: &[u8] = include_bytes!("../assets/icons/wisp-tray-light.png");
@@ -47,25 +54,35 @@ struct NotifyIconData {
     guid: [u8; 16],
     balloon_icon: Handle,
 }
-#[repr(C)]
-struct IconInfo {
-    icon: i32,
-    x: u32,
-    y: u32,
-    mask: Handle,
-    color: Handle,
-}
-
 #[link(name = "user32")]
 extern "system" {
-    fn CreateIconIndirect(info: *const IconInfo) -> Handle;
+    fn AppendMenuW(menu: Handle, flags: u32, id: usize, item: *const u16) -> i32;
+    fn CreateIconFromResourceEx(
+        presbits: *const u8,
+        dw_res_size: u32,
+        f_icon: i32,
+        dw_ver: u32,
+        cx_desired: i32,
+        cy_desired: i32,
+        flags: u32,
+    ) -> Handle;
+    fn CreatePopupMenu() -> Handle;
     fn DestroyIcon(icon: Handle) -> i32;
+    fn DestroyMenu(menu: Handle) -> i32;
+    fn GetCursorPos(pt: *mut Point) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
     fn PostMessageW(hwnd: Handle, msg: u32, w: usize, l: isize) -> i32;
-}
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, data: *const c_void) -> Handle;
+    fn SetForegroundWindow(hwnd: Handle) -> i32;
+    fn TrackPopupMenu(
+        menu: Handle,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: Handle,
+        rect: *const c_void,
+    ) -> i32;
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -241,58 +258,28 @@ pub(crate) fn decode_icon_bgra(bytes: &[u8], size: u32) -> Option<Vec<u32>> {
     Some(rgba_to_premul_bgra(&img, size))
 }
 
-/// Decodes the dark-surface Wisp W mark for in-app dark UI (e.g. Settings popup titlebar).
+/// Decodes the dark-surface Wisp W mark for in-app dark UI.
+#[allow(dead_code)]
 pub(crate) fn titlebar_mark_bgra(size: u32) -> Option<Vec<u32>> {
     cached_dark_bgra(size)
 }
 
-/// Builds a Win32 `HICON` from premultiplied BGRA pixels of dimensions `size × size`.
-unsafe fn hicon_from_bgra(src: &[u32], size: i32) -> Handle {
-    let info = BitmapInfo {
-        size: 40,
-        width: size,
-        height: -size,
-        planes: 1,
-        bits: 32,
-        compression: 0,
-        bytes: 0,
-        x: 0,
-        y: 0,
-        used: 0,
-        important: 0,
-    };
-    let mut bits = null_mut();
-    let color = CreateDIBSection(null_mut(), &info, 0, &mut bits, null_mut(), 0);
-    if color.is_null() || bits.is_null() {
-        if !color.is_null() {
-            DeleteObject(color);
-        }
-        return null_mut();
-    }
-    let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
-    pixels.copy_from_slice(&src[..(size * size) as usize]);
-    let row_bytes = (((size + 31) / 32) * 4) as usize;
-    let mask_bytes = vec![0u8; row_bytes * size as usize];
-    let mask = CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr().cast());
-    let icon = CreateIconIndirect(&IconInfo {
-        icon: 1,
-        x: 0,
-        y: 0,
-        mask,
-        color,
-    });
-    DeleteObject(mask);
-    DeleteObject(color);
-    icon
+/// Builds a Win32 `HICON` directly from embedded PNG bytes via `CreateIconFromResourceEx`.
+unsafe fn hicon_from_png(png: &[u8], size: i32) -> Handle {
+    CreateIconFromResourceEx(
+        png.as_ptr(),
+        png.len() as u32,
+        1,
+        0x0003_0000,
+        size.max(16),
+        size.max(16),
+        0,
+    )
 }
 
 /// Creates a Win32 window `HICON` for Wisp (used by `WispNotch` and `WispSettings` window classes).
 pub(crate) unsafe fn make_window_icon(size: i32) -> Handle {
-    let size = size.max(16);
-    match cached_light_bgra(size as u32) {
-        Some(bgra) => hicon_from_bgra(&bgra, size),
-        None => null_mut(),
-    }
+    hicon_from_png(TRAY_LIGHT_PNG, size)
 }
 
 unsafe fn current_theme() -> (bool, i32) {
@@ -301,15 +288,7 @@ unsafe fn current_theme() -> (bool, i32) {
 
 /// Wisp tray icon: uses the notch+W icon on light taskbars and the vibrant W mark on dark ones.
 unsafe fn make_icon_for((light, size): (bool, i32)) -> Handle {
-    let bgra = if light {
-        cached_light_bgra(size as u32)
-    } else {
-        cached_dark_bgra(size as u32)
-    };
-    match bgra {
-        Some(bgra) => hicon_from_bgra(&bgra, size),
-        None => null_mut(),
-    }
+    hicon_from_png(if light { TRAY_LIGHT_PNG } else { TRAY_DARK_PNG }, size)
 }
 
 #[cfg(test)]

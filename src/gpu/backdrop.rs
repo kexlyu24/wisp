@@ -1,5 +1,5 @@
 //! GPU Dual Kawase backdrop blur + tint pipeline (`backdrop_blur.wgsl`).
-//! Replaces CPU `frost_into` with zero per-frame allocations and sub-millisecond GPU blur.
+//! Sub-millisecond Dual Kawase GPU blur with zero per-frame texture allocations.
 #![allow(dead_code)]
 
 use crate::gpu::GpuContext;

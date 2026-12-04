@@ -139,9 +139,10 @@ pub(crate) fn draw_notch_ui(
     let reveal = state.reveal() as f32;
     if reveal > 0.01 {
         let geom = state.island_geometry();
+        let origin_x = state.origin_x() as f32;
         let top_y = state.top_y_now() as f32;
         let panel_rect = Rect::from_min_size(
-            pos2(geom.main_x as f32, top_y),
+            pos2(origin_x + geom.main_x as f32, top_y),
             vec2(geom.main_w as f32, state.panel_h_now() as f32),
         );
         header::draw_header(ui, state, panel_rect, reveal, &mut actions);
@@ -203,11 +204,11 @@ pub mod theme {
     pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 
     pub fn font_regular(size: f32) -> FontId {
-        FontId::unique(size, FontFamily::Proportional)
+        FontId::new(size, FontFamily::Proportional)
     }
 
     pub fn font_medium(size: f32) -> FontId {
-        FontId::unique(size, FontFamily::Name("medium".into()))
+        FontId::new(size, FontFamily::Name("medium".into()))
     }
 
     pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {

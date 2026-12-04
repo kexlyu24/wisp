@@ -7,7 +7,6 @@ use std::ptr::null_mut;
 
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, Ui};
 
-use crate::gpu::backdrop::BackdropGpu;
 use crate::gpu::egui_pass::EguiPass;
 use crate::gpu::silhouette::{SilhouettePass, SilhouetteUniforms};
 use crate::gpu::surface::SurfaceHost;
@@ -1058,7 +1057,6 @@ pub(crate) struct SettingsWindowGpu {
     pub input: Win32InputBridge,
     surface: Option<SurfaceHost>,
     egui_pass: Option<EguiPass>,
-    backdrop: Option<BackdropGpu>,
     phys_w: u32,
     phys_h: u32,
 }
@@ -1073,7 +1071,6 @@ impl SettingsWindowGpu {
             input: Win32InputBridge::default(),
             surface: None,
             egui_pass: None,
-            backdrop: None,
             phys_w: 0,
             phys_h: 0,
         }
@@ -1116,13 +1113,11 @@ impl SettingsWindowGpu {
         }
 
         if self.surface.is_none() || self.phys_w != w_px || self.phys_h != h_px {
-            let surf = SurfaceHost::for_hwnd(gpu, self.hwnd, w_px, h_px)
-                .unwrap_or_else(|_| SurfaceHost::offscreen(gpu, w_px, h_px));
+            let surf = SurfaceHost::new_for_hwnd(gpu, self.hwnd, w_px, h_px)
+                .unwrap_or_else(|_| SurfaceHost::new_offscreen(gpu, w_px, h_px));
             let pass = EguiPass::new(gpu, w_px, h_px);
-            let bd = BackdropGpu::new(gpu, w_px, h_px);
             self.surface = Some(surf);
             self.egui_pass = Some(pass);
-            self.backdrop = Some(bd);
             self.phys_w = w_px;
             self.phys_h = h_px;
         }
@@ -1143,7 +1138,6 @@ impl SettingsWindowGpu {
         state.settings_open = false;
         self.surface = None;
         self.egui_pass = None;
-        self.backdrop = None;
         self.phys_w = 0;
         self.phys_h = 0;
     }
@@ -1160,11 +1154,8 @@ impl SettingsWindowGpu {
             return (SettingsActions::default(), false);
         }
         let moving = self.springs.advance(self.section, state, dt);
-        let (Some(surface), Some(egui_pass), Some(backdrop)) = (
-            self.surface.as_mut(),
-            self.egui_pass.as_mut(),
-            self.backdrop.as_mut(),
-        ) else {
+        let (Some(surface), Some(egui_pass)) = (self.surface.as_mut(), self.egui_pass.as_mut())
+        else {
             return (SettingsActions::default(), moving);
         };
 
@@ -1183,40 +1174,36 @@ impl SettingsWindowGpu {
 
         let section = &mut self.section;
         let springs = &mut self.springs;
-        let platform_output = egui_pass.render(gpu, &mut encoder, raw_input, scale, |ui| {
+        let platform_output = egui_pass.render(gpu, &mut encoder, raw_input, scale, |ui, _| {
             actions = draw_settings_ui(ui, section, state, springs);
         });
         self.input
             .apply_platform_output(self.hwnd, &platform_output);
 
         // Composite rounded 16 pt settings frame via SilhouettePass (island mode, 0 bubbles)
-        let uniforms = SilhouetteUniforms::from_logical(
-            SETTINGS_W as f32,
-            SETTINGS_H as f32,
-            scale,
-            0.0,
-            0.0,
-            SETTINGS_W as f32,
-            SETTINGS_H as f32,
-            16.0,
-            16.0,
-            1.0,
-            None,
-            None,
-            0.0,
-            [22.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0, 1.0],
-        );
+        let w_px = self.phys_w as f32;
+        let h_px = self.phys_h as f32;
+        let r_px = 16.0 * scale;
+        let uniforms = SilhouetteUniforms {
+            canvas_scale_mode: [w_px, h_px, scale, 1.0],
+            pill_rect: [0.0, 0.0, w_px, h_px],
+            pill_radii: [r_px, r_px, 0.0, 1.0],
+            bubble_l: [0.0; 4],
+            bubble_r: [0.0; 4],
+            bg_params: [0.0; 4],
+            bg_color_premul: SilhouetteUniforms::premul_from_srgb(22, 22, 24, 1.0),
+        };
 
-        let frame = match surface.acquire(gpu) {
-            Ok(f) => f,
-            Err(_) => return (actions, moving),
+        let frame = match surface.begin_frame(gpu) {
+            Ok(Some(f)) => f,
+            _ => return (actions, moving),
         };
         silhouette.render(
             gpu,
             &mut encoder,
             frame.view(),
-            backdrop.blurred_view(),
             egui_pass.scene_view(),
+            silhouette.dummy_view(),
             &uniforms,
         );
         gpu.queue.submit(Some(encoder.finish()));

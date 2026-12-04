@@ -235,9 +235,10 @@ mod tests {
         state.panel_h = state.page_h(TAB_TODO);
 
         let geom = state.island_geometry();
+        let origin_x = state.origin_x() as f32;
         let top_y = state.top_y_now() as f32;
         let input_click = pos2(
-            geom.main_x as f32 + PAD as f32 + 40.0,
+            origin_x + geom.main_x as f32 + PAD as f32 + 40.0,
             top_y + HEADER_H as f32 + 24.0,
         );
 
