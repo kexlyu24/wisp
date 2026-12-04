@@ -193,6 +193,20 @@ pub(crate) fn parse_shelf(src: &str) -> Vec<ShelfItem> {
     out
 }
 
+pub(crate) fn load_shelf_items() -> Vec<ShelfItem> {
+    let Some(path) = tasks::data_path("shelf.txt") else {
+        return Vec::new();
+    };
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_shelf(&src)
+}
+
+pub(crate) fn save_shelf_items(items: &[ShelfItem]) {
+    tasks::write_data_async("shelf.txt", serialize_shelf(items));
+}
+
 // ── Damped spring integrators (2 ms fixed substeps) ──────────────────────────────────────────────
 pub(crate) fn spring(
     pos: &mut f64,
@@ -976,6 +990,60 @@ pub(crate) fn decode_crop_custom_bg(
     })
 }
 
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+pub(crate) struct SystemTime {
+    pub year: u16,
+    pub month: u16,
+    pub weekday: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+    pub millisecond: u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(time: *mut SystemTime);
+}
+
+pub(crate) fn local_now() -> SystemTime {
+    let mut t = SystemTime::default();
+    unsafe {
+        GetLocalTime(&mut t);
+    }
+    t
+}
+
+pub(crate) fn format_clock_str(clock_24h: bool) -> String {
+    let t = local_now();
+    if clock_24h {
+        format!("{:02}:{:02}", t.hour, t.minute)
+    } else {
+        let h12 = match t.hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        let suffix = if t.hour >= 12 { "PM" } else { "AM" };
+        format!("{h12}:{:02} {suffix}", t.minute)
+    }
+}
+
+pub(crate) fn format_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).ceil() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{m:02}:{s:02}")
+}
+
+pub(crate) fn format_media_time(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{m}:{s:02}")
+}
+
 /// Core pure application state for the `egui + wgpu` UI.
 pub(crate) struct AppState {
     pub settings: settings::Settings,
@@ -1030,7 +1098,7 @@ pub(crate) struct AppState {
     pub island_hover_suppress_until: Option<Instant>,
 
     // Media & lyrics
-    pub media: media::Snapshot,
+    pub media: media::Media,
     pub lyrics: lyrics::Status,
     pub lyrics_on: bool,
     pub lyrics_t: f64,
@@ -1052,7 +1120,7 @@ pub(crate) struct AppState {
     // Domain models
     pub pomo: tasks::Pomodoro,
     pub calendar: tasks::CalendarState,
-    pub todos: Vec<tasks::TodoItem>,
+    pub todos: Vec<tasks::Todo>,
     pub shelf_items: Vec<ShelfItem>,
     pub active_folder: Option<usize>,
     pub shelf_drag_over: bool,
@@ -1071,7 +1139,7 @@ pub(crate) struct AppState {
     pub cal_input: String,
     pub cal_time: Option<u32>,
     pub cal_editing_id: Option<u64>,
-    pub cal_end: Option<u32>,
+    pub cal_end: String,
     pub quick_search: String,
     pub quick_name_input: String,
     pub quick_cmd_input: String,
@@ -1111,8 +1179,29 @@ impl AppState {
         } else {
             0.0
         };
+        let now = local_now();
         let mut pomo = tasks::Pomodoro::new();
         pomo.set_minutes(loaded_settings.pomo_minutes);
+        let schedules = if smoke {
+            Vec::new()
+        } else {
+            tasks::load_schedules()
+        };
+        let todos = if smoke {
+            Vec::new()
+        } else {
+            tasks::load_todos()
+        };
+        let quick_items = if smoke {
+            tasks::default_quick_items()
+        } else {
+            tasks::load_quick_items()
+        };
+        let shelf_items = if smoke {
+            Vec::new()
+        } else {
+            load_shelf_items()
+        };
         Self {
             settings: loaded_settings,
             scale: scale.max(0.5),
@@ -1160,7 +1249,7 @@ impl AppState {
             bubble_hovered: 0,
             island_top_bridge_hold: false,
             island_hover_suppress_until: None,
-            media: media::Snapshot::default(),
+            media: media::Media::default(),
             lyrics: lyrics::Status::NotFound,
             lyrics_on: false,
             lyrics_t: 0.0,
@@ -1179,25 +1268,30 @@ impl AppState {
             vol_level: -1.0,
             vol_muted: false,
             pomo,
-            calendar: tasks::CalendarState::today(),
-            todos: Vec::new(),
-            shelf_items: Vec::new(),
+            calendar: tasks::CalendarState::new(
+                now.year as i32,
+                now.month as u32,
+                now.day as u32,
+                schedules,
+            ),
+            todos,
+            shelf_items,
             active_folder: None,
             shelf_drag_over: false,
-            quick_items: tasks::default_quick_items(),
+            quick_items,
             quick_add_mode: false,
             quick_add_t: 0.0,
             quick_add_tv: 0.0,
             notif_history: Vec::new(),
             notif_unread: false,
-            updater: updater::Updater::new(env!("CARGO_PKG_VERSION")),
+            updater: updater::Updater::new(!smoke),
             autostart: false,
             todo_input: String::new(),
             cal_editing: false,
             cal_input: String::new(),
-            cal_time: None,
+            cal_time: Some(9 * 60),
             cal_editing_id: None,
-            cal_end: None,
+            cal_end: String::new(),
             quick_search: String::new(),
             quick_name_input: String::new(),
             quick_cmd_input: String::new(),
@@ -1542,9 +1636,17 @@ impl AppState {
             dt,
         );
 
-        let has_bubble = slots.right != BubbleKind::None || slots.left != BubbleKind::None;
+        let bubble_count = usize::from(slots.left != BubbleKind::None)
+            + usize::from(slots.right != BubbleKind::None);
+        let notif_bubble = slots.left == BubbleKind::Notif || slots.right == BubbleKind::Notif;
         let clyric_active = self.collapsed_lyrics_active();
-        let lyric_cap = island::effective_lyric_cap(self.is_island(), has_bubble, MAX_LYRIC_W);
+        let lyric_cap = island::effective_lyric_cap(
+            self.is_island(),
+            bubble_count,
+            notif_bubble,
+            NOTIF_W,
+            MAX_LYRIC_W,
+        );
         let lw_goal = if clyric_active {
             self.lyric_w_target.min(lyric_cap)
         } else {

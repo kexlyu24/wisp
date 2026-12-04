@@ -1,5 +1,89 @@
-//! Apple dark-mode `egui` design tokens and custom vector widgets matching Wisp's visual language.
+//! Apple dark-mode `egui` design tokens, custom vector widgets, and Wisp notch/panel views.
 #![allow(dead_code)]
+
+pub mod header;
+pub mod music;
+pub mod notch;
+pub mod notif;
+pub mod pomo;
+
+use egui::{pos2, vec2, Rect, Ui};
+
+use crate::gpu::egui_pass::TextureRegistry;
+use crate::state::{
+    AppState, HEADER_H, TAB_CAL, TAB_MUSIC, TAB_NOTIF, TAB_POMO, TAB_QUICK, TAB_SHELF, TAB_TODO,
+};
+
+/// Side-effect intents returned by `egui` views to the Win32 host loop so UI rendering
+/// stays pure and headless-testable without invoking Win32 APIs inside `egui` closures.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct UiActions {
+    pub open_settings: bool,
+    pub start_shelf_drag: Option<Vec<String>>,
+    pub open_quick_browse: bool,
+    pub open_notice_aumid: Option<String>,
+    pub launch_quick_cmd: Option<String>,
+    pub media_play_pause: bool,
+    pub media_prev: bool,
+    pub media_next: bool,
+    pub media_seek_secs: Option<i64>,
+    pub retry_lyrics: bool,
+    pub set_volume: Option<f32>,
+    pub toggle_mute: bool,
+    pub request_focus_hwnd: Option<bool>,
+    pub request_layout_region: bool,
+    pub settings_changed: bool,
+    pub todos_changed: bool,
+    pub calendar_changed: bool,
+    pub shelf_changed: bool,
+    pub quick_changed: bool,
+}
+
+/// Top-level `egui` frame entry point for the fixed `CANVAS_W × CANVAS_H` notch canvas.
+pub(crate) fn draw_notch_ui(
+    ui: &mut Ui,
+    state: &mut AppState,
+    textures: &TextureRegistry,
+) -> UiActions {
+    let mut actions = UiActions::default();
+
+    // 1. Collapsed Notch / Floating Island + side bubbles + notification toast + Minimal sliver.
+    if state.progress < 0.99 {
+        notch::draw_collapsed(ui, state, textures, &mut actions);
+    }
+
+    // 2. Expanded panel header & active tab content.
+    let reveal = state.reveal() as f32;
+    if reveal > 0.01 {
+        let geom = state.island_geometry();
+        let top_y = state.top_y_now() as f32;
+        let panel_rect = Rect::from_min_size(
+            pos2(geom.main_x as f32, top_y),
+            vec2(geom.main_w as f32, state.panel_h_now() as f32),
+        );
+        header::draw_header(ui, state, panel_rect, reveal, &mut actions);
+
+        let content_rect = Rect::from_min_max(
+            pos2(panel_rect.left(), panel_rect.top() + HEADER_H as f32),
+            panel_rect.max,
+        );
+        match state.active_tab {
+            TAB_MUSIC => {
+                music::draw_music_tab(ui, state, content_rect, reveal, textures, &mut actions)
+            }
+            TAB_POMO => pomo::draw_pomo_tab(ui, state, content_rect, reveal, &mut actions),
+            TAB_NOTIF => {
+                notif::draw_notif_tab(ui, state, content_rect, reveal, textures, &mut actions)
+            }
+            TAB_CAL | TAB_TODO | TAB_SHELF | TAB_QUICK => {
+                // Wired in Task 7.
+            }
+            _ => {}
+        }
+    }
+
+    actions
+}
 
 pub mod theme {
     use egui::{Color32, Context, FontFamily, FontId, Margin, Stroke, Visuals};
