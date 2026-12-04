@@ -771,13 +771,10 @@ impl AppHost {
                 if side * side == art.len() && side > 0 {
                     let key = hash_pixels(art);
                     let rgba = argb_to_rgba_bytes(art);
-                    self.egui_pass.textures.set_artwork(
-                        self.egui_pass.ctx(),
-                        key,
-                        side,
-                        side,
-                        &rgba,
-                    );
+                    let ctx = self.egui_pass.ctx().clone();
+                    self.egui_pass
+                        .textures
+                        .set_artwork(&ctx, key, side, side, &rgba);
                     self.state.album_tint = dominant_tint(art);
                 }
             } else if track_changed {
@@ -847,13 +844,10 @@ impl AppHost {
                 if side * side == icon.len() && side > 0 {
                     let key = format!("{}#{}", n.aumid, n.arrival);
                     let rgba = argb_to_rgba_bytes(icon);
-                    self.egui_pass.textures.set_notice_icon(
-                        self.egui_pass.ctx(),
-                        &key,
-                        side,
-                        side,
-                        &rgba,
-                    );
+                    let ctx = self.egui_pass.ctx().clone();
+                    self.egui_pass
+                        .textures
+                        .set_notice_icon(&ctx, &key, side, side, &rgba);
                 }
             }
             self.state.notif_history.insert(0, n.clone());
