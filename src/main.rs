@@ -1253,13 +1253,16 @@ struct State {
     bg_custom_worker: Option<CustomBgWorker>,
     bg_custom_gen: u64,
     /// Frosted glass: the blurred, tinted capture `(bw, bh, pixels)` of what is behind the panel
-    /// (opaque), updated on a persistent worker thread reusing one capture DIB so frames never stall.
+    /// (opaque), captured via Windows Magnification API excluding Wisp's own window so frames never
+    /// ghost or stall the UI thread.
     backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
     backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_worker: Option<BackdropWorker>,
-    backdrop_last_h: usize,
+    backdrop_has_frame: bool,
+    backdrop_params_dirty: bool,
     backdrop_at: Option<std::time::Instant>,
+    backdrop_active_until: Option<std::time::Instant>,
     autostart: bool,
     switch_t: [f64; 7],
     switch_v: [f64; 7],
@@ -1689,8 +1692,10 @@ impl State {
             backdrop_busy,
             backdrop_ready,
             backdrop_worker,
-            backdrop_last_h: 0,
+            backdrop_has_frame: false,
+            backdrop_params_dirty: false,
             backdrop_at: None,
+            backdrop_active_until: None,
         }
     }
     fn px(&self, n: f64) -> i32 {
@@ -4969,47 +4974,76 @@ impl State {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
-    /// Frosted glass: while the panel shows with a see-through style, capture what is behind it a
-    /// few times a second on a persistent worker thread (reusing one capture DIB) and blur it.
-    /// Wisp's own window is not in the capture: a screen BitBlt without CAPTUREBLT skips layered windows.
-    unsafe fn update_backdrop(&mut self) {
+    /// Frosted glass: while the panel shows with a blurred translucent style (`blur > 0`, `opacity < 100`),
+    /// captures what is behind the notch via the Windows Magnification API (`MagSetWindowFilterList`
+    /// excluding Wisp's own `hwnd`, preventing self-capture ghosting while keeping screenshots working),
+    /// adapts refresh rate (~30 FPS while pixels behind the notch are changing, relaxing to 4 Hz once
+    /// static for 600 ms), pauses captures during resize springs so expand/collapse never stalls, and
+    /// reuses the last shot on Blur/Opacity/Style/Aura tweaks. When `blur == 0` (or capture is
+    /// unavailable), `paint()` uses native premultiplied per-pixel alpha instead.
+    unsafe fn update_backdrop(
+        &mut self,
+        hwnd: Hwnd,
+        resizing: bool,
+        in_motion: bool,
+        active: bool,
+    ) {
         let style = self.settings.bg_style;
-        let wanted = !self.smoke
+        let wanted = !hwnd.is_null()
             && self.fullscreen_mode == FullscreenMode::None
             && self.progress > 0.001
-            && style <= 2
-            && self.settings.bg_opacity < 100;
+            && needs_backdrop_capture(
+                self.smoke,
+                style,
+                self.settings.bg_opacity,
+                self.settings.bg_blur,
+            );
         use std::sync::atomic::Ordering;
         if !wanted {
-            if self.backdrop_last_h != 0 || self.backdrop_at.is_some() {
+            if self.backdrop_has_frame
+                || self.backdrop_at.is_some()
+                || self.backdrop_active_until.is_some()
+                || self.backdrop_params_dirty
+            {
                 if let Ok(mut b) = self.backdrop.lock() {
                     *b = None;
                 }
-                self.backdrop_last_h = 0;
+                self.backdrop_ready.store(false, Ordering::Release);
+                self.backdrop_has_frame = false;
+                self.backdrop_params_dirty = false;
                 self.backdrop_at = None;
+                self.backdrop_active_until = None;
             }
             return;
         }
         let Some(worker) = &self.backdrop_worker else {
             return;
         };
-        let dib_h = (DIB_H * self.scale).ceil() as usize;
-        let active_h = ((self.panel_h.max(self.page_h(self.active_tab)) * self.scale).ceil()
-            as usize)
-            .clamp(16, dib_h);
-        // Round up to a multiple of 4 for exact quarter-size downsampling, capped at `dib_h`.
-        let h = ((active_h + 3) & !3).min(dib_h);
-        let grew = h > self.backdrop_last_h;
-        let recent = !grew
-            && self
-                .backdrop_at
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
-        if recent || self.backdrop_busy.swap(true, Ordering::AcqRel) {
+        let now = std::time::Instant::now();
+        let elapsed_ms = self
+            .backdrop_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let Some(capture_screen) = backdrop_capture_action(
+            self.backdrop_has_frame,
+            self.backdrop_params_dirty,
+            resizing,
+            in_motion,
+            active,
+            elapsed_ms,
+        ) else {
+            return;
+        };
+        if self.backdrop_busy.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.backdrop_at = Some(std::time::Instant::now());
-        self.backdrop_last_h = h;
+        let force_output = !self.backdrop_has_frame;
+        let wake_on_ready = !active || self.backdrop_params_dirty || force_output;
+        if capture_screen {
+            self.backdrop_at = Some(now);
+        }
+        self.backdrop_params_dirty = false;
         let w = self.stride;
+        let h = ((DIB_H * self.scale).ceil() as usize).max(16);
         let x0 = (GetSystemMetrics(0) - w as i32) / 2;
         let tint = self
             .renderer
@@ -5021,12 +5055,16 @@ impl State {
         if worker
             .tx
             .send(BackdropJob {
+                exclude_hwnd: hwnd as usize,
                 x0,
                 w,
                 h,
                 blur,
                 color,
                 alpha,
+                capture_screen,
+                force_output,
+                wake_on_ready,
             })
             .is_err()
         {
@@ -5085,9 +5123,9 @@ impl State {
             self.bg_custom_pixels = Some((w, h, dimmed));
         }
     }
-    /// Settings that take effect outside the drawing code: motion and animations.
+    /// Settings that take effect outside the drawing code: motion and backdrop parameters.
     fn apply_settings(&mut self) {
-        self.backdrop_at = None;
+        self.backdrop_params_dirty = true;
         self.reduced_motion =
             self.settings.follow_windows_animations && unsafe { reduced_motion() };
         self.pomo.set_minutes(self.settings.pomo_minutes);
@@ -6274,13 +6312,478 @@ fn style_rgb(style: u32, tint: u32) -> (u32, u32, u32) {
         _ => (0, 0, 0),
     }
 }
+const BACKDROP_ACTIVE_MS: u64 = 28;
+const BACKDROP_MOTION_MS: u64 = 66;
+const BACKDROP_IDLE_MS: u64 = 250;
+const BACKDROP_ACTIVE_HOLD_MS: u64 = 600;
+const MW_FILTERMODE_EXCLUDE: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MagImageHeader {
+    width: u32,
+    height: u32,
+    #[allow(dead_code)]
+    format: Guid,
+    stride: u32,
+    offset: u32,
+    cb_size: usize,
+}
+
+type MagImageScalingCallback = Option<
+    unsafe extern "system" fn(
+        hwnd: Hwnd,
+        srcdata: *mut c_void,
+        srcheader: MagImageHeader,
+        destdata: *mut c_void,
+        destheader: MagImageHeader,
+        unclipped: Rect,
+        clipped: Rect,
+        dirty: Handle,
+    ) -> i32,
+>;
+
+struct MagApi {
+    init: unsafe extern "system" fn() -> i32,
+    uninit: unsafe extern "system" fn() -> i32,
+    set_source: unsafe extern "system" fn(Hwnd, Rect) -> i32,
+    set_filter_list: unsafe extern "system" fn(Hwnd, u32, i32, *mut Hwnd) -> i32,
+    set_scaling_callback: unsafe extern "system" fn(Hwnd, MagImageScalingCallback) -> i32,
+}
+
+impl MagApi {
+    unsafe fn load() -> Option<Self> {
+        let module = LoadLibraryW(wide("Magnification.dll").as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let load = |name: &[u8]| -> Option<*mut c_void> {
+            let addr = GetProcAddress(module, name.as_ptr());
+            if addr.is_null() {
+                None
+            } else {
+                Some(addr)
+            }
+        };
+        Some(Self {
+            init: std::mem::transmute(load(b"MagInitialize\0")?),
+            uninit: std::mem::transmute(load(b"MagUninitialize\0")?),
+            set_source: std::mem::transmute(load(b"MagSetWindowSource\0")?),
+            set_filter_list: std::mem::transmute(load(b"MagSetWindowFilterList\0")?),
+            set_scaling_callback: std::mem::transmute(load(b"MagSetImageScalingCallback\0")?),
+        })
+    }
+}
+
+/// Copies top-down 32-bit BGRA rows from a Magnification API callback buffer into `dst` (`dst_w × dst_h`),
+/// honoring `stride` and `offset` while clamping edges if the captured region is clipped smaller.
+fn copy_mag_frame(
+    dst: &mut Vec<u32>,
+    dst_w: usize,
+    dst_h: usize,
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    offset: usize,
+) -> bool {
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+        return false;
+    }
+    let copy_w = src_w.min(dst_w);
+    let copy_h = src_h.min(dst_h);
+    let row_bytes = copy_w.saturating_mul(4);
+    if stride < row_bytes {
+        return false;
+    }
+    let needed = offset
+        .saturating_add((copy_h - 1).saturating_mul(stride))
+        .saturating_add(row_bytes);
+    if needed > src.len() {
+        return false;
+    }
+    dst.resize(dst_w * dst_h, 0xff00_0000);
+    for y in 0..copy_h {
+        let row_off = offset + y * stride;
+        let row_src = &src[row_off..row_off + row_bytes];
+        let row_dst = &mut dst[y * dst_w..y * dst_w + dst_w];
+        for (x, chunk) in row_src.chunks_exact(4).enumerate() {
+            row_dst[x] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0xff]);
+        }
+        if copy_w < dst_w {
+            let edge = row_dst[copy_w - 1];
+            row_dst[copy_w..].fill(edge);
+        }
+    }
+    if copy_h < dst_h {
+        let (filled, rest) = dst.split_at_mut(copy_h * dst_w);
+        let last_row = &filled[(copy_h - 1) * dst_w..copy_h * dst_w];
+        for y in 0..(dst_h - copy_h) {
+            rest[y * dst_w..(y + 1) * dst_w].copy_from_slice(last_row);
+        }
+    }
+    true
+}
+
+struct MagCaptureCtx {
+    out: Vec<u32>,
+    w: usize,
+    h: usize,
+    got_frame: bool,
+}
+
+thread_local! {
+    static MAG_CAPTURE_CTX: std::cell::Cell<*mut MagCaptureCtx> = const { std::cell::Cell::new(null_mut()) };
+}
+
+struct MagCtxGuard;
+impl Drop for MagCtxGuard {
+    fn drop(&mut self) {
+        MAG_CAPTURE_CTX.with(|c| c.set(null_mut()));
+    }
+}
+
+unsafe extern "system" fn mag_scaling_callback(
+    _hwnd: Hwnd,
+    srcdata: *mut c_void,
+    srcheader: MagImageHeader,
+    _destdata: *mut c_void,
+    _destheader: MagImageHeader,
+    _unclipped: Rect,
+    _clipped: Rect,
+    _dirty: Handle,
+) -> i32 {
+    let ptr = MAG_CAPTURE_CTX.with(|c| c.get());
+    if ptr.is_null() || srcdata.is_null() {
+        return 0;
+    }
+    let ctx = &mut *ptr;
+    let src_w = srcheader.width as usize;
+    let src_h = srcheader.height as usize;
+    let stride = srcheader.stride as usize;
+    let offset = srcheader.offset as usize;
+    let min_len = if src_h == 0 {
+        0
+    } else {
+        offset
+            .saturating_add((src_h - 1).saturating_mul(stride))
+            .saturating_add(src_w.saturating_mul(4))
+    };
+    let buf_len = if srcheader.cb_size != 0 {
+        srcheader.cb_size
+    } else {
+        min_len
+    };
+    if buf_len < min_len || buf_len == 0 {
+        return 0;
+    }
+    let src = std::slice::from_raw_parts(srcdata as *const u8, buf_len);
+    if copy_mag_frame(
+        &mut ctx.out,
+        ctx.w,
+        ctx.h,
+        src,
+        src_w,
+        src_h,
+        stride,
+        offset,
+    ) {
+        ctx.got_frame = true;
+        1
+    } else {
+        0
+    }
+}
+
+/// Captures desktop pixels behind Wisp using the Windows Magnification API (`Magnification.dll`)
+/// with `MagSetWindowFilterList(MW_FILTERMODE_EXCLUDE)` so Wisp's layered notch window is omitted
+/// from the capture (preventing self-capture ghosting while keeping screenshots working).
+struct MagnifierGrabber {
+    api: Option<MagApi>,
+    initialized: bool,
+    failed: bool,
+    host_hwnd: Hwnd,
+    mag_hwnd: Hwnd,
+    w: i32,
+    h: i32,
+    excluded: Hwnd,
+    ctx: MagCaptureCtx,
+}
+
+impl MagnifierGrabber {
+    fn new() -> Self {
+        Self {
+            api: None,
+            initialized: false,
+            failed: false,
+            host_hwnd: null_mut(),
+            mag_hwnd: null_mut(),
+            w: 0,
+            h: 0,
+            excluded: null_mut(),
+            ctx: MagCaptureCtx {
+                out: Vec::new(),
+                w: 0,
+                h: 0,
+                got_frame: false,
+            },
+        }
+    }
+    unsafe fn ensure_init(&mut self, w: i32, h: i32) -> bool {
+        if self.failed {
+            return false;
+        }
+        if !self.mag_hwnd.is_null() {
+            if self.w != w || self.h != h {
+                SetWindowPos(
+                    self.host_hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+                );
+                SetWindowPos(
+                    self.mag_hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+                );
+                self.w = w;
+                self.h = h;
+            }
+            return true;
+        }
+        let Some(api) = MagApi::load() else {
+            self.failed = true;
+            diagnostics::info(
+                "backdrop",
+                "Magnification.dll unavailable; using native translucent backdrop",
+            );
+            return false;
+        };
+        if (api.init)() == 0 {
+            self.failed = true;
+            diagnostics::info(
+                "backdrop",
+                "MagInitialize failed; using native translucent backdrop",
+            );
+            return false;
+        }
+        self.initialized = true;
+        let instance = GetModuleHandleW(std::ptr::null());
+        let host_hwnd = CreateWindowExW(
+            0x0800_0000 | 0x80000 | 0x80 | WS_EX_TRANSPARENT,
+            wide("STATIC").as_ptr(),
+            wide("WispMagHost").as_ptr(),
+            0x8000_0000,
+            0,
+            0,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if host_hwnd.is_null() {
+            self.api = Some(api);
+            self.fail_and_cleanup("Magnifier host window creation failed");
+            return false;
+        }
+        ShowWindow(host_hwnd, 0);
+        let mag_hwnd = CreateWindowExW(
+            0,
+            wide("Magnifier").as_ptr(),
+            wide("WispMag").as_ptr(),
+            0x4000_0000 | 0x1000_0000,
+            0,
+            0,
+            w,
+            h,
+            host_hwnd,
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if mag_hwnd.is_null() {
+            self.host_hwnd = host_hwnd;
+            self.api = Some(api);
+            self.fail_and_cleanup("WC_MAGNIFIER creation failed");
+            return false;
+        }
+        if (api.set_scaling_callback)(mag_hwnd, Some(mag_scaling_callback)) == 0 {
+            self.host_hwnd = host_hwnd;
+            self.mag_hwnd = mag_hwnd;
+            self.api = Some(api);
+            self.fail_and_cleanup("MagSetImageScalingCallback failed");
+            return false;
+        }
+        self.api = Some(api);
+        self.host_hwnd = host_hwnd;
+        self.mag_hwnd = mag_hwnd;
+        self.w = w;
+        self.h = h;
+        true
+    }
+    unsafe fn fail_and_cleanup(&mut self, reason: &str) {
+        self.failed = true;
+        diagnostics::info(
+            "backdrop",
+            &format!("{reason}; using native translucent backdrop"),
+        );
+        self.cleanup();
+    }
+    unsafe fn cleanup(&mut self) {
+        if !self.mag_hwnd.is_null() {
+            DestroyWindow(self.mag_hwnd);
+            self.mag_hwnd = null_mut();
+        }
+        if !self.host_hwnd.is_null() {
+            DestroyWindow(self.host_hwnd);
+            self.host_hwnd = null_mut();
+        }
+        if self.initialized {
+            if let Some(api) = &self.api {
+                (api.uninit)();
+            }
+            self.initialized = false;
+        }
+        self.excluded = null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+    unsafe fn grab(&mut self, area: Rect, exclude_hwnd: Hwnd) -> Option<&[u32]> {
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        if w <= 0 || h <= 0 || exclude_hwnd.is_null() {
+            return None;
+        }
+        if !self.ensure_init(w, h) {
+            return None;
+        }
+        let api = self.api.as_ref()?;
+        if self.excluded != exclude_hwnd {
+            let mut list = [exclude_hwnd];
+            if (api.set_filter_list)(self.mag_hwnd, MW_FILTERMODE_EXCLUDE, 1, list.as_mut_ptr())
+                == 0
+            {
+                self.fail_and_cleanup("MagSetWindowFilterList failed");
+                return None;
+            }
+            self.excluded = exclude_hwnd;
+        }
+        self.ctx.w = w as usize;
+        self.ctx.h = h as usize;
+        self.ctx.got_frame = false;
+        let ctx_ptr = &mut self.ctx as *mut MagCaptureCtx;
+        MAG_CAPTURE_CTX.with(|c| c.set(ctx_ptr));
+        let _guard = MagCtxGuard;
+        let ok = (api.set_source)(self.mag_hwnd, area) != 0;
+        drop(_guard);
+        if ok && self.ctx.got_frame && self.ctx.out.len() == (w * h) as usize {
+            Some(&self.ctx.out)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for MagnifierGrabber {
+    fn drop(&mut self) {
+        unsafe {
+            self.cleanup();
+        }
+    }
+}
+
+/// True when settings request software frosted-glass screen capture (`Frost`/`Aura`/`Slate` with
+/// opacity < 100% and non-zero blur). `Blur = 0` uses native DWM per-pixel alpha translucency.
+fn needs_backdrop_capture(smoke: bool, bg_style: u32, bg_opacity: u32, bg_blur: u32) -> bool {
+    !smoke && bg_style <= 2 && bg_opacity < 100 && bg_blur > 0
+}
+
+/// Premultiplied BGRA pixel for native DWM translucency (`Frost`/`Aura`/`Slate` at opacity < 100%
+/// with `Blur = 0`, or while frosted capture is unavailable/warming up). Closed notch (`progress = 0`)
+/// stays opaque pure black (`0xff00_0000`) and smoothly fades in both style tint and translucency.
+fn translucent_bg_pixel(bg_rgb: (u32, u32, u32), opacity: u32, progress: f64) -> u32 {
+    let k = (progress.clamp(0., 1.) * 256.) as u32;
+    let target_a = opacity.clamp(50, 100) * 255 / 100;
+    let a = if k >= 256 {
+        target_a
+    } else {
+        255 - (((255 - target_a) * k) >> 8)
+    };
+    let r_straight = if k >= 256 {
+        bg_rgb.0
+    } else {
+        (bg_rgb.0 * k) >> 8
+    };
+    let g_straight = if k >= 256 {
+        bg_rgb.1
+    } else {
+        (bg_rgb.1 * k) >> 8
+    };
+    let b_straight = if k >= 256 {
+        bg_rgb.2
+    } else {
+        (bg_rgb.2 * k) >> 8
+    };
+    let r = (r_straight * a + 127) / 255;
+    let g = (g_straight * a + 127) / 255;
+    let b = (b_straight * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Decides what `BackdropWorker` should do on this tick:
+/// - `Some(true)`: capture a fresh screen frame + run `frost_into()`
+/// - `Some(false)`: reuse the cached screen capture and only re-run `frost_into()` (zero capture call)
+/// - `None`: skip this tick (don't contend with DWM during resize springs or between refresh ticks)
+fn backdrop_capture_action(
+    has_frame: bool,
+    params_dirty: bool,
+    resizing: bool,
+    in_motion: bool,
+    active: bool,
+    elapsed_ms: Option<u64>,
+) -> Option<bool> {
+    if !has_frame {
+        if params_dirty || elapsed_ms.map_or(true, |ms| ms >= BACKDROP_IDLE_MS) {
+            return Some(true);
+        }
+        return None;
+    }
+    let interval = if active {
+        BACKDROP_ACTIVE_MS
+    } else if in_motion {
+        BACKDROP_MOTION_MS
+    } else {
+        BACKDROP_IDLE_MS
+    };
+    let stale = elapsed_ms.map_or(true, |ms| ms >= interval);
+    if params_dirty {
+        return Some(stale && !resizing);
+    }
+    if resizing || !stale {
+        return None;
+    }
+    Some(true)
+}
+
 struct BackdropJob {
+    exclude_hwnd: usize,
     x0: i32,
     w: usize,
     h: usize,
     blur: u32,
     color: (u32, u32, u32),
     alpha: u32,
+    capture_screen: bool,
+    force_output: bool,
+    wake_on_ready: bool,
 }
 struct BackdropWorker {
     tx: std::sync::mpsc::Sender<BackdropJob>,
@@ -6296,25 +6799,91 @@ impl BackdropWorker {
         std::thread::Builder::new()
             .name("wisp-backdrop".into())
             .spawn(move || unsafe {
-                let mut grabber = ScreenGrabber::new();
+                let mut grabber = MagnifierGrabber::new();
+                let mut last_shot: Vec<u32> = Vec::new();
+                let mut last_dims: (usize, usize) = (0, 0);
+                let mut last_frost_key: Option<(usize, usize, u32, (u32, u32, u32), u32)> = None;
+                let mut scratch_glass: Vec<u32> = Vec::new();
+                let mut scratch_small: Vec<[f32; 3]> = Vec::new();
+                let mut scratch_line: Vec<[f32; 3]> = Vec::new();
+                let mut scratch_x_lut: Vec<(usize, usize, f32)> = Vec::new();
+                let mut logged_no_frame = false;
                 while let Ok(mut job) = rx.recv() {
+                    let mut need_capture = job.capture_screen;
+                    let mut force_output = job.force_output;
+                    let mut wake_on_ready = job.wake_on_ready;
                     while let Ok(newer) = rx.try_recv() {
+                        need_capture |= newer.capture_screen;
+                        force_output |= newer.force_output;
+                        wake_on_ready |= newer.wake_on_ready;
                         job = newer;
                     }
-                    let area = Rect {
-                        left: job.x0,
-                        top: 0,
-                        right: job.x0 + job.w as i32,
-                        bottom: job.h as i32,
-                    };
-                    if let Some(shot) = grabber.grab(area) {
-                        if shot.len() == job.w * job.h {
-                            let glass = frost(shot, job.w, job.h, job.blur, job.color, job.alpha);
-                            if let Ok(mut b) = out.lock() {
-                                *b = Some((job.w, job.h, glass));
+                    let dims = (job.w, job.h);
+                    let mut shot_changed = false;
+                    if need_capture || last_dims != dims || last_shot.len() != job.w * job.h {
+                        let area = Rect {
+                            left: job.x0,
+                            top: 0,
+                            right: job.x0 + job.w as i32,
+                            bottom: job.h as i32,
+                        };
+                        if let Some(shot) = grabber.grab(area, job.exclude_hwnd as Hwnd) {
+                            if shot.len() == job.w * job.h {
+                                if last_dims != dims || last_shot.as_slice() != shot {
+                                    last_shot.clear();
+                                    last_shot.extend_from_slice(shot);
+                                    last_dims = dims;
+                                    shot_changed = true;
+                                }
                             }
+                        } else if !grabber.failed && !logged_no_frame {
+                            logged_no_frame = true;
+                            diagnostics::info(
+                                "backdrop",
+                                "Magnifier capture returned no frame; using native translucent backdrop",
+                            );
+                        }
+                    }
+                    let frost_key = (job.w, job.h, job.blur, job.color, job.alpha);
+                    if last_dims == dims
+                        && last_shot.len() == job.w * job.h
+                        && (force_output || shot_changed || last_frost_key != Some(frost_key))
+                    {
+                        frost_into(
+                            &last_shot,
+                            job.w,
+                            job.h,
+                            job.blur,
+                            job.color,
+                            job.alpha,
+                            &mut scratch_glass,
+                            &mut scratch_small,
+                            &mut scratch_line,
+                            &mut scratch_x_lut,
+                        );
+                        last_frost_key = Some(frost_key);
+                        let mut changed = false;
+                        if let Ok(mut b) = out.lock() {
+                            match b.as_mut() {
+                                Some((bw, bh, prev)) => {
+                                    if *bw != job.w || *bh != job.h || *prev != scratch_glass {
+                                        *bw = job.w;
+                                        *bh = job.h;
+                                        std::mem::swap(prev, &mut scratch_glass);
+                                        changed = true;
+                                    }
+                                }
+                                None => {
+                                    *b = Some((job.w, job.h, std::mem::take(&mut scratch_glass)));
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
                             ready.store(true, std::sync::atomic::Ordering::Release);
-                            wake.signal();
+                            if wake_on_ready {
+                                wake.signal();
+                            }
                         }
                     }
                     busy.store(false, std::sync::atomic::Ordering::Release);
@@ -6324,36 +6893,44 @@ impl BackdropWorker {
         Self { tx }
     }
 }
-/// Frosted glass from a screen capture `src` (w×h): blurred by `blur` px, on a quarter-size copy
-/// that looks the same at ~1/16 the cost, with the style colour laid over at `alpha` (0..=255).
-/// Returns opaque pixels.
-fn frost(
+/// Frosted glass from a screen capture `src` (w×h) written into caller-owned scratch buffers:
+/// blurred by `blur` px on a quarter-size copy (~1/16 the cost), with `tint` overlaid at `alpha`
+/// (0..=255). Reuses all buffers across frames so 30 FPS refreshes allocate zero heap memory.
+#[allow(clippy::too_many_arguments)]
+fn frost_into(
     src: &[u32],
     w: usize,
     h: usize,
     blur: u32,
     tint: (u32, u32, u32),
     alpha: u32,
-) -> Vec<u32> {
+    out: &mut Vec<u32>,
+    small: &mut Vec<[f32; 3]>,
+    line: &mut Vec<[f32; 3]>,
+    x_lut: &mut Vec<(usize, usize, f32)>,
+) {
+    let n = w * h;
     let alpha = alpha.min(255);
     if alpha == 255 {
-        return vec![0xff00_0000 | (tint.0 << 16) | (tint.1 << 8) | tint.2; w * h];
+        out.clear();
+        out.resize(n, 0xff00_0000 | (tint.0 << 16) | (tint.1 << 8) | tint.2);
+        return;
     }
     if blur == 0 || w < 8 || h < 8 {
         let inv_a = 255 - alpha;
         let (tr, tg, tb) = (tint.0 * alpha, tint.1 * alpha, tint.2 * alpha);
-        return src
-            .iter()
-            .map(|&p| {
-                let r = (((p >> 16) & 255) * inv_a + tr) / 255;
-                let g = (((p >> 8) & 255) * inv_a + tg) / 255;
-                let b = ((p & 255) * inv_a + tb) / 255;
-                0xff00_0000 | (r << 16) | (g << 8) | b
-            })
-            .collect();
+        out.clear();
+        out.reserve(src.len());
+        out.extend(src.iter().map(|&p| {
+            let r = (((p >> 16) & 255) * inv_a + tr) / 255;
+            let g = (((p >> 8) & 255) * inv_a + tg) / 255;
+            let b = ((p & 255) * inv_a + tb) / 255;
+            0xff00_0000 | (r << 16) | (g << 8) | b
+        }));
+        return;
     }
     let (sw, sh) = (w / 4, h / 4);
-    let mut small = vec![[0f32; 3]; sw * sh];
+    small.resize(sw * sh, [0f32; 3]);
     for y in 0..sh {
         let sy = y * 4;
         for x in 0..sw {
@@ -6371,9 +6948,9 @@ fn frost(
     }
     // Three box passes approximate a gaussian, reusing one scratch line buffer across all passes.
     let r = ((blur as f32 / 4.).round() as usize).max(1);
-    let mut line = vec![[0f32; 3]; sw.max(sh)];
+    line.resize(sw.max(sh), [0f32; 3]);
     for _ in 0..3 {
-        box_blur(&mut small, sw, sh, r, &mut line);
+        box_blur(small, sw, sh, r, line);
     }
     // Affine tint commutes with bilinear interpolation, so apply it at 1/16 resolution first.
     if alpha > 0 {
@@ -6383,7 +6960,7 @@ fn frost(
             (tint.1 * alpha) as f32 / 255.,
             (tint.2 * alpha) as f32 / 255.,
         ];
-        for px in &mut small {
+        for px in small.iter_mut() {
             px[0] = px[0] * inv_a + add[0];
             px[1] = px[1] * inv_a + add[1];
             px[2] = px[2] * inv_a + add[2];
@@ -6394,8 +6971,9 @@ fn frost(
         let i = f as usize;
         (i, (i + 1).min(n - 1), f - i as f32)
     };
-    let x_lut: Vec<(usize, usize, f32)> = (0..w).map(|x| axis(x, sw)).collect();
-    let mut out = vec![0u32; w * h];
+    x_lut.clear();
+    x_lut.extend((0..w).map(|x| axis(x, sw)));
+    out.resize(n, 0);
     for y in 0..h {
         let (y0, y1, ty) = axis(y, sh);
         let row0 = &small[y0 * sw..y0 * sw + sw];
@@ -6412,6 +6990,26 @@ fn frost(
             *dst = 0xff00_0000 | (r << 16) | (g << 8) | bl;
         }
     }
+}
+/// Frosted glass from a screen capture `src` (w×h): blurred by `blur` px, on a quarter-size copy
+/// that looks the same at ~1/16 the cost, with the style colour laid over at `alpha` (0..=255).
+/// Returns opaque pixels.
+#[cfg(test)]
+fn frost(
+    src: &[u32],
+    w: usize,
+    h: usize,
+    blur: u32,
+    tint: (u32, u32, u32),
+    alpha: u32,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut small = Vec::new();
+    let mut line = Vec::new();
+    let mut x_lut = Vec::new();
+    frost_into(
+        src, w, h, blur, tint, alpha, &mut out, &mut small, &mut line, &mut x_lut,
+    );
     out
 }
 /// One horizontal and one vertical box blur of radius `r`, clamping at the edges.
@@ -7072,11 +7670,13 @@ pub(crate) unsafe fn blend_mask_alpha_into(
                 }
             }
             let d = row[x as usize];
-            let mix = |dst: u32, col: u32| (dst * (255 - c) + col * c + 127) / 255;
-            row[x as usize] = 0xff000000
-                | (mix((d >> 16) & 255, r) << 16)
-                | (mix((d >> 8) & 255, g) << 8)
-                | mix(d & 255, b);
+            let da = (d >> 24) & 255;
+            let inv = 255 - c;
+            let out_a = (c + (da * inv + 127) / 255).min(255);
+            let out_r = ((r * c + ((d >> 16) & 255) * inv + 127) / 255).min(out_a);
+            let out_g = ((g * c + ((d >> 8) & 255) * inv + 127) / 255).min(out_a);
+            let out_b = ((b * c + (d & 255) * inv + 127) / 255).min(out_a);
+            row[x as usize] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
         }
     }
 }
@@ -7406,6 +8006,7 @@ unsafe fn cached_icon(s: &State, index: usize, x: f64, y: f64, color: u32, opaci
         canvas.pixels.fill(0xff000000);
         let at = |q: f64| (ICON_PAD + q / 4.) / s.scale;
         icon_with(s, &canvas.renderer, index, at(qx), at(qy), WHITE);
+        canvas.renderer.flush();
         let n = ICON_CANVAS as i32;
         let (mut x0, mut y0, mut x1, mut y1) = (n, n, 0, 0);
         for y in 0..n {
@@ -10175,10 +10776,11 @@ unsafe fn draw_quick_icon(s: &State, command: &str, x: f64, y: f64, opacity: f64
             let sr = (((src >> 16) & 255) * op + 127) / 255;
             let sg = (((src >> 8) & 255) * op + 127) / 255;
             let sb = ((src & 255) * op + 127) / 255;
-            let r = (sr + (((d >> 16) & 255) * inv + 127) / 255).min(255);
-            let g = (sg + (((d >> 8) & 255) * inv + 127) / 255).min(255);
-            let b = (sb + ((d & 255) * inv + 127) / 255).min(255);
-            *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
+            let out_a = (alpha + (((d >> 24) & 255) * inv + 127) / 255).min(255);
+            let r = (sr + (((d >> 16) & 255) * inv + 127) / 255).min(out_a);
+            let g = (sg + (((d >> 8) & 255) * inv + 127) / 255).min(out_a);
+            let b = (sb + ((d & 255) * inv + 127) / 255).min(out_a);
+            *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
         }
     }
 }
@@ -11406,7 +12008,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 copied_bg = true;
             }
         }
-    } else if bg_style <= 2 && s.settings.bg_opacity < 100 {
+    } else if bg_style <= 2 && s.settings.bg_opacity < 100 && s.settings.bg_blur > 0 {
         if let Ok(guard) = s.backdrop.lock() {
             if let Some((bw, bh, src)) = guard.as_ref() {
                 if *bw >= width && *bh > 0 {
@@ -11417,8 +12019,13 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         }
     }
     if !copied_bg {
+        let fill_px = if bg_style <= 2 && s.settings.bg_opacity < 100 {
+            translucent_bg_pixel((bg_r, bg_g, bg_b), s.settings.bg_opacity, s.progress)
+        } else {
+            solid
+        };
         for y in 0..height {
-            std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(solid);
+            std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(fill_px);
         }
     }
     SetBkMode(dc, 1);
@@ -12377,6 +12984,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                                 .unwrap()
                                 .set_artwork(media.artwork.as_deref());
                             artwork_changed = true;
+                            if s.settings.bg_style == 1 {
+                                s.backdrop_params_dirty = true;
+                            }
                         }
                         let visual_changed = artwork_changed
                             || new_track
@@ -12552,10 +13162,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 }
                 s.update_notices(hwnd, now);
                 s.update_cover(hwnd, now);
-                s.update_backdrop();
                 let backdrop_changed = s
                     .backdrop_ready
                     .swap(false, std::sync::atomic::Ordering::AcqRel);
+                if backdrop_changed {
+                    s.backdrop_has_frame = true;
+                    s.backdrop_active_until =
+                        Some(now + std::time::Duration::from_millis(BACKDROP_ACTIVE_HOLD_MS));
+                }
                 let prev_p = s.progress;
                 let prev_w = s.panel_w;
                 let prev_play = s.play_progress;
@@ -12622,6 +13236,11 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.quick_drag.is_some_and(|d| d.active)
                         || s.quick_settling.is_some()
                 };
+                let backdrop_active = !exclusive_hidden
+                    && s.progress > 0.001
+                    && s.backdrop_active_until.is_some_and(|t| now < t);
+                s.update_backdrop(hwnd, resized, motion, backdrop_active);
+                let backdrop_ambient = backdrop_active && s.backdrop_active_until.is_some();
                 let visual_ambient = ambient_visual_active(
                     s.expanded,
                     s.active_tab,
@@ -12635,7 +13254,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                 let ambient = if exclusive_hidden {
                     downloading_visible
                 } else {
-                    animating || visual_ambient || downloading_visible
+                    animating || visual_ambient || downloading_visible || backdrop_ambient
                 };
                 let pace_target = if motion {
                     PACE_MOTION
@@ -15747,8 +16366,10 @@ mod tests {
             backdrop_busy: Default::default(),
             backdrop_ready: Default::default(),
             backdrop_worker: None,
-            backdrop_last_h: 0,
+            backdrop_has_frame: false,
+            backdrop_params_dirty: false,
             backdrop_at: None,
+            backdrop_active_until: None,
         }
     }
 
@@ -18114,6 +18735,254 @@ mod tests {
 
             DestroyWindow(notch_hwnd);
             DestroyWindow(normal_hwnd);
+        }
+    }
+
+    #[test]
+    fn backdrop_capture_policy_and_translucent_pixel_math() {
+        // Only Frost/Aura/Slate with opacity < 100% AND blur > 0 need screen capture.
+        assert!(needs_backdrop_capture(false, 0, 80, 16));
+        assert!(needs_backdrop_capture(false, 1, 70, 1));
+        assert!(needs_backdrop_capture(false, 2, 90, 30));
+        assert!(!needs_backdrop_capture(false, 0, 80, 0));
+        assert!(!needs_backdrop_capture(false, 0, 100, 16));
+        assert!(!needs_backdrop_capture(false, 3, 80, 16));
+        assert!(!needs_backdrop_capture(false, 4, 80, 16));
+        assert!(!needs_backdrop_capture(true, 0, 80, 16));
+
+        // Closed notch (progress = 0) stays opaque pure black; expanded notch is premultiplied.
+        assert_eq!(translucent_bg_pixel((14, 15, 18), 80, 0.0), 0xff00_0000);
+        let full = translucent_bg_pixel((26, 27, 30), 80, 1.0);
+        let (fa, fr, fg, fb) = (
+            (full >> 24) & 255,
+            (full >> 16) & 255,
+            (full >> 8) & 255,
+            full & 255,
+        );
+        assert_eq!(fa, 204);
+        assert!(fr <= fa && fg <= fa && fb <= fa);
+        assert_eq!((fr, fg, fb), (21, 22, 24));
+        let mid = translucent_bg_pixel((26, 27, 30), 70, 0.5);
+        let ma = (mid >> 24) & 255;
+        assert!(ma > 178 && ma < 255);
+
+        // Adaptive backdrop pacing:
+        // - Initial capture runs immediately, retrying at BACKDROP_IDLE_MS if no frame arrived yet.
+        // - Resize springs pause captures so expand/collapse animations never contend with DWM.
+        // - Active moving background captures at ~30 FPS (BACKDROP_ACTIVE_MS), non-resize UI motion
+        //   probes at ~15 FPS (BACKDROP_MOTION_MS), and static idle probes at 4 Hz (BACKDROP_IDLE_MS).
+        // - Parameter tweaks reuse the cached shot during resize or between intervals.
+        assert_eq!(
+            backdrop_capture_action(false, false, true, true, false, None),
+            Some(true)
+        );
+        assert_eq!(
+            backdrop_capture_action(false, false, true, true, false, Some(50)),
+            None
+        );
+        assert_eq!(
+            backdrop_capture_action(false, true, true, true, false, Some(50)),
+            Some(true)
+        );
+        assert_eq!(
+            backdrop_capture_action(true, false, true, true, true, Some(600)),
+            None
+        );
+        assert_eq!(
+            backdrop_capture_action(true, true, true, true, true, Some(600)),
+            Some(false)
+        );
+        assert_eq!(
+            backdrop_capture_action(
+                true,
+                false,
+                false,
+                false,
+                true,
+                Some(BACKDROP_ACTIVE_MS - 1)
+            ),
+            None
+        );
+        assert_eq!(
+            backdrop_capture_action(true, false, false, false, true, Some(BACKDROP_ACTIVE_MS)),
+            Some(true)
+        );
+        assert_eq!(
+            backdrop_capture_action(
+                true,
+                false,
+                false,
+                true,
+                false,
+                Some(BACKDROP_MOTION_MS - 1)
+            ),
+            None
+        );
+        assert_eq!(
+            backdrop_capture_action(true, false, false, true, false, Some(BACKDROP_MOTION_MS)),
+            Some(true)
+        );
+        assert_eq!(
+            backdrop_capture_action(true, false, false, false, false, Some(BACKDROP_IDLE_MS - 1)),
+            None
+        );
+        assert_eq!(
+            backdrop_capture_action(true, false, false, false, false, Some(BACKDROP_IDLE_MS)),
+            Some(true)
+        );
+        assert_eq!(
+            backdrop_capture_action(true, true, false, false, false, Some(100)),
+            Some(false)
+        );
+        assert_eq!(
+            backdrop_capture_action(true, true, false, false, false, Some(BACKDROP_IDLE_MS)),
+            Some(true)
+        );
+
+        // frost_into matches frost() bit-for-bit and reuses buffer capacity across calls.
+        let (fw, fh) = (32, 16);
+        let src: Vec<u32> = (0..fw * fh)
+            .map(|i| 0xff00_0000 | (((i * 7) as u32 & 255) << 16) | ((i as u32 & 255) << 8))
+            .collect();
+        let expected = frost(&src, fw, fh, 12, (14, 15, 18), 180);
+        let (mut out, mut small, mut line, mut x_lut) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        frost_into(
+            &src,
+            fw,
+            fh,
+            12,
+            (14, 15, 18),
+            180,
+            &mut out,
+            &mut small,
+            &mut line,
+            &mut x_lut,
+        );
+        assert_eq!(out, expected);
+        let ptr_before = out.as_ptr();
+        let cap_before = out.capacity();
+        frost_into(
+            &src,
+            fw,
+            fh,
+            12,
+            (14, 15, 18),
+            180,
+            &mut out,
+            &mut small,
+            &mut line,
+            &mut x_lut,
+        );
+        assert_eq!(out, expected);
+        assert_eq!(out.as_ptr(), ptr_before);
+        assert_eq!(out.capacity(), cap_before);
+    }
+
+    #[test]
+    fn blend_mask_alpha_into_preserves_premultiplied_translucent_destination() {
+        // Premultiplied 80% dark tint background (alpha = 0xcc, R=11, G=12, B=14).
+        let bg = 0xcc0b_0c0eu32;
+        let mut pixels = vec![bg; 4 * 4];
+        let mask = [0u8, 128, 255, 64];
+        let rect = Rect {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 3,
+        };
+        let clip = Rect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        unsafe {
+            blend_mask_alpha_into(pixels.as_mut_ptr(), 4, 4, &mask, 2, rect, clip, WHITE, 1.0);
+        }
+        // Zero-coverage and outside pixels keep exact translucent background alpha 0xcc.
+        assert_eq!(pixels[0], bg);
+        assert_eq!(pixels[1 * 4 + 1], bg);
+        // Partial coverage raises alpha smoothly between 0xcc and 0xff.
+        let half = pixels[1 * 4 + 2];
+        let half_a = (half >> 24) & 255;
+        assert!(half_a > 0xcc && half_a < 0xff);
+        // Full coverage reaches opaque WHITE (rgb(245, 245, 247) -> 0xfff5_f5f7 in BGRA).
+        assert_eq!(pixels[2 * 4 + 1], 0xfff5_f5f7);
+        // Premultiplied invariant holds for every pixel.
+        for &px in &pixels {
+            let (a, r, g, b) = (
+                (px >> 24) & 255,
+                (px >> 16) & 255,
+                (px >> 8) & 255,
+                px & 255,
+            );
+            assert!(r <= a && g <= a && b <= a);
+        }
+    }
+
+    #[test]
+    fn magnifier_grabber_header_layout_frame_copy_and_live_capture() {
+        // MAGIMAGEHEADER must match x64 Windows magnification.h layout (40 bytes).
+        assert_eq!(std::mem::size_of::<MagImageHeader>(), 40);
+
+        // copy_mag_frame handles offset, padded stride, BGRA -> opaque 0xffRRGGBB, and edge clamping.
+        // offset 4, 2 rows of stride 16
+        let mut src = vec![0u8; 4 + 2 * 16];
+        // Row 0: (B=0x10, G=0x20, R=0x30), (B=0x40, G=0x50, R=0x60)
+        src[4..12].copy_from_slice(&[0x10, 0x20, 0x30, 0x00, 0x40, 0x50, 0x60, 0x80]);
+        // Row 1: (B=0x70, G=0x80, R=0x90), (B=0xa0, G=0xb0, R=0xc0)
+        src[20..28].copy_from_slice(&[0x70, 0x80, 0x90, 0xff, 0xa0, 0xb0, 0xc0, 0x01]);
+        let mut dst = Vec::new();
+        assert!(copy_mag_frame(&mut dst, 3, 3, &src, 2, 2, 16, 4));
+        assert_eq!(dst.len(), 9);
+        assert_eq!(dst[0], 0xff30_2010);
+        assert_eq!(dst[1], 0xff60_5040);
+        assert_eq!(dst[2], 0xff60_5040); // clamped right edge
+        assert_eq!(dst[3], 0xff90_8070);
+        assert_eq!(dst[4], 0xffc0_b0a0);
+        assert_eq!(dst[5], 0xffc0_b0a0);
+        assert_eq!(dst[6..9], dst[3..6]); // clamped bottom edge
+
+        // Short buffers or invalid strides are rejected cleanly without panicking.
+        assert!(!copy_mag_frame(&mut dst, 2, 2, &src[..10], 2, 2, 16, 4));
+        assert!(!copy_mag_frame(&mut dst, 2, 2, &src, 2, 2, 4, 0));
+        assert!(!copy_mag_frame(&mut dst, 0, 2, &src, 2, 2, 16, 0));
+
+        // Live Windows exercise: creating a layered window and calling MagnifierGrabber::grab
+        // must either return an exact w×h frame or gracefully return None without crashing.
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0x0800_0000 | 0x80000 | 0x80,
+                class.as_ptr(),
+                class.as_ptr(),
+                0x8000_0000,
+                0,
+                0,
+                100,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, 4);
+
+            let mut grabber = MagnifierGrabber::new();
+            let area = Rect {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 32,
+            };
+            if let Some(frame) = grabber.grab(area, hwnd) {
+                assert_eq!(frame.len(), 64 * 32);
+                assert!(frame.iter().all(|&px| (px >> 24) == 0xff));
+            }
+            drop(grabber);
+            DestroyWindow(hwnd);
         }
     }
 }
