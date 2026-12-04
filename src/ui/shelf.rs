@@ -288,6 +288,9 @@ mod tests {
             vec2(CAL_W as f32, (CAL_H - HEADER_H) as f32),
         );
         // Save button is at bottom-right of inner right_rect
+        frame(&ctx, vec![], |ui| {
+            draw_calendar_tab(ui, &mut state, cal_rect, 1.0, &mut actions);
+        });
         let save_pt = pos2(
             cal_rect.right() - PAD as f32 - 38.0,
             cal_rect.bottom() - 34.0,
@@ -328,6 +331,9 @@ mod tests {
             vec2(TODO_W as f32, (EXP_H - HEADER_H) as f32),
         );
         state.todo_input = "Ship egui+wgpu".into();
+        frame(&ctx, vec![], |ui| {
+            draw_todo_tab(ui, &mut state, todo_rect, 1.0, &mut actions);
+        });
         let add_pt = pos2(
             todo_rect.right() - PAD as f32 - 20.0,
             todo_rect.top() + 24.0,
@@ -381,6 +387,9 @@ mod tests {
             shelf_rect.left() + PAD as f32 + 52.0,
             shelf_rect.top() + 62.0,
         );
+        frame(&ctx, vec![], |ui| {
+            draw_shelf_tab(ui, &mut state, shelf_rect, 1.0, &textures, &mut actions);
+        });
         // Drag > 6 pt downward from tile_center -> emits start_shelf_drag with both paths
         frame(
             &ctx,

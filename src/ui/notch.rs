@@ -573,6 +573,17 @@ mod tests {
         let textures = TextureRegistry::default();
         let mut actions = UiActions::default();
 
+        // Warm-up frame so egui registers widget hit rects before the click
+        let mut raw_warm = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(736.0, 380.0))),
+            time: Some(0.05),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_warm.take(), |ui| {
+            draw_collapsed(ui, &mut state, &textures, &mut actions);
+        });
+        out.textures_delta.clear();
+
         // Frame 1: pointer down
         let mut raw_down = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(736.0, 380.0))),

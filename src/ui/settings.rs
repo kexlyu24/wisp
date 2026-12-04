@@ -1264,6 +1264,7 @@ mod tests {
         springs.snap_from(section, &state);
 
         // Frost card is first tile at x = SIDEBAR_W + 22 + 20, y = TITLEBAR_H + 6 + 24 + 28
+        let _ = run_settings_frame(&ctx, vec![], &mut section, &mut state, &mut springs);
         let frost_click = pos2(SIDEBAR_W + 42.0, TITLEBAR_H + 58.0);
         run_settings_frame(
             &ctx,
@@ -1312,6 +1313,7 @@ mod tests {
 
         // Click Floating Island pill in Notch section -> updates notch_style & wakes motion
         let mut sec = SettingsSection::Notch;
+        let _ = run_settings_frame(&ctx, vec![], &mut sec, &mut state, &mut springs);
         let island_click = pos2(SIDEBAR_W + 22.0 + 300.0, TITLEBAR_H + 22.0);
         run_settings_frame(
             &ctx,

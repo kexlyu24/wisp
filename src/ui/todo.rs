@@ -243,8 +243,19 @@ mod tests {
             top_y + HEADER_H as f32 + 24.0,
         );
 
-        // Frame 1 & 2: click the To-do TextEdit to focus it
+        // Warm-up frame so egui registers the TextEdit rect before clicking it
         let mut actions = UiActions::default();
+        let mut raw_warm = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(736.0, 380.0))),
+            time: Some(0.05),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_warm.take(), |ui| {
+            actions = draw_notch_ui(ui, &mut state, &textures);
+        });
+        out.textures_delta.clear();
+
+        // Frame 1 & 2: click the To-do TextEdit to focus it
         for (t, pressed) in [(0.1, true), (0.15, false)] {
             let mut raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(736.0, 380.0))),
