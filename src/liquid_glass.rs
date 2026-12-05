@@ -4,13 +4,17 @@
 //! invariants can be unit-tested on any host.
 
 /// Logical width of the curved glass bevel around exposed edges.
-pub(crate) const RIM: f64 = 15.;
+pub(crate) const RIM: f64 = 16.;
 
 /// Peak inward optical refraction displacement at the outer lip (logical pixels).
-const MAX_REFRACTION_PT: f32 = 12.5;
+const MAX_REFRACTION_PT: f32 = 18.0;
+
+/// Tangential radial dome curvature along straight bevel edges (logical pixels),
+/// bending horizontal/vertical lines cleanly inward as they cross the curved glass lip.
+const DOME_PINCH_PT: f32 = 9.5;
 
 /// Chromatic dispersion spread (+/- fraction of displacement for R and B channels).
-const DISPERSION_FRAC: f32 = 0.16;
+const DISPERSION_FRAC: f32 = 0.20;
 
 /// Exposed silhouette geometry used for exact analytical SDF distance & surface normals.
 #[derive(Clone, Copy, Debug)]
@@ -403,32 +407,33 @@ fn fast_gauss(x: f32) -> f32 {
 
 /// Computes the directional specular rim lighting factor from the outward normal `(ox, oy)`
 /// and logical distance `dist_pt` from the glass boundary using polynomial math (zero `powf`/`exp`).
-/// Captures Apple Liquid Glass's signature opposing top-left & bottom-right catch-lights.
+/// Captures Apple Liquid Glass's signature razor-crisp opposing top-left & bottom-right catch-lights
+/// backed by an ultra-thin outer dark glass edge for physical thickness and zero milky inner fog.
 #[inline(always)]
 pub(crate) fn directional_specular(ox: f32, oy: f32, dist_pt: f32) -> (f32, f32, f32) {
     let key = (ox * -0.58 + oy * -0.815).max(0.0);
     let bounce = (ox * 0.58 + oy * 0.815).max(0.0);
     let k2 = key * key;
     let b2 = bounce * bounce;
-    let key_pow = 0.35 * key + 0.65 * k2; // closely matches key^1.65
-    let dir_spec = 0.085 + 0.72 * key_pow + 0.52 * b2;
+    let key_pow = 0.30 * key + 0.70 * k2; // crisp directional specular lobe
+    let dir_spec = 0.065 + 0.80 * key_pow + 0.58 * b2;
 
-    // Razor-crisp jewel-like specular edge line (~1.0 pt) peaking right inside the AA contour.
-    let edge_d = (dist_pt - 0.72) * (1.0 / 0.52);
-    let crisp_rim = fast_gauss(edge_d) * dir_spec * 0.92;
+    // Razor-crisp jewel-like specular edge line (~1.1 pt) inset slightly behind the outer dark contour.
+    let edge_d = (dist_pt - 1.25) * (1.0 / 0.50);
+    let crisp_rim = fast_gauss(edge_d) * dir_spec * 0.94;
 
-    // Tight, directional curved bevel bloom behind the specular arc (0..8.5 pt).
-    let glow_t = (1.0 - dist_pt * (1.0 / 8.5)).clamp(0.0, 1.0);
-    let bevel_glow = glow_t
-        * glow_t
-        * glow_t
-        * (0.018 + 0.115 * (0.55 * key + 0.45 * k2) + 0.075 * (0.3 * bounce + 0.7 * b2));
+    // Ultra-tight localized caustic glint (~3 pt) strictly behind the bright diagonal arcs (zero ambient fog).
+    let glow_t = (1.0 - (dist_pt - 1.2).max(0.0) * (1.0 / 3.2)).clamp(0.0, 1.0);
+    let bevel_glow = glow_t * glow_t * (0.052 * k2 + 0.034 * b2);
 
-    // Subtle dark refractive trough near the inner bevel lip (~5.5 pt) for physical glass thickness.
-    let trough_d = (dist_pt - 5.5) * (1.0 / 2.4);
-    let inner_shade = fast_gauss(trough_d) * 0.08 * (1.0 - 0.45 * key);
+    // Outer dark glass thickness rim (0..0.8 pt) + subtle dark refractive trough (~5.2 pt).
+    let outer_d = (dist_pt - 0.25) * (1.0 / 0.48);
+    let outer_dark = fast_gauss(outer_d) * 0.44;
+    let trough_d = (dist_pt - 5.2) * (1.0 / 2.1);
+    let inner_trough = fast_gauss(trough_d) * 0.09 * (1.0 - 0.45 * key);
+    let shade_dark = (outer_dark + inner_trough).min(0.50);
 
-    (crisp_rim, bevel_glow, inner_shade)
+    (crisp_rim, bevel_glow, shade_dark)
 }
 
 /// Blends one premultiplied BGRA pixel on the Liquid Glass perimeter with optional refracted
@@ -458,11 +463,11 @@ pub(crate) fn shade_rim_pixel(
     let u = (1.0 - dist_pt * (1.0 / RIM as f32)).clamp(0.0, 1.0);
     let mask = rim_mask.clamp(0.0, 1.0) * reveal;
 
-    let refract_mix = u * u * (3.0 - 2.0 * u) * 0.88 * mask;
+    let refract_mix = u * u * (3.0 - 2.0 * u) * 0.92 * mask;
     let (crisp_rim, bevel_glow, inner_shade) = directional_specular(-nx, -ny, dist_pt);
 
-    let spec = ((crisp_rim + bevel_glow) * mask + overhead_sheen * reveal).clamp(0.0, 0.92);
-    let shade = (1.0 - inner_shade * mask).clamp(0.85, 1.0);
+    let spec = ((crisp_rim + bevel_glow) * mask + overhead_sheen * reveal).clamp(0.0, 0.94);
+    let shade = (1.0 - inner_shade * mask).clamp(0.50, 1.0);
 
     let mut r = ((base >> 16) & 255) as f32;
     let mut g = ((base >> 8) & 255) as f32;
@@ -509,12 +514,18 @@ pub(crate) fn apply_glass(
     let half_h = (h_f * 0.5).max(1.0);
     let inv_half_h = 1.0 / half_h;
     let is_island = matches!(shape, RimShape::Island { .. });
-    let (min_x, max_x) = match shape {
-        RimShape::Island { x0, x1, .. } => (
-            (x0.floor().max(0.0) as usize).min(width),
-            (x1.ceil().max(0.0) as usize).min(width),
-        ),
-        RimShape::ClassicNotch { .. } => (0, width),
+    let (min_x, max_x, cx_f, inv_half_w) = match shape {
+        RimShape::Island { x0, x1, .. } => {
+            let cx = ((x0 + x1) * 0.5) as f32;
+            let hw = ((x1 - x0) * 0.5).max(1.0) as f32;
+            (
+                (x0.floor().max(0.0) as usize).min(width),
+                (x1.ceil().max(0.0) as usize).min(width),
+                cx,
+                1.0 / hw,
+            )
+        }
+        RimShape::ClassicNotch { .. } => (0, width, w_f * 0.5, 1.0 / (w_f * 0.5).max(1.0)),
     };
     if min_x >= max_x {
         return;
@@ -528,16 +539,17 @@ pub(crate) fn apply_glass(
     });
     let bg_ox = valid_bg.map_or(0.0f32, |b| (b.width.saturating_sub(width) / 2) as f32);
     let max_disp = MAX_REFRACTION_PT * scale;
+    let max_pinch = DOME_PINCH_PT * scale;
 
     for (y, row) in pixels.chunks_exact_mut(stride).take(height).enumerate() {
         let py = y as f32 + 0.5;
         let overhead_sheen = if is_island {
-            let t = (1.0 - py / (h_f * 0.32)).clamp(0.0, 1.0);
-            t * t * 0.028
+            let t = (1.0 - py / (h_f * 0.28)).clamp(0.0, 1.0);
+            t * t * 0.013
         } else {
             let t_top = (py / (18.0 * scale)).clamp(0.0, 1.0);
-            let t_bot = (1.0 - py / (h_f * 0.40)).clamp(0.0, 1.0);
-            t_top * t_bot * t_bot * 0.02
+            let t_bot = (1.0 - py / (h_f * 0.36)).clamp(0.0, 1.0);
+            t_top * t_bot * t_bot * 0.010
         };
 
         let in_top_band = is_island && py < band + 2.0;
@@ -620,35 +632,38 @@ pub(crate) fn apply_glass(
 
             let refracted = valid_bg.map(|bg| {
                 let u = (1.0 - dist * inv_band).clamp(0.0, 1.0);
-                let lens = u * u * (0.40 + 0.60 * u) * rim_mask;
+                let lens = u * u * (0.22 + 0.78 * u) * rim_mask;
                 let disp = max_disp * lens;
-                let pinch_y = -cy_rel * (1.0 - ny.abs()) * 3.0 * scale * lens;
+                let cx_rel = (px - cx_f) * inv_half_w;
+                let pinch_x = -cx_rel * (1.0 - nx.abs()) * max_pinch * lens;
+                let pinch_y = -cy_rel * (1.0 - ny.abs()) * max_pinch * lens;
+                let dx_base = nx * disp + pinch_x;
+                let dy_base = ny * disp + pinch_y;
                 let bx = bg_ox + x as f32;
-                let dr = disp * (1.0 + DISPERSION_FRAC);
-                let dg = disp;
-                let db = disp * (1.0 - DISPERSION_FRAC);
+                let r_scale = 1.0 + DISPERSION_FRAC;
+                let b_scale = 1.0 - DISPERSION_FRAC;
                 let r = sample_bilinear_ch_unchecked(
                     bg.raw,
                     bg.width,
                     bg.height,
-                    bx + nx * dr,
-                    by + ny * dr + pinch_y * (1.0 + DISPERSION_FRAC),
+                    bx + dx_base * r_scale,
+                    by + dy_base * r_scale,
                     16,
                 );
                 let g = sample_bilinear_ch_unchecked(
                     bg.raw,
                     bg.width,
                     bg.height,
-                    bx + nx * dg,
-                    by + ny * dg + pinch_y,
+                    bx + dx_base,
+                    by + dy_base,
                     8,
                 );
                 let b = sample_bilinear_ch_unchecked(
                     bg.raw,
                     bg.width,
                     bg.height,
-                    bx + nx * db,
-                    by + ny * db + pinch_y * (1.0 - DISPERSION_FRAC),
+                    bx + dx_base * b_scale,
+                    by + dy_base * b_scale,
                     0,
                 );
                 [r, g, b]
@@ -754,9 +769,9 @@ mod tests {
         apply_glass(&mut pixels, 120, 120, 80, 1.0, 1.0, shape, None);
         // Row y = 0 center (attached to top monitor bezel) must stay untouched.
         assert_eq!(pixels[60], base);
-        // Bottom edge center (exposed glass rim) must receive highlight.
+        // Bottom edge center (exposed glass rim, at the crisp specular peak ~1.25 pt inward) must receive highlight.
         assert!((pixels[78 * 120 + 60] & 255) > (base & 255));
-        // Left vertical side (exposed glass rim) must receive highlight.
+        // Left vertical side (exposed glass rim, ~1.25 pt inside shoulder=6) must receive highlight.
         assert!((pixels[40 * 120 + 7] & 255) > (base & 255));
     }
 

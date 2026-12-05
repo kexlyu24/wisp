@@ -5240,7 +5240,7 @@ impl State {
         let style = self.settings.bg_style;
         let wanted = !hwnd.is_null()
             && self.fullscreen_mode == FullscreenMode::None
-            && self.progress > 0.001
+            && bg_theme_reveal(style, self.progress, self.notice_t) > 0.001
             && needs_backdrop_capture(
                 self.smoke,
                 style,
@@ -6967,6 +6967,18 @@ impl Drop for MagnifierGrabber {
     }
 }
 
+/// Visual theme reveal (`0.0..=1.0`): fades in as the panel opens (`progress`) and—for
+/// Liquid Glass—also while a notification toast is popped open (`notice_t`), while keeping the
+/// idle collapsed notch pure black.
+fn bg_theme_reveal(bg_style: u32, progress: f64, notice_t: f64) -> f64 {
+    let p = progress.clamp(0., 1.);
+    if bg_style == settings::BG_STYLE_LIQUID_GLASS {
+        p.max(notice_t.clamp(0., 1.))
+    } else {
+        p
+    }
+}
+
 /// Desktop glass styles below full opacity use the real backdrop when capture is available.
 fn needs_backdrop_capture(smoke: bool, bg_style: u32, bg_opacity: u32, bg_blur: u32) -> bool {
     !smoke
@@ -8353,6 +8365,73 @@ unsafe fn pill_alpha_opt(
 ) {
     round_alpha_opt(s, x, y, w, h, w.min(h) / 2., color, opacity, extra_dx);
 }
+/// Translucent frosted capsule in Liquid Glass mode (with optional subtle specular hairline for
+/// segmented pills), falling back to standard solid `pill_opt` on all other appearance styles.
+#[allow(clippy::too_many_arguments)]
+unsafe fn glass_pill_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    fallback_color: u32,
+    glass_alpha: f64,
+    rim_alpha: f64,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+        pill_alpha_opt(s, x, y, w, h, WHITE, glass_alpha * opacity, extra_dx);
+        if rim_alpha > 0.001 && w > 2. && h > 2. {
+            let r = (w.min(h) / 2. - 0.5).max(0.);
+            stroke_round_alpha_opt(
+                s,
+                x + 0.5,
+                y + 0.5,
+                w - 1.,
+                h - 1.,
+                r,
+                1.,
+                WHITE,
+                rim_alpha * opacity,
+                extra_dx,
+            );
+        }
+    } else {
+        pill_opt(s, x, y, w, h, fallback_color, opacity, extra_dx);
+    }
+}
+/// Borderless translucent surface in Liquid Glass mode so inputs, tracks, and cards blend
+/// naturally into the glass backdrop; falls back to standard `round_opt` on all other styles.
+#[allow(clippy::too_many_arguments)]
+unsafe fn glass_surface_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    fallback_color: u32,
+    glass_alpha: f64,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+        round_alpha_opt(
+            s,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            WHITE,
+            glass_alpha * opacity,
+            extra_dx,
+        );
+    } else {
+        round_opt(s, x, y, w, h, radius, fallback_color, opacity, extra_dx);
+    }
+}
 unsafe fn ring_alpha_opt(
     s: &State,
     cx: f64,
@@ -9525,13 +9604,21 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
 
     // The field: "Add an event" until clicked, then the title being typed.
     let (fx, fy, fw, fh) = (AGENDA_X, AGENDA_FIELD_Y, AGENDA_W, AGENDA_FIELD_H);
-    let bg = blend_color(
-        rgb(28, 28, 30),
-        rgb(38, 38, 42),
-        s.cal_anim.input_hover.clamp(0., 1.),
-    );
+    let cal_hover = s.cal_anim.input_hover.clamp(0., 1.);
+    let bg = blend_color(rgb(28, 28, 30), rgb(38, 38, 42), cal_hover);
     let inner_bg = blend_color(bg, rgb(30, 30, 32), c);
-    round_opt(s, fx, fy, fw, fh, 10., inner_bg, o, dx);
+    glass_surface_opt(
+        s,
+        fx,
+        fy,
+        fw,
+        fh,
+        10.,
+        inner_bg,
+        0.08 + 0.04 * cal_hover + 0.02 * c,
+        o,
+        dx,
+    );
     if c > 0.001 {
         // The focus ring fades in as the composer opens.
         stroke_round_alpha_opt(
@@ -10534,13 +10621,21 @@ unsafe fn input_text(
 unsafe fn todo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let (fx, fy, fw, fh) = (24., 44., TODO_W - 48., 30.);
     let ft = s.todo_anim.focus_t.clamp(0., 1.);
-    let bg = blend_color(
-        rgb(28, 28, 30),
-        rgb(38, 38, 42),
-        s.todo_anim.input_hover.clamp(0., 1.),
-    );
+    let todo_hover = s.todo_anim.input_hover.clamp(0., 1.);
+    let bg = blend_color(rgb(28, 28, 30), rgb(38, 38, 42), todo_hover);
     let inner_bg = blend_color(bg, rgb(30, 30, 32), ft);
-    round_opt(s, fx, fy, fw, fh, 10., inner_bg, o, dx);
+    glass_surface_opt(
+        s,
+        fx,
+        fy,
+        fw,
+        fh,
+        10.,
+        inner_bg,
+        0.08 + 0.04 * todo_hover + 0.02 * ft,
+        o,
+        dx,
+    );
     if ft > 0.001 {
         stroke_round_alpha_opt(
             s,
@@ -11329,13 +11424,21 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
 
     // Search bar background (smooth hover + blue focus ring fade)
     let qft = s.quick_anim.focus_t.clamp(0., 1.);
-    let search_bg = blend_color(
-        rgb(28, 28, 30),
-        rgb(38, 38, 42),
-        s.quick_anim.search_hover.clamp(0., 1.),
-    );
+    let search_hover = s.quick_anim.search_hover.clamp(0., 1.);
+    let search_bg = blend_color(rgb(28, 28, 30), rgb(38, 38, 42), search_hover);
     let search_inner_bg = blend_color(search_bg, rgb(30, 30, 32), qft);
-    round_opt(s, sx, sy, sw, sh, 10., search_inner_bg, o, dx);
+    glass_surface_opt(
+        s,
+        sx,
+        sy,
+        sw,
+        sh,
+        10.,
+        search_inner_bg,
+        0.08 + 0.04 * search_hover + 0.02 * qft,
+        o,
+        dx,
+    );
     if qft > 0.001 {
         stroke_round_alpha_opt(
             s,
@@ -11440,7 +11543,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     if go > 0.005 {
         let filtered = tasks::filter_quick_items(&s.quick_items, &s.quick_input);
         if filtered.is_empty() {
-            round_opt(
+            glass_surface_opt(
                 s,
                 24.,
                 86. + grid_dy,
@@ -11448,6 +11551,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 110.,
                 12.,
                 rgb(28, 28, 30),
+                0.075,
                 go,
                 dx,
             );
@@ -11550,7 +11654,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                     if card_o <= 0.001 {
                         continue;
                     }
-                    round_opt(
+                    glass_surface_opt(
                         s,
                         cx,
                         draw_y,
@@ -11558,6 +11662,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                         QUICK_CARD_H,
                         10.,
                         rgb(28, 28, 30),
+                        0.08,
                         card_o,
                         dx,
                     );
@@ -11607,22 +11712,33 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                             dx,
                         );
                     }
-                    let bg = if lifted {
-                        blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift)
+                    if lifted {
+                        let bg = blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift);
+                        round_opt(
+                            s,
+                            cx,
+                            draw_y,
+                            QUICK_CARD_W,
+                            QUICK_CARD_H,
+                            10.,
+                            bg,
+                            card_o,
+                            dx,
+                        );
                     } else {
-                        rgb(28, 28, 30)
-                    };
-                    round_opt(
-                        s,
-                        cx,
-                        draw_y,
-                        QUICK_CARD_W,
-                        QUICK_CARD_H,
-                        10.,
-                        bg,
-                        card_o,
-                        dx,
-                    );
+                        glass_surface_opt(
+                            s,
+                            cx,
+                            draw_y,
+                            QUICK_CARD_W,
+                            QUICK_CARD_H,
+                            10.,
+                            rgb(28, 28, 30),
+                            0.08,
+                            card_o,
+                            dx,
+                        );
+                    }
                 }
 
                 draw_quick_icon(
@@ -11698,7 +11814,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     // Add Shortcut composer (fades in after grid clears while gliding gently upward)
     let fo = o * form_o;
     if fo > 0.005 {
-        round_opt(
+        glass_surface_opt(
             s,
             24.,
             86. + form_dy,
@@ -11706,6 +11822,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             150.,
             12.,
             rgb(28, 28, 30),
+            0.075,
             fo,
             dx,
         );
@@ -11727,18 +11844,34 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         // Field 0: App Name & Field 1: Command / Path (gliding focus ring + smooth field hover)
         let n_sel = s.quick_add_field == 0;
         let c_sel = s.quick_add_field == 1;
-        let n_bg = blend_color(
-            rgb(36, 36, 40),
-            rgb(46, 46, 52),
-            s.quick_anim.form_field_hover[0].clamp(0., 1.),
+        let n_h = s.quick_anim.form_field_hover[0].clamp(0., 1.);
+        let c_h = s.quick_anim.form_field_hover[1].clamp(0., 1.);
+        let n_bg = blend_color(rgb(36, 36, 40), rgb(46, 46, 52), n_h);
+        let c_bg = blend_color(rgb(36, 36, 40), rgb(46, 46, 52), c_h);
+        glass_surface_opt(
+            s,
+            36.,
+            122. + form_dy,
+            QUICK_W - 72.,
+            28.,
+            8.,
+            n_bg,
+            0.09 + 0.04 * n_h,
+            fo,
+            dx,
         );
-        let c_bg = blend_color(
-            rgb(36, 36, 40),
-            rgb(46, 46, 52),
-            s.quick_anim.form_field_hover[1].clamp(0., 1.),
+        glass_surface_opt(
+            s,
+            36.,
+            158. + form_dy,
+            QUICK_W - 72.,
+            28.,
+            8.,
+            c_bg,
+            0.09 + 0.04 * c_h,
+            fo,
+            dx,
         );
-        round_opt(s, 36., 122. + form_dy, QUICK_W - 72., 28., 8., n_bg, fo, dx);
-        round_opt(s, 36., 158. + form_dy, QUICK_W - 72., 28., 8., c_bg, fo, dx);
         let ring_y = 122. + s.quick_anim.form_field_t.clamp(0., 1.) * 36. + form_dy;
         stroke_round_alpha_opt(
             s,
@@ -11895,8 +12028,9 @@ unsafe fn draw_notif_card_bg(
     if card_opacity <= 0.001 {
         return;
     }
-    let card_bg = blend_color(rgb(26, 26, 28), rgb(46, 46, 52), press_t.clamp(0., 1.));
-    round_opt(
+    let press = press_t.clamp(0., 1.);
+    let card_bg = blend_color(rgb(26, 26, 28), rgb(46, 46, 52), press);
+    glass_surface_opt(
         s,
         card_x,
         card_y,
@@ -11904,6 +12038,7 @@ unsafe fn draw_notif_card_bg(
         card_h,
         10.,
         card_bg,
+        0.075 + 0.08 * press,
         card_opacity,
         extra_dx,
     );
@@ -12284,7 +12419,7 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     );
 
     let sw = 224. / 3.;
-    round_opt(s, 192., 46., 224., 28., 8., rgb(28, 28, 30), o, dx);
+    glass_surface_opt(s, 192., 46., 224., 28., 8., rgb(28, 28, 30), 0.075, o, dx);
     for i in 0..3 {
         let h = s.pomo_anim.seg_hover[i].clamp(0., 1.);
         if h > 0.005 {
@@ -12293,7 +12428,18 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         }
     }
     let seg_x = 192. + s.pomo_anim.seg_pos.clamp(0., 2.) * sw;
-    round_opt(s, seg_x + 2., 48., sw - 4., 24., 6., rgb(62, 62, 66), o, dx);
+    glass_surface_opt(
+        s,
+        seg_x + 2.,
+        48.,
+        sw - 4.,
+        24.,
+        6.,
+        rgb(62, 62, 66),
+        0.18,
+        o,
+        dx,
+    );
     for (i, label) in ["Focus", "Short", "Long"].iter().enumerate() {
         let x = 192. + i as f64 * sw;
         let prox = (1. - (s.pomo_anim.seg_pos - i as f64).abs()).clamp(0., 1.);
@@ -12355,17 +12501,31 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
             POMO_STEP_Y + (1. - step_t) * 6.,
             POMO_STEP_W / 2.,
         );
-        round_alpha_opt(
-            s,
-            sx,
-            sy,
-            POMO_STEP_W,
-            POMO_STEP_H,
-            8.,
-            rgb(28, 28, 30),
-            so,
-            dx,
-        );
+        if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+            round_alpha_opt(
+                s,
+                sx,
+                sy,
+                POMO_STEP_W,
+                POMO_STEP_H,
+                8.,
+                WHITE,
+                0.075 * so,
+                dx,
+            );
+        } else {
+            round_alpha_opt(
+                s,
+                sx,
+                sy,
+                POMO_STEP_W,
+                POMO_STEP_H,
+                8.,
+                rgb(28, 28, 30),
+                so,
+                dx,
+            );
+        }
         for (i, enabled) in [can_less, can_more].into_iter().enumerate() {
             let hx = sx + i as f64 * half;
             let sh = s.pomo_anim.step_hover[i].clamp(0., 1.);
@@ -12404,12 +12564,20 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
     }
 
-    let reset_bg = blend_color(
-        rgb(48, 48, 50),
-        rgb(66, 66, 70),
-        s.pomo_anim.reset_hover.clamp(0., 1.),
+    let reset_h = s.pomo_anim.reset_hover.clamp(0., 1.);
+    let reset_bg = blend_color(rgb(48, 48, 50), rgb(66, 66, 70), reset_h);
+    glass_pill_opt(
+        s,
+        192.,
+        136.,
+        104.,
+        36.,
+        reset_bg,
+        0.11 + 0.06 * reset_h,
+        0.16,
+        o,
+        dx,
     );
-    pill_opt(s, 192., 136., 104., 36., reset_bg, o, dx);
     text_opt(
         dc,
         s,
@@ -12514,8 +12682,10 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         .unwrap_or(rgb(210, 210, 215));
     let bg_style = s.settings.bg_style;
     let (bg_r, bg_g, bg_b) = style_rgb(bg_style, tint);
-    // The closed notch stays black like the hardware notch; the theme fades in as it opens.
-    let k = (s.progress.clamp(0., 1.) * 256.) as u32;
+    // The closed notch stays black like the hardware notch; the theme fades in as it opens
+    // (and while a notification toast pops open in Liquid Glass mode).
+    let bg_reveal = bg_theme_reveal(bg_style, s.progress, s.notice_t);
+    let k = (bg_reveal * 256.) as u32;
     let dim = |c: u32| -> u32 {
         if k >= 256 {
             return c;
@@ -12559,7 +12729,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 bot_r: radius,
             }
         };
-        liquid_glass::apply_glass(pixels, s.stride, w, h, s.scale, p, shape, backdrop);
+        liquid_glass::apply_glass(pixels, s.stride, w, h, s.scale, bg_reveal, shape, backdrop);
     };
     let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
         // Both are captured for the centred DIB width; the window is centred too.
@@ -12603,7 +12773,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     if !copied_bg {
         let fill_px = if settings::is_desktop_glass_style(bg_style) && s.settings.bg_opacity < 100 {
-            translucent_bg_pixel((bg_r, bg_g, bg_b), s.settings.bg_opacity, s.progress)
+            translucent_bg_pixel((bg_r, bg_g, bg_b), s.settings.bg_opacity, bg_reveal)
         } else {
             solid
         };
@@ -12634,17 +12804,20 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 0.,
             );
         }
-        pill_opt(
+        let active_pressed = s.pressed == 100 + s.active_tab as i32;
+        glass_pill_opt(
             s,
             fx + (tx - fx) * t,
             10.,
             fw + (tw - fw) * t,
             24.,
-            if s.pressed == 100 + s.active_tab as i32 {
+            if active_pressed {
                 rgb(54, 54, 58)
             } else {
                 rgb(40, 40, 43)
             },
+            if active_pressed { 0.22 } else { 0.14 },
+            0.20,
             rv,
             0.,
         );
@@ -12713,7 +12886,18 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         if total_count > 0 {
             let bw = s.shelf_tab_w() - 36.;
             let bx = s.tab_x(TAB_SHELF).0 + 28.;
-            pill_opt(s, bx, 15. - shelf_lift, bw, 14., rgb(66, 66, 70), rv, 0.);
+            glass_pill_opt(
+                s,
+                bx,
+                15. - shelf_lift,
+                bw,
+                14.,
+                rgb(66, 66, 70),
+                0.18,
+                0.0,
+                rv,
+                0.,
+            );
             text_opt(
                 dc,
                 s,
@@ -12767,7 +12951,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         let gear_open = s.settings_win.is_open();
         let gear_h = hover_t(HEADER_HOVER_GEAR);
         if gear_open {
-            pill_opt(s, gx, 10., gw, 24., rgb(40, 40, 43), rv, 0.);
+            glass_pill_opt(s, gx, 10., gw, 24., rgb(40, 40, 43), 0.14, 0.20, rv, 0.);
         }
         icon_opt(
             s,
@@ -13082,7 +13266,17 @@ unsafe fn notice_view(dc: Handle, s: &State, main_x: f64, main_w: f64) {
     };
     let r = s.renderer.as_ref().unwrap();
     if !r.icon(icon_x, icon_y, NOTICE_ICON, radius, o) {
-        if o >= 0.999 {
+        if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+            r.round_alpha(
+                icon_x,
+                icon_y,
+                NOTICE_ICON,
+                NOTICE_ICON,
+                10.,
+                WHITE,
+                0.14 * o,
+            );
+        } else if o >= 0.999 {
             r.round(
                 icon_x,
                 icon_y,
@@ -13943,7 +14137,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.quick_settling.is_some()
                 };
                 let backdrop_active = !exclusive_hidden
-                    && s.progress > 0.001
+                    && bg_theme_reveal(s.settings.bg_style, s.progress, s.notice_t) > 0.001
                     && s.backdrop_active_until.is_some_and(|t| now < t);
                 s.update_backdrop(hwnd, resized, motion, backdrop_active);
                 let backdrop_ambient = backdrop_active && s.backdrop_active_until.is_some();
@@ -19618,6 +19812,21 @@ mod tests {
         assert!(!needs_backdrop_capture(false, 5, 100, 16));
         assert!(!needs_backdrop_capture(true, 5, 80, 16));
         assert_eq!(translucent_bg_pixel(style_rgb(5, 0), 80, 0.0), 0xff00_0000);
+        // Idle collapsed stays black; notification toast reveals Liquid Glass only.
+        assert_eq!(
+            bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 0.0),
+            0.0
+        );
+        assert_eq!(
+            bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 1.0),
+            1.0
+        );
+        assert_eq!(
+            bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.4, 0.8),
+            0.8
+        );
+        assert_eq!(bg_theme_reveal(0, 0.0, 1.0), 0.0);
+        assert_eq!(bg_theme_reveal(3, 0.6, 1.0), 0.6);
         assert_ne!(
             translucent_bg_pixel(style_rgb(5, 0), 80, 1.0) & 0x00ff_ffff,
             0
