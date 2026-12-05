@@ -3,18 +3,20 @@
 //! Kept Win32-free so optical math, SDF geometry, bounds clamping, and premultiplied-alpha
 //! invariants can be unit-tested on any host.
 
-/// Logical width of the curved glass bevel around exposed edges.
-pub(crate) const RIM: f64 = 16.;
+/// Logical width of the curved convex glass bevel around exposed edges.
+/// Wide enough (~24 pt) that optical Snell refraction stays monotonic without fold-over smearing.
+pub(crate) const RIM: f64 = 24.;
 
 /// Peak inward optical refraction displacement at the outer lip (logical pixels).
-const MAX_REFRACTION_PT: f32 = 18.0;
+/// Kept below half of `RIM` so `dist + disp(dist)` compresses smoothly without folding backwards.
+const MAX_REFRACTION_PT: f32 = 10.5;
 
 /// Tangential radial dome curvature along straight bevel edges (logical pixels),
-/// bending horizontal/vertical lines cleanly inward as they cross the curved glass lip.
-const DOME_PINCH_PT: f32 = 9.5;
+/// smoothly curving horizontal/vertical lines inward as they cross the glass lip.
+const DOME_PINCH_PT: f32 = 6.5;
 
 /// Chromatic dispersion spread (+/- fraction of displacement for R and B channels).
-const DISPERSION_FRAC: f32 = 0.20;
+const DISPERSION_FRAC: f32 = 0.16;
 
 /// Exposed silhouette geometry used for exact analytical SDF distance & surface normals.
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +33,7 @@ pub(crate) enum RimShape {
     ClassicNotch { shoulder: f64, bot_r: f64 },
 }
 
-/// Pre-softened & rim-tone-mapped full-resolution desktop capture slice used for crisp
+/// Pre-softened, rim-tone-mapped full-resolution desktop capture slice used for crisp
 /// convex-bevel refraction on the UI thread.
 #[derive(Clone, Copy)]
 pub(crate) struct GlassBackdrop<'a> {
@@ -40,13 +42,16 @@ pub(crate) struct GlassBackdrop<'a> {
     pub raw: &'a [u32],
 }
 
-/// Gentler optical blur for Liquid Glass so background shapes stay alive behind the crystal body
-/// while still responding smoothly to the user's Blur slider (1..=30 px).
-pub(crate) fn liquid_glass_blur(blur: u32) -> u32 {
+/// Half-resolution box-blur radius for Liquid Glass's crystal-clear interior body.
+/// Much clearer than Frost/Slate so shapes & colors remain alive through the glass
+/// while still scaling smoothly with the user's Blur slider (1..=30 px).
+pub(crate) fn liquid_glass_half_blur_radius(blur: u32) -> usize {
     if blur == 0 {
         0
+    } else if blur <= 6 {
+        1
     } else {
-        ((blur * 3 + 2) / 5).max(1)
+        ((blur as f32 / 7.5).round() as usize).clamp(1, 5)
     }
 }
 
@@ -59,46 +64,52 @@ pub(crate) fn liquid_glass_base_tint(opacity: u32) -> f32 {
     }
     let op = (opacity.clamp(50, 100) as f32) / 100.0;
     let t = ((op - 0.50) / 0.50).clamp(0.0, 1.0);
-    // 70% -> ~0.27, 80% -> ~0.40, 90% -> ~0.58
-    0.16 + 0.66 * t * t
+    // 70% -> ~0.24, 80% -> ~0.38, 90% -> ~0.58
+    0.13 + 0.70 * t * t
 }
 
-/// Applies Apple-style dark Liquid Glass vibrancy and luminance-adaptive scrim to an RGB triplet
-/// (`0.0..=255.0`): boosts chroma so colors behind the glass glow through, keeps dark desktops
-/// deep obsidian-clear, and smoothly deepens absorption over bright white windows so white UI text
-/// stays readable.
-pub(crate) fn tone_map_body(rgb: [f32; 3], opacity: u32) -> [f32; 3] {
+/// Unified Apple dark Liquid Glass vibrancy and luminance-adaptive scrim (`0.0..=255.0`).
+/// Shared between the crystal interior and the curved refracting bevel (with only a tiny
+/// optical edge boost `rim_boost`) so there is never a harsh brightness seam over white windows,
+/// while keeping white, secondary, and tertiary labels legible even over pure `#FFFFFF`.
+#[inline(always)]
+fn tone_map_glass(rgb: [f32; 3], opacity: u32, rim_boost: f32) -> [f32; 3] {
     if opacity >= 100 {
-        return [18.0, 20.0, 25.0];
+        return [16.0, 18.0, 23.0];
     }
     let r0 = rgb[0].clamp(0.0, 255.0);
     let g0 = rgb[1].clamp(0.0, 255.0);
     let b0 = rgb[2].clamp(0.0, 255.0);
     let luma = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
-    let sat = 1.36;
+    let sat = 1.38 + 0.06 * rim_boost;
     let vr = (luma + (r0 - luma) * sat).clamp(0.0, 255.0);
     let vg = (luma + (g0 - luma) * sat).clamp(0.0, 255.0);
     let vb = (luma + (b0 - luma) * sat).clamp(0.0, 255.0);
 
-    let base_tint = liquid_glass_base_tint(opacity);
+    let base_tint = liquid_glass_base_tint(opacity) * (1.0 - 0.08 * rim_boost);
     let luma_n = luma * (1.0 / 255.0);
-    // Bright windows behind Wisp receive extra dark glass absorption so white labels stay crisp;
-    // dark browser bars stay deep obsidian-clear instead of washing into milky gray.
-    let tint_a = (base_tint + 0.36 * luma_n * luma_n).clamp(0.0, 0.84);
+    // Smooth luminance-adaptive absorption: dark browser chrome stays gleaming crystal-clear,
+    // while bright white windows damp down to ~#565a62 so tertiary timestamps remain readable.
+    let bright_damp = (0.48 - 0.04 * rim_boost) * luma_n * luma_n;
+    let tint_a = (base_tint + bright_damp).clamp(0.0, 0.86);
     let keep = 1.0 - tint_a;
     let inv_l = 1.0 - luma_n;
-    let dark_lift = inv_l * inv_l * (1.0 - base_tint) * 4.0;
+    let dark_lift = inv_l * inv_l * (1.0 - base_tint) * (3.5 + 2.5 * rim_boost);
     [
         (vr * keep + 14.0 * tint_a + dark_lift).clamp(0.0, 255.0),
-        (vg * keep + 15.0 * tint_a + dark_lift * 1.05).clamp(0.0, 255.0),
-        (vb * keep + 20.0 * tint_a + dark_lift * 1.15).clamp(0.0, 255.0),
+        (vg * keep + 16.0 * tint_a + dark_lift * 1.05).clamp(0.0, 255.0),
+        (vb * keep + 21.0 * tint_a + dark_lift * 1.15).clamp(0.0, 255.0),
     ]
 }
 
-/// Fast 1-pass separable 3-tap soft filter (`[1, 2, 1] / 4`) + Liquid Glass rim vibrancy/scrim
-/// run on the background worker thread so refracted text/icons inside the curved glass bevel
-/// look silky molten with minimal UI-thread work. Reuses `tmp` and `out` with zero steady-state
-/// allocations.
+/// Interior crystal-body tone map used by `frost_liquid_glass_into`.
+pub(crate) fn tone_map_body(rgb: [f32; 3], opacity: u32) -> [f32; 3] {
+    tone_map_glass(rgb, opacity, 0.0)
+}
+
+/// Fast 2-pass separable 3-tap soft filter (`[1, 2, 1] / 4`) + unified Liquid Glass rim tone map
+/// run on the background worker thread. Produces a silky ~1.8 px optical buffer that transitions
+/// seamlessly into the crystal interior without harsh sharp-vs-blurry bands or per-frame heap allocs.
 pub(crate) fn prepare_rim_backdrop_into(
     src: &[u32],
     w: usize,
@@ -108,9 +119,8 @@ pub(crate) fn prepare_rim_backdrop_into(
     out: &mut Vec<u32>,
 ) {
     let n = w.saturating_mul(h);
-    let rim_base_tint = liquid_glass_base_tint(opacity) * 0.62;
     let map_px = |r: u32, g: u32, b: u32| -> u32 {
-        let [mr, mg, mb] = tone_map_rim_sample(r as f32, g as f32, b as f32, rim_base_tint);
+        let [mr, mg, mb] = tone_map_glass([r as f32, g as f32, b as f32], opacity, 1.0);
         0xff00_0000
             | (((mr + 0.5) as u32).min(255) << 16)
             | (((mg + 0.5) as u32).min(255) << 8)
@@ -128,23 +138,49 @@ pub(crate) fn prepare_rim_backdrop_into(
     }
     tmp.resize(n, 0);
     out.resize(n, 0);
-    // Horizontal [1, 2, 1] / 4 pass
-    for y in 0..h {
-        let row = &src[y * w..y * w + w];
-        let dst = &mut tmp[y * w..y * w + w];
-        dst[0] = row[0];
-        dst[w - 1] = row[w - 1];
-        for x in 1..w - 1 {
-            let a = row[x - 1];
-            let b = row[x];
-            let c = row[x + 1];
-            let r = (((a >> 16) & 255) + (((b >> 16) & 255) << 1) + ((c >> 16) & 255) + 2) >> 2;
-            let g = (((a >> 8) & 255) + (((b >> 8) & 255) << 1) + ((c >> 8) & 255) + 2) >> 2;
-            let bl = ((a & 255) + ((b & 255) << 1) + (c & 255) + 2) >> 2;
-            dst[x] = 0xff00_0000 | (r << 16) | (g << 8) | bl;
+
+    let pass_h = |input: &[u32], dst_all: &mut [u32]| {
+        for y in 0..h {
+            let row = &input[y * w..y * w + w];
+            let dst = &mut dst_all[y * w..y * w + w];
+            dst[0] = row[0];
+            dst[w - 1] = row[w - 1];
+            for x in 1..w - 1 {
+                let a = row[x - 1];
+                let b = row[x];
+                let c = row[x + 1];
+                let r = (((a >> 16) & 255) + (((b >> 16) & 255) << 1) + ((c >> 16) & 255) + 2) >> 2;
+                let g = (((a >> 8) & 255) + (((b >> 8) & 255) << 1) + ((c >> 8) & 255) + 2) >> 2;
+                let bl = ((a & 255) + ((b & 255) << 1) + (c & 255) + 2) >> 2;
+                dst[x] = 0xff00_0000 | (r << 16) | (g << 8) | bl;
+            }
         }
-    }
-    // Vertical [1, 2, 1] / 4 pass + rim vibrancy/adaptive scrim
+    };
+    let pass_v = |input: &[u32], dst_all: &mut [u32]| {
+        dst_all[..w].copy_from_slice(&input[..w]);
+        dst_all[(h - 1) * w..h * w].copy_from_slice(&input[(h - 1) * w..h * w]);
+        for y in 1..h - 1 {
+            let prev = &input[(y - 1) * w..y * w];
+            let curr = &input[y * w..(y + 1) * w];
+            let next = &input[(y + 1) * w..(y + 2) * w];
+            let dst = &mut dst_all[y * w..(y + 1) * w];
+            for x in 0..w {
+                let a = prev[x];
+                let b = curr[x];
+                let c = next[x];
+                let r = (((a >> 16) & 255) + (((b >> 16) & 255) << 1) + ((c >> 16) & 255) + 2) >> 2;
+                let g = (((a >> 8) & 255) + (((b >> 8) & 255) << 1) + ((c >> 8) & 255) + 2) >> 2;
+                let bl = ((a & 255) + ((b & 255) << 1) + (c & 255) + 2) >> 2;
+                dst[x] = 0xff00_0000 | (r << 16) | (g << 8) | bl;
+            }
+        }
+    };
+
+    // Pass 1: src -> tmp -> out
+    pass_h(src, tmp);
+    pass_v(tmp, out);
+    // Pass 2: out -> tmp -> out (with unified rim tone-map on final vertical write)
+    pass_h(out, tmp);
     for (dst, &p) in out[..w].iter_mut().zip(&tmp[..w]) {
         *dst = map_px((p >> 16) & 255, (p >> 8) & 255, p & 255);
     }
@@ -169,26 +205,6 @@ pub(crate) fn prepare_rim_backdrop_into(
             dst[x] = map_px(r, g, bl);
         }
     }
-}
-
-#[inline(always)]
-fn tone_map_rim_sample(r0: f32, g0: f32, b0: f32, rim_base_tint: f32) -> [f32; 3] {
-    let luma = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
-    let sat = 1.42;
-    let vr = (luma + (r0 - luma) * sat).clamp(0.0, 255.0);
-    let vg = (luma + (g0 - luma) * sat).clamp(0.0, 255.0);
-    let vb = (luma + (b0 - luma) * sat).clamp(0.0, 255.0);
-
-    let luma_n = luma * (1.0 / 255.0);
-    let tint_a = (rim_base_tint + 0.26 * luma_n * luma_n).clamp(0.0, 0.74);
-    let keep = 1.0 - tint_a;
-    let inv_l = 1.0 - luma_n;
-    let lift = inv_l * inv_l * (1.0 - rim_base_tint) * 6.0;
-    [
-        (vr * keep + 16.0 * tint_a + lift).clamp(0.0, 255.0),
-        (vg * keep + 18.0 * tint_a + lift * 1.05).clamp(0.0, 255.0),
-        (vb * keep + 24.0 * tint_a + lift * 1.15).clamp(0.0, 255.0),
-    ]
 }
 
 /// Fast clamped single-channel bilinear sample (`0.0..=255.0`).
@@ -408,30 +424,30 @@ fn fast_gauss(x: f32) -> f32 {
 /// Computes the directional specular rim lighting factor from the outward normal `(ox, oy)`
 /// and logical distance `dist_pt` from the glass boundary using polynomial math (zero `powf`/`exp`).
 /// Captures Apple Liquid Glass's signature razor-crisp opposing top-left & bottom-right catch-lights
-/// backed by an ultra-thin outer dark glass edge for physical thickness and zero milky inner fog.
+/// with a refined outer glass edge and zero milky inner fog.
 #[inline(always)]
 pub(crate) fn directional_specular(ox: f32, oy: f32, dist_pt: f32) -> (f32, f32, f32) {
     let key = (ox * -0.58 + oy * -0.815).max(0.0);
     let bounce = (ox * 0.58 + oy * 0.815).max(0.0);
     let k2 = key * key;
     let b2 = bounce * bounce;
-    let key_pow = 0.30 * key + 0.70 * k2; // crisp directional specular lobe
-    let dir_spec = 0.065 + 0.80 * key_pow + 0.58 * b2;
+    let key_pow = 0.28 * key + 0.72 * k2;
+    let dir_spec = 0.11 + 0.82 * key_pow + 0.60 * b2;
 
-    // Razor-crisp jewel-like specular edge line (~1.1 pt) inset slightly behind the outer dark contour.
-    let edge_d = (dist_pt - 1.25) * (1.0 / 0.50);
-    let crisp_rim = fast_gauss(edge_d) * dir_spec * 0.94;
+    // Razor-crisp jewel-like specular edge line (~1.1 pt) right inside the subtle outer contour.
+    let edge_d = (dist_pt - 0.95) * (1.0 / 0.52);
+    let crisp_rim = fast_gauss(edge_d) * dir_spec * 0.92;
 
-    // Ultra-tight localized caustic glint (~3 pt) strictly behind the bright diagonal arcs (zero ambient fog).
-    let glow_t = (1.0 - (dist_pt - 1.2).max(0.0) * (1.0 / 3.2)).clamp(0.0, 1.0);
-    let bevel_glow = glow_t * glow_t * (0.052 * k2 + 0.034 * b2);
+    // Tight localized caustic glint (~3.2 pt) strictly behind the bright diagonal arcs (zero ambient fog).
+    let glow_t = (1.0 - (dist_pt - 0.95).max(0.0) * (1.0 / 3.2)).clamp(0.0, 1.0);
+    let bevel_glow = glow_t * glow_t * (0.065 * k2 + 0.042 * b2);
 
-    // Outer dark glass thickness rim (0..0.8 pt) + subtle dark refractive trough (~5.2 pt).
-    let outer_d = (dist_pt - 0.25) * (1.0 / 0.48);
-    let outer_dark = fast_gauss(outer_d) * 0.44;
-    let trough_d = (dist_pt - 5.2) * (1.0 / 2.1);
-    let inner_trough = fast_gauss(trough_d) * 0.09 * (1.0 - 0.45 * key);
-    let shade_dark = (outer_dark + inner_trough).min(0.50);
+    // Subtle outer dark glass separation (0..0.55 pt) + gentle inner optical depth trough (~5.5 pt).
+    let outer_d = (dist_pt - 0.18) * (1.0 / 0.36);
+    let outer_dark = fast_gauss(outer_d) * 0.22;
+    let trough_d = (dist_pt - 5.5) * (1.0 / 2.4);
+    let inner_trough = fast_gauss(trough_d) * 0.065 * (1.0 - 0.45 * key);
+    let shade_dark = (outer_dark + inner_trough).min(0.32);
 
     (crisp_rim, bevel_glow, shade_dark)
 }
@@ -463,11 +479,12 @@ pub(crate) fn shade_rim_pixel(
     let u = (1.0 - dist_pt * (1.0 / RIM as f32)).clamp(0.0, 1.0);
     let mask = rim_mask.clamp(0.0, 1.0) * reveal;
 
-    let refract_mix = u * u * (3.0 - 2.0 * u) * 0.92 * mask;
+    // Smooth seamless blend from crystal interior into the refracted curved glass bevel.
+    let refract_mix = u * u * (3.0 - 2.0 * u) * 0.94 * mask;
     let (crisp_rim, bevel_glow, inner_shade) = directional_specular(-nx, -ny, dist_pt);
 
     let spec = ((crisp_rim + bevel_glow) * mask + overhead_sheen * reveal).clamp(0.0, 0.94);
-    let shade = (1.0 - inner_shade * mask).clamp(0.50, 1.0);
+    let shade = (1.0 - inner_shade * mask).clamp(0.65, 1.0);
 
     let mut r = ((base >> 16) & 255) as f32;
     let mut g = ((base >> 8) & 255) as f32;
@@ -488,9 +505,9 @@ pub(crate) fn shade_rim_pixel(
     (alpha << 24) | (ro << 16) | (go << 8) | bo
 }
 
-/// Applies the Liquid Glass surface sheen, convex edge lens refraction (with micro chromatic
-/// dispersion), and directional specular rim in-place on `pixels` before page content and final
-/// silhouette clipping. Allocates zero heap memory per frame.
+/// Applies the Liquid Glass surface sheen, non-folding convex edge lens refraction (with subtle
+/// chromatic dispersion), and directional specular rim in-place on `pixels` before page content
+/// and final silhouette clipping. Allocates zero heap memory per frame.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_glass(
     pixels: &mut [u32],
@@ -544,12 +561,12 @@ pub(crate) fn apply_glass(
     for (y, row) in pixels.chunks_exact_mut(stride).take(height).enumerate() {
         let py = y as f32 + 0.5;
         let overhead_sheen = if is_island {
-            let t = (1.0 - py / (h_f * 0.28)).clamp(0.0, 1.0);
-            t * t * 0.013
+            let t = (1.0 - py / (h_f * 0.34)).clamp(0.0, 1.0);
+            t * t * 0.022
         } else {
             let t_top = (py / (18.0 * scale)).clamp(0.0, 1.0);
-            let t_bot = (1.0 - py / (h_f * 0.36)).clamp(0.0, 1.0);
-            t_top * t_bot * t_bot * 0.010
+            let t_bot = (1.0 - py / (h_f * 0.38)).clamp(0.0, 1.0);
+            t_top * t_bot * t_bot * 0.015
         };
 
         let in_top_band = is_island && py < band + 2.0;
@@ -632,11 +649,14 @@ pub(crate) fn apply_glass(
 
             let refracted = valid_bg.map(|bg| {
                 let u = (1.0 - dist * inv_band).clamp(0.0, 1.0);
-                let lens = u * u * (0.22 + 0.78 * u) * rim_mask;
+                let u2 = u * u;
+                // Smooth monotonic Snell curve (~u^2.6) that compresses gently without folding over.
+                let lens = u2 * (0.40 + 0.60 * u) * rim_mask;
                 let disp = max_disp * lens;
                 let cx_rel = (px - cx_f) * inv_half_w;
-                let pinch_x = -cx_rel * (1.0 - nx.abs()) * max_pinch * lens;
-                let pinch_y = -cy_rel * (1.0 - ny.abs()) * max_pinch * lens;
+                let pinch = u2 * (0.70 + 0.30 * u) * rim_mask;
+                let pinch_x = -cx_rel * (1.0 - nx.abs()) * max_pinch * pinch;
+                let pinch_y = -cy_rel * (1.0 - ny.abs()) * max_pinch * pinch;
                 let dx_base = nx * disp + pinch_x;
                 let dy_base = ny * disp + pinch_y;
                 let bx = bg_ox + x as f32;
@@ -707,7 +727,7 @@ mod tests {
     fn liquid_glass_preserves_premultiplied_alpha() {
         let base = (0x80u32 << 24) | (0x40 << 16) | (0x30 << 8) | 0x20;
         for (nx, ny) in [(0.7, 0.7), (-0.7, -0.7), (1.0, 0.0), (0.0, -1.0)] {
-            let rim = shade_rim_pixel(base, None, 1.0, nx, ny, 1.0, 1.0, 1.0, 0.03);
+            let rim = shade_rim_pixel(base, None, 1.0, nx, ny, 1.0, 1.0, 1.0, 0.02);
             let a = rim >> 24;
             assert_eq!(a, 0x80);
             assert!(((rim >> 16) & 255) <= a);
@@ -725,7 +745,7 @@ mod tests {
                 1.0,
                 1.0,
                 1.0,
-                0.03
+                0.02
             ),
             0
         );
@@ -736,21 +756,21 @@ mod tests {
         let base = 0xff14_1519;
         let shape = RimShape::Island {
             x0: 0.0,
-            x1: 80.0,
+            x1: 120.0,
             top_r: 18.0,
             bot_r: 18.0,
         };
-        let mut collapsed = vec![base; 80 * 80];
-        apply_glass(&mut collapsed, 80, 80, 80, 1.0, 0.0, shape, None);
+        let mut collapsed = vec![base; 120 * 100];
+        apply_glass(&mut collapsed, 120, 120, 100, 1.0, 0.0, shape, None);
         assert!(collapsed.iter().all(|&p| p == base));
 
-        let mut expanded = vec![base; 80 * 80];
-        apply_glass(&mut expanded, 80, 80, 80, 1.0, 1.0, shape, None);
-        // Bottom-center interior is far from rim and below overhead dome sheen.
-        assert_eq!(expanded[60 * 80 + 40], base);
+        let mut expanded = vec![base; 120 * 100];
+        apply_glass(&mut expanded, 120, 120, 100, 1.0, 1.0, shape, None);
+        // Deep center-bottom interior is past RIM (24 pt) and below overhead dome sheen.
+        assert_eq!(expanded[65 * 120 + 60], base);
         // Top-left corner gets bright directional specular highlight.
-        let top_left = expanded[6 * 80 + 6];
-        let top_right = expanded[6 * 80 + 73];
+        let top_left = expanded[6 * 120 + 6];
+        let top_right = expanded[6 * 120 + 113];
         assert!((top_left & 255) > (base & 255));
         assert!(
             (top_left & 255) > (top_right & 255),
@@ -769,18 +789,22 @@ mod tests {
         apply_glass(&mut pixels, 120, 120, 80, 1.0, 1.0, shape, None);
         // Row y = 0 center (attached to top monitor bezel) must stay untouched.
         assert_eq!(pixels[60], base);
-        // Bottom edge center (exposed glass rim, at the crisp specular peak ~1.25 pt inward) must receive highlight.
+        // Bottom edge center (exposed glass rim) must receive highlight.
         assert!((pixels[78 * 120 + 60] & 255) > (base & 255));
-        // Left vertical side (exposed glass rim, ~1.25 pt inside shoulder=6) must receive highlight.
+        // Left vertical side (exposed glass rim) must receive highlight.
         assert!((pixels[40 * 120 + 7] & 255) > (base & 255));
     }
 
     #[test]
-    fn tone_map_keeps_white_windows_legible_and_dark_windows_clear() {
+    fn tone_map_keeps_white_windows_legible_and_seam_free() {
         let dark_out = tone_map_body([48.0, 50.0, 56.0], 70);
-        assert!(dark_out[0] > 30.0 && dark_out[0] < 65.0);
-        let white_out = tone_map_body([255.0, 255.0, 255.0], 70);
-        assert!(white_out[0] < 130.0 && white_out[0] > 75.0);
+        assert!(dark_out[0] > 32.0 && dark_out[0] < 62.0);
+        let white_body = tone_map_body([255.0, 255.0, 255.0], 70);
+        let white_rim = tone_map_glass([255.0, 255.0, 255.0], 70, 1.0);
+        // Pure white behind panel damps below 100 so tertiary timestamps stay readable,
+        // and rim stays visually seamless with the body (no bright picture-frame jump).
+        assert!(white_body[0] < 100.0 && white_body[0] > 60.0);
+        assert!((white_rim[0] - white_body[0]).abs() < 22.0);
     }
 
     #[test]
@@ -791,7 +815,6 @@ mod tests {
         prepare_rim_backdrop_into(&src, 16, 12, 70, &mut tmp, &mut out);
         assert_eq!(out.len(), 16 * 12);
         assert!(out.iter().all(|&p| (p >> 24) == 0xff));
-        // Uniform colored input produces uniform vibrant glass output.
         assert!(out.iter().all(|&p| p == out[0]));
     }
 }

@@ -7289,9 +7289,10 @@ impl BackdropWorker {
         Self { tx }
     }
 }
-/// Liquid Glass frosted interior body from a screen capture `src` (w×h): uses gentler optical blur
-/// plus Apple-style vibrancy and luminance-adaptive dark glass scrim so dark desktops stay clear
-/// while bright windows remain readable. Reuses caller-owned scratch buffers (zero heap allocs).
+/// Liquid Glass crystal interior body from a screen capture `src` (w×h): blurs at half resolution
+/// (much clearer than Frost/Slate's quarter-res cloud blur so shapes & colors remain alive through
+/// the glass) and applies unified vibrancy + luminance-adaptive dark glass scrim. Reuses
+/// caller-owned scratch buffers with zero steady-state heap allocations.
 #[allow(clippy::too_many_arguments)]
 fn frost_liquid_glass_into(
     src: &[u32],
@@ -7307,11 +7308,11 @@ fn frost_liquid_glass_into(
     let n = w * h;
     if opacity >= 100 {
         out.clear();
-        out.resize(n, 0xff12_1419);
+        out.resize(n, 0xff10_1217);
         return;
     }
-    let eff_blur = liquid_glass::liquid_glass_blur(blur);
-    if eff_blur == 0 || w < 8 || h < 8 {
+    let radius = liquid_glass::liquid_glass_half_blur_radius(blur);
+    if radius == 0 || w < 4 || h < 4 {
         out.clear();
         out.reserve(src.len());
         out.extend(src.iter().map(|&p| {
@@ -7330,33 +7331,31 @@ fn frost_liquid_glass_into(
         }));
         return;
     }
-    let (sw, sh) = (w / 4, h / 4);
+    let (sw, sh) = (w / 2, h / 2);
     small.resize(sw * sh, [0f32; 3]);
     for y in 0..sh {
-        let sy = y * 4;
+        let row0 = &src[y * 2 * w..y * 2 * w + w];
+        let row1 = &src[(y * 2 + 1) * w..(y * 2 + 1) * w + w];
+        let dst = &mut small[y * sw..y * sw + sw];
         for x in 0..sw {
-            let sx = x * 4;
-            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-            for dy in 0..4 {
-                for &p in &src[(sy + dy) * w + sx..][..4] {
-                    r += (p >> 16) & 255;
-                    g += (p >> 8) & 255;
-                    b += p & 255;
-                }
-            }
-            small[y * sw + x] = [r as f32 * 0.0625, g as f32 * 0.0625, b as f32 * 0.0625];
+            let sx = x * 2;
+            let (a, b, c, d) = (row0[sx], row0[sx + 1], row1[sx], row1[sx + 1]);
+            let r = ((a >> 16) & 255) + ((b >> 16) & 255) + ((c >> 16) & 255) + ((d >> 16) & 255);
+            let g = ((a >> 8) & 255) + ((b >> 8) & 255) + ((c >> 8) & 255) + ((d >> 8) & 255);
+            let bl = (a & 255) + (b & 255) + (c & 255) + (d & 255);
+            dst[x] = [r as f32 * 0.25, g as f32 * 0.25, bl as f32 * 0.25];
         }
     }
-    let r = ((eff_blur as f32 / 4.).round() as usize).max(1);
+    let passes = if blur <= 5 { 1 } else { 2 };
     line.resize(sw.max(sh), [0f32; 3]);
-    for _ in 0..3 {
-        box_blur(small, sw, sh, r, line);
+    for _ in 0..passes {
+        box_blur(small, sw, sh, radius, line);
     }
     for px in small.iter_mut() {
         *px = liquid_glass::tone_map_body(*px, opacity);
     }
     let axis = |v: usize, n: usize| {
-        let f = ((v as f32 + 0.5) * 0.25 - 0.5).clamp(0., (n - 1) as f32);
+        let f = ((v as f32 + 0.5) * 0.5 - 0.5).clamp(0., (n - 1) as f32);
         let i = f as usize;
         (i, (i + 1).min(n - 1), f - i as f32)
     };
