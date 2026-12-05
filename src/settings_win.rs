@@ -1486,9 +1486,16 @@ impl SettingsWindow {
                     22.,
                     false,
                 );
+                let appearance_sub = if state.settings.bg_style
+                    == crate::settings::BG_STYLE_LIQUID_GLASS
+                {
+                    "Panel backdrop theme, frost blur, and opacity. Liquid Glass also styles the closed pill."
+                } else {
+                    "Panel backdrop theme, frost blur, and opacity. Closed notch stays pure black."
+                };
                 draw_c_text(
                     3,
-                    "Panel backdrop theme, frost blur, and opacity. Closed notch stays pure black.",
+                    appearance_sub,
                     SECONDARY,
                     CONTENT_X,
                     79.,

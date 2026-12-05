@@ -261,7 +261,7 @@ impl State {
         let style = self.settings.bg_style;
         let wanted = !hwnd.is_null()
             && self.fullscreen_mode == FullscreenMode::None
-            && bg_theme_reveal(style, self.progress, self.notice_t) > 0.001
+            && bg_theme_reveal(style, self.progress, self.notice_t, self.mini_t) > 0.001
             && needs_backdrop_capture(
                 self.smoke,
                 style,
@@ -271,6 +271,7 @@ impl State {
         use std::sync::atomic::Ordering;
         if !wanted {
             if self.backdrop_has_frame
+                || self.backdrop_capture_h != 0
                 || self.backdrop_at.is_some()
                 || self.backdrop_active_until.is_some()
                 || self.backdrop_params_dirty
@@ -280,6 +281,7 @@ impl State {
                 }
                 self.backdrop_ready.store(false, Ordering::Release);
                 self.backdrop_has_frame = false;
+                self.backdrop_capture_h = 0;
                 self.backdrop_params_dirty = false;
                 self.backdrop_at = None;
                 self.backdrop_active_until = None;
@@ -289,31 +291,38 @@ impl State {
         let Some(worker) = &self.backdrop_worker else {
             return;
         };
+        let desired_h = backdrop_capture_height(self.progress, self.scale);
+        let need_grow = desired_h > self.backdrop_capture_h;
         let now = std::time::Instant::now();
         let elapsed_ms = self
             .backdrop_at
             .map(|t| now.saturating_duration_since(t).as_millis() as u64);
-        let Some(capture_screen) = backdrop_capture_action(
-            self.backdrop_has_frame,
-            self.backdrop_params_dirty,
-            resizing,
-            in_motion,
-            active,
-            elapsed_ms,
-        ) else {
+        let Some(capture_screen) = (if need_grow {
+            Some(true)
+        } else {
+            backdrop_capture_action(
+                self.backdrop_has_frame,
+                self.backdrop_params_dirty,
+                resizing,
+                in_motion,
+                active,
+                elapsed_ms,
+            )
+        }) else {
             return;
         };
         if self.backdrop_busy.swap(true, Ordering::AcqRel) {
             return;
         }
-        let force_output = !self.backdrop_has_frame;
+        let force_output = !self.backdrop_has_frame || need_grow;
         let wake_on_ready = !active || self.backdrop_params_dirty || force_output;
         if capture_screen {
             self.backdrop_at = Some(now);
         }
         self.backdrop_params_dirty = false;
         let w = self.stride;
-        let h = ((DIB_H * self.scale).ceil() as usize).max(16);
+        let h = desired_h;
+        self.backdrop_capture_h = h;
         let x0 = (GetSystemMetrics(0) - w as i32) / 2;
         let y0 = self.px(self.top_y_now());
         let tint = self
