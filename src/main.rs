@@ -1256,10 +1256,10 @@ struct State {
     bg_custom_pixels: Option<(usize, usize, Vec<u32>)>,
     bg_custom_worker: Option<CustomBgWorker>,
     bg_custom_gen: u64,
-    /// Frosted glass: the blurred, tinted capture `(bw, bh, pixels)` of what is behind the panel
+    /// Frosted glass: the blurred, tinted capture (`BackdropFrame`) of what is behind the panel
     /// (opaque), captured via Windows Magnification API excluding Wisp's own window so frames never
     /// ghost or stall the UI thread.
-    backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
+    backdrop: std::sync::Arc<std::sync::Mutex<Option<BackdropFrame>>>,
     backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_worker: Option<BackdropWorker>,
@@ -1426,8 +1426,7 @@ impl State {
         } else {
             Some(CustomBgWorker::start(wake.clone()))
         };
-        let backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>> =
-            Default::default();
+        let backdrop: std::sync::Arc<std::sync::Mutex<Option<BackdropFrame>>> = Default::default();
         let backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
         let backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
         let backdrop_worker = if smoke {
@@ -5301,11 +5300,13 @@ impl State {
             .as_ref()
             .and_then(|r| r.tint())
             .unwrap_or(rgb(210, 210, 215));
+        let is_liquid_glass = style == settings::BG_STYLE_LIQUID_GLASS;
         let (color, blur) = (
             style_rgb(style, tint),
             settings::effective_bg_blur(style, self.settings.bg_blur),
         );
-        let alpha = self.settings.bg_opacity.clamp(50, 100) * 255 / 100;
+        let opacity = self.settings.bg_opacity.clamp(50, 100);
+        let alpha = opacity * 255 / 100;
         if worker
             .tx
             .send(BackdropJob {
@@ -5317,6 +5318,8 @@ impl State {
                 blur,
                 color,
                 alpha,
+                opacity,
+                liquid_glass: is_liquid_glass,
                 capture_screen,
                 force_output,
                 wake_on_ready,
@@ -7043,6 +7046,33 @@ fn backdrop_capture_origin_changed(last_y0: i32, y0: i32) -> bool {
     last_y0 != y0
 }
 
+struct BackdropFrame {
+    w: usize,
+    h: usize,
+    glass: Vec<u32>,
+    /// Pre-softened, rim-tone-mapped full-res capture for Liquid Glass optical edge refraction.
+    /// `None` for Frost/Aura/Slate so other themes pay zero extra memory or CPU cost.
+    rim_raw: Option<Vec<u32>>,
+}
+
+type FrostKey = (usize, usize, u32, (u32, u32, u32), u32, bool, u32);
+
+/// Clears stale cached capture and published backdrop after a failed screen capture attempt.
+/// Returns `true` if a previously published frame was dropped and the UI should repaint the fallback.
+fn clear_stale_backdrop(
+    last_shot: &mut Vec<u32>,
+    last_dims: &mut (usize, usize),
+    last_y0: &mut i32,
+    last_frost_key: &mut Option<FrostKey>,
+    out: &std::sync::Mutex<Option<BackdropFrame>>,
+) -> bool {
+    last_shot.clear();
+    *last_dims = (0, 0);
+    *last_y0 = i32::MIN;
+    *last_frost_key = None;
+    out.lock().ok().is_some_and(|mut b| b.take().is_some())
+}
+
 struct BackdropJob {
     exclude_hwnd: usize,
     x0: i32,
@@ -7052,6 +7082,8 @@ struct BackdropJob {
     blur: u32,
     color: (u32, u32, u32),
     alpha: u32,
+    opacity: u32,
+    liquid_glass: bool,
     capture_screen: bool,
     force_output: bool,
     wake_on_ready: bool,
@@ -7061,7 +7093,7 @@ struct BackdropWorker {
 }
 impl BackdropWorker {
     fn start(
-        out: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
+        out: std::sync::Arc<std::sync::Mutex<Option<BackdropFrame>>>,
         busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
         ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
         wake: std::sync::Arc<WakeEvent>,
@@ -7074,8 +7106,10 @@ impl BackdropWorker {
                 let mut last_shot: Vec<u32> = Vec::new();
                 let mut last_dims: (usize, usize) = (0, 0);
                 let mut last_y0: i32 = i32::MIN;
-                let mut last_frost_key: Option<(usize, usize, u32, (u32, u32, u32), u32)> = None;
+                let mut last_frost_key: Option<FrostKey> = None;
                 let mut scratch_glass: Vec<u32> = Vec::new();
+                let mut scratch_rim_tmp: Vec<u32> = Vec::new();
+                let mut scratch_rim_raw: Vec<u32> = Vec::new();
                 let mut scratch_small: Vec<[f32; 3]> = Vec::new();
                 let mut scratch_line: Vec<[f32; 3]> = Vec::new();
                 let mut scratch_x_lut: Vec<(usize, usize, f32)> = Vec::new();
@@ -7104,56 +7138,127 @@ impl BackdropWorker {
                             right: job.x0 + job.w as i32,
                             bottom: job.y0 + job.h as i32,
                         };
-                        if let Some(shot) = grabber.grab(area, job.exclude_hwnd as Hwnd) {
-                            if shot.len() == job.w * job.h {
-                                if origin_changed || last_dims != dims || last_shot.as_slice() != shot
-                                {
-                                    last_shot.clear();
-                                    last_shot.extend_from_slice(shot);
-                                    last_dims = dims;
-                                    last_y0 = job.y0;
-                                    shot_changed = true;
-                                }
+                        if let Some(shot) = grabber
+                            .grab(area, job.exclude_hwnd as Hwnd)
+                            .filter(|s| s.len() == job.w * job.h)
+                        {
+                            if origin_changed || last_dims != dims || last_shot.as_slice() != shot {
+                                last_shot.clear();
+                                last_shot.extend_from_slice(shot);
+                                last_dims = dims;
+                                last_y0 = job.y0;
+                                shot_changed = true;
                             }
-                        } else if !grabber.failed && !logged_no_frame {
-                            logged_no_frame = true;
-                            diagnostics::info(
-                                "backdrop",
-                                "Magnifier capture returned no frame; using native translucent backdrop",
-                            );
+                        } else {
+                            if !grabber.failed && !logged_no_frame {
+                                logged_no_frame = true;
+                                diagnostics::info(
+                                    "backdrop",
+                                    "Magnifier capture returned no frame; using native translucent backdrop",
+                                );
+                            }
+                            if clear_stale_backdrop(
+                                &mut last_shot,
+                                &mut last_dims,
+                                &mut last_y0,
+                                &mut last_frost_key,
+                                &out,
+                            ) {
+                                ready.store(true, std::sync::atomic::Ordering::Release);
+                                wake.signal();
+                            }
                         }
                     }
-                    let frost_key = (job.w, job.h, job.blur, job.color, job.alpha);
+                    let frost_key = (
+                        job.w,
+                        job.h,
+                        job.blur,
+                        job.color,
+                        job.alpha,
+                        job.liquid_glass,
+                        job.opacity,
+                    );
                     if last_dims == dims
                         && last_shot.len() == job.w * job.h
                         && (force_output || shot_changed || last_frost_key != Some(frost_key))
                     {
-                        frost_into(
-                            &last_shot,
-                            job.w,
-                            job.h,
-                            job.blur,
-                            job.color,
-                            job.alpha,
-                            &mut scratch_glass,
-                            &mut scratch_small,
-                            &mut scratch_line,
-                            &mut scratch_x_lut,
-                        );
+                        if job.liquid_glass {
+                            frost_liquid_glass_into(
+                                &last_shot,
+                                job.w,
+                                job.h,
+                                job.blur,
+                                job.opacity,
+                                &mut scratch_glass,
+                                &mut scratch_small,
+                                &mut scratch_line,
+                                &mut scratch_x_lut,
+                            );
+                            liquid_glass::prepare_rim_backdrop_into(
+                                &last_shot,
+                                job.w,
+                                job.h,
+                                job.opacity,
+                                &mut scratch_rim_tmp,
+                                &mut scratch_rim_raw,
+                            );
+                        } else {
+                            frost_into(
+                                &last_shot,
+                                job.w,
+                                job.h,
+                                job.blur,
+                                job.color,
+                                job.alpha,
+                                &mut scratch_glass,
+                                &mut scratch_small,
+                                &mut scratch_line,
+                                &mut scratch_x_lut,
+                            );
+                        }
                         last_frost_key = Some(frost_key);
                         let mut changed = false;
                         if let Ok(mut b) = out.lock() {
                             match b.as_mut() {
-                                Some((bw, bh, prev)) => {
-                                    if *bw != job.w || *bh != job.h || *prev != scratch_glass {
-                                        *bw = job.w;
-                                        *bh = job.h;
-                                        std::mem::swap(prev, &mut scratch_glass);
+                                Some(prev) => {
+                                    let rim_changed = if job.liquid_glass {
+                                        prev.rim_raw.as_deref() != Some(scratch_rim_raw.as_slice())
+                                    } else {
+                                        prev.rim_raw.is_some()
+                                    };
+                                    if prev.w != job.w
+                                        || prev.h != job.h
+                                        || prev.glass != scratch_glass
+                                        || rim_changed
+                                    {
+                                        prev.w = job.w;
+                                        prev.h = job.h;
+                                        std::mem::swap(&mut prev.glass, &mut scratch_glass);
+                                        if job.liquid_glass {
+                                            match prev.rim_raw.as_mut() {
+                                                Some(prev_rim) => {
+                                                    std::mem::swap(prev_rim, &mut scratch_rim_raw);
+                                                }
+                                                None => {
+                                                    prev.rim_raw =
+                                                        Some(std::mem::take(&mut scratch_rim_raw));
+                                                }
+                                            }
+                                        } else {
+                                            prev.rim_raw = None;
+                                        }
                                         changed = true;
                                     }
                                 }
                                 None => {
-                                    *b = Some((job.w, job.h, std::mem::take(&mut scratch_glass)));
+                                    *b = Some(BackdropFrame {
+                                        w: job.w,
+                                        h: job.h,
+                                        glass: std::mem::take(&mut scratch_glass),
+                                        rim_raw: job
+                                            .liquid_glass
+                                            .then(|| std::mem::take(&mut scratch_rim_raw)),
+                                    });
                                     changed = true;
                                 }
                             }
@@ -7170,6 +7275,97 @@ impl BackdropWorker {
             })
             .ok();
         Self { tx }
+    }
+}
+/// Liquid Glass frosted interior body from a screen capture `src` (w×h): uses gentler optical blur
+/// plus Apple-style vibrancy and luminance-adaptive dark glass scrim so dark desktops stay clear
+/// while bright windows remain readable. Reuses caller-owned scratch buffers (zero heap allocs).
+#[allow(clippy::too_many_arguments)]
+fn frost_liquid_glass_into(
+    src: &[u32],
+    w: usize,
+    h: usize,
+    blur: u32,
+    opacity: u32,
+    out: &mut Vec<u32>,
+    small: &mut Vec<[f32; 3]>,
+    line: &mut Vec<[f32; 3]>,
+    x_lut: &mut Vec<(usize, usize, f32)>,
+) {
+    let n = w * h;
+    if opacity >= 100 {
+        out.clear();
+        out.resize(n, 0xff12_1419);
+        return;
+    }
+    let eff_blur = liquid_glass::liquid_glass_blur(blur);
+    if eff_blur == 0 || w < 8 || h < 8 {
+        out.clear();
+        out.reserve(src.len());
+        out.extend(src.iter().map(|&p| {
+            let [r, g, b] = liquid_glass::tone_map_body(
+                [
+                    ((p >> 16) & 255) as f32,
+                    ((p >> 8) & 255) as f32,
+                    (p & 255) as f32,
+                ],
+                opacity,
+            );
+            0xff00_0000
+                | (((r + 0.5) as u32).min(255) << 16)
+                | (((g + 0.5) as u32).min(255) << 8)
+                | ((b + 0.5) as u32).min(255)
+        }));
+        return;
+    }
+    let (sw, sh) = (w / 4, h / 4);
+    small.resize(sw * sh, [0f32; 3]);
+    for y in 0..sh {
+        let sy = y * 4;
+        for x in 0..sw {
+            let sx = x * 4;
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for dy in 0..4 {
+                for &p in &src[(sy + dy) * w + sx..][..4] {
+                    r += (p >> 16) & 255;
+                    g += (p >> 8) & 255;
+                    b += p & 255;
+                }
+            }
+            small[y * sw + x] = [r as f32 * 0.0625, g as f32 * 0.0625, b as f32 * 0.0625];
+        }
+    }
+    let r = ((eff_blur as f32 / 4.).round() as usize).max(1);
+    line.resize(sw.max(sh), [0f32; 3]);
+    for _ in 0..3 {
+        box_blur(small, sw, sh, r, line);
+    }
+    for px in small.iter_mut() {
+        *px = liquid_glass::tone_map_body(*px, opacity);
+    }
+    let axis = |v: usize, n: usize| {
+        let f = ((v as f32 + 0.5) * 0.25 - 0.5).clamp(0., (n - 1) as f32);
+        let i = f as usize;
+        (i, (i + 1).min(n - 1), f - i as f32)
+    };
+    x_lut.clear();
+    x_lut.extend((0..w).map(|x| axis(x, sw)));
+    out.resize(n, 0);
+    for y in 0..h {
+        let (y0, y1, ty) = axis(y, sh);
+        let row0 = &small[y0 * sw..y0 * sw + sw];
+        let row1 = &small[y1 * sw..y1 * sw + sw];
+        let dst_row = &mut out[y * w..y * w + w];
+        for (dst, &(x0, x1, tx)) in dst_row.iter_mut().zip(x_lut.iter()) {
+            let (a, b, c, d) = (row0[x0], row0[x1], row1[x0], row1[x1]);
+            let r_top = a[0] + (b[0] - a[0]) * tx;
+            let g_top = a[1] + (b[1] - a[1]) * tx;
+            let b_top = a[2] + (b[2] - a[2]) * tx;
+            let r = ((r_top + (c[0] + (d[0] - c[0]) * tx - r_top) * ty).max(0.) as u32).min(255);
+            let g = ((g_top + (c[1] + (d[1] - c[1]) * tx - g_top) * ty).max(0.) as u32).min(255);
+            let bl = ((b_top + (c[2] + (d[2] - c[2]) * tx - b_top) * ty).max(0.) as u32).min(255);
+            *dst = 0xff00_0000 | (r << 16) | (g << 8) | bl;
+        }
     }
 }
 /// Frosted glass from a screen capture `src` (w×h) written into caller-owned scratch buffers:
@@ -12335,39 +12531,35 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     let top_y_px = s.px(s.top_y_now());
     let island_active = s.is_island() || island_blend > 0.001;
     let island_shape = island::use_island_silhouette(island_active, top_y_px);
-    let apply_glass_rim = |backdrop: Option<(usize, usize, &[u32])>| {
+    let apply_glass_rim = |backdrop: Option<liquid_glass::GlassBackdrop<'_>>| {
         if bg_style != settings::BG_STYLE_LIQUID_GLASS || k == 0 {
             return;
         }
         let w = width.min(s.stride);
         let h = height.min((DIB_H * s.scale).ceil() as usize);
         let pixels = std::slice::from_raw_parts_mut(s.pixels, h * s.stride);
-        let h = h as f64;
-        let bounds = |left: f64, right: f64, inset| (left + inset, right - inset);
-        if island_shape {
+        let hf = h as f64;
+        let shape = if island_shape {
             let x0 = geom.main_x * s.scale;
             let x1 = (geom.main_x + geom.main_w) * s.scale;
             let (top, bottom) =
                 island::island_corner_radii(s.panel_h_now(), p, s.notice_t, s.island_t, s.scale);
-            let max_radius = ((x1 - x0) * 0.5).min(h * 0.5);
-            liquid_glass::apply_rim(pixels, s.stride, w, h as usize, s.scale, p, backdrop, |y| {
-                bounds(
-                    x0,
-                    x1,
-                    island::pill_row_inset(y, h, top.min(max_radius), bottom.min(max_radius)),
-                )
-            });
+            let max_radius = ((x1 - x0) * 0.5).min(hf * 0.5);
+            liquid_glass::RimShape::Island {
+                x0,
+                x1,
+                top_r: top.min(max_radius),
+                bot_r: bottom.min(max_radius),
+            }
         } else {
             let shoulder = 6. * s.scale;
-            let radius = ((10. + 16. * p) * s.scale).min(h * 0.5);
-            liquid_glass::apply_rim(pixels, s.stride, w, h as usize, s.scale, p, backdrop, |y| {
-                bounds(
-                    0.,
-                    w as f64,
-                    classic_notch_row_inset(y, h, shoulder, radius),
-                )
-            });
-        }
+            let radius = ((10. + 16. * p) * s.scale).min(hf * 0.5);
+            liquid_glass::RimShape::ClassicNotch {
+                shoulder,
+                bot_r: radius,
+            }
+        };
+        liquid_glass::apply_glass(pixels, s.stride, w, h, s.scale, p, shape, backdrop);
     };
     let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
         // Both are captured for the centred DIB width; the window is centred too.
@@ -12391,10 +12583,19 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         }
     } else if needs_backdrop_capture(s.smoke, bg_style, s.settings.bg_opacity, s.settings.bg_blur) {
         if let Ok(guard) = s.backdrop.lock() {
-            if let Some((bw, bh, src)) = guard.as_ref() {
-                if *bw >= width && *bh > 0 {
-                    copy_bg_rows(*bw, *bh, src);
-                    apply_glass_rim(Some((*bw, *bh, src.as_slice())));
+            if let Some(frame) = guard.as_ref() {
+                if frame.w >= width && frame.h > 0 {
+                    copy_bg_rows(frame.w, frame.h, &frame.glass);
+                    let glass_bg =
+                        frame
+                            .rim_raw
+                            .as_deref()
+                            .map(|raw| liquid_glass::GlassBackdrop {
+                                width: frame.w,
+                                height: frame.h,
+                                raw,
+                            });
+                    apply_glass_rim(glass_bg);
                     copied_bg = true;
                 }
             }
@@ -13662,9 +13863,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     .backdrop_ready
                     .swap(false, std::sync::atomic::Ordering::AcqRel);
                 if backdrop_changed {
-                    s.backdrop_has_frame = true;
-                    s.backdrop_active_until =
-                        Some(now + std::time::Duration::from_millis(BACKDROP_ACTIVE_HOLD_MS));
+                    let has_frame = s.backdrop.lock().ok().is_some_and(|b| b.is_some());
+                    s.backdrop_has_frame = has_frame;
+                    s.backdrop_active_until = has_frame
+                        .then_some(now + std::time::Duration::from_millis(BACKDROP_ACTIVE_HOLD_MS));
                 }
                 let prev_p = s.progress;
                 let prev_w = s.panel_w;
@@ -19548,6 +19750,38 @@ mod tests {
         assert_eq!(out, expected);
         assert_eq!(out.as_ptr(), ptr_before);
         assert_eq!(out.capacity(), cap_before);
+
+        // Failed screen capture clears stale backdrop samples so paint() falls back cleanly.
+        let mut stale_shot = vec![0xff20_3040u32; 16];
+        let mut stale_dims = (4, 4);
+        let mut stale_y0 = 10;
+        let mut stale_key = Some((4, 4, 16, (19, 20, 24), 178, true, 70));
+        let published = std::sync::Mutex::new(Some(BackdropFrame {
+            w: 4,
+            h: 4,
+            glass: vec![0xff11_1215; 16],
+            rim_raw: Some(vec![0xff22_2429; 16]),
+        }));
+        assert!(clear_stale_backdrop(
+            &mut stale_shot,
+            &mut stale_dims,
+            &mut stale_y0,
+            &mut stale_key,
+            &published,
+        ));
+        assert!(stale_shot.is_empty());
+        assert_eq!(stale_dims, (0, 0));
+        assert_eq!(stale_y0, i32::MIN);
+        assert!(stale_key.is_none());
+        assert!(published.lock().unwrap().is_none());
+        // Calling again when already empty returns false (no redundant wake/repaint).
+        assert!(!clear_stale_backdrop(
+            &mut stale_shot,
+            &mut stale_dims,
+            &mut stale_y0,
+            &mut stale_key,
+            &published,
+        ));
     }
 
     #[test]

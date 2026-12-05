@@ -360,17 +360,6 @@ fn sdf_rounded_rect(
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rr
 }
 
-/// Horizontal bounds of the main pill at a physical-pixel y, matching the silhouette's arcs.
-pub(crate) fn pill_row_inset(y: f64, height: f64, top: f64, bottom: f64) -> f64 {
-    let (distance, radius) = if y < height / 2. {
-        (y, top)
-    } else {
-        (height - y, bottom)
-    };
-    let depth = (radius - distance).max(0.);
-    radius - (radius * radius - depth * depth).max(0.).sqrt()
-}
-
 /// Applies analytical anti-aliased multi-shape silhouette coverage (rounded main pill with
 /// independent top/bottom radii for smooth Notch↔Island morphing, unioned with active circular
 /// side bubbles) onto a premultiplied PARGB DIB slice.
@@ -774,7 +763,8 @@ mod tests {
         let b_cx = (100.0 + BUBBLE_GAP + BUBBLE_SIZE * 0.5) as usize;
         let b_left = (100.0 + BUBBLE_GAP) as usize;
         let mut pixels = vec![0xff00_0000u32; w * h];
-        pixels[cy * w + gap_x] = crate::liquid_glass::edge_pixel(0xff22_2222, None, 0.5, 1., 1.);
+        pixels[cy * w + gap_x] =
+            crate::liquid_glass::shade_rim_pixel(0xff22_2222, None, 0.5, 1., 0., 1., 1., 1., 0.02);
         apply_island_silhouette(
             &mut pixels,
             w,

@@ -76,13 +76,15 @@ const GENERAL_ROWS: [(&str, &str); 3] = [
 const NAV_LABELS: [&str; 4] = ["Notch", "General", "Appearance", "Updates"];
 const BG_STYLE_NAMES: [&str; 6] = ["Frost", "Aura", "Slate", "OLED", "Image", "Liquid Glass"];
 const BG_STYLE_COUNT: usize = BG_STYLE_NAMES.len();
+const BG_STYLE_COLS: usize = 3;
+const BG_STYLE_ROWS: usize = BG_STYLE_COUNT.div_ceil(BG_STYLE_COLS);
 const BG_SWATCH_COLORS: [u32; BG_STYLE_COUNT] = [
     0x342d28, // Frost cool steel
     0x38212a, // Aura subtle plum
     0x2d2927, // Slate charcoal
     0x000000, // OLED pure black
     0x684b26, // Image blue-slate preview
-    0x535154, // Liquid Glass neutral highlight
+    0x302924, // Liquid Glass deep cool crystal
 ];
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -111,8 +113,10 @@ pub struct SettingsWindow {
     section_t: f64,
     section_v: f64,
     section_dir: f64,
-    style_t: f64,
-    style_v: f64,
+    style_col_t: f64,
+    style_col_v: f64,
+    style_row_t: f64,
+    style_row_v: f64,
     opacity_t: f64,
     opacity_v: f64,
     framing_t: f64,
@@ -170,8 +174,10 @@ impl SettingsWindow {
             section_t: 1.,
             section_v: 0.,
             section_dir: 1.,
-            style_t: 3.,
-            style_v: 0.,
+            style_col_t: 0.,
+            style_col_v: 0.,
+            style_row_t: 1.,
+            style_row_v: 0.,
             opacity_t: 3.,
             opacity_v: 0.,
             framing_t: 1.,
@@ -290,8 +296,11 @@ impl SettingsWindow {
         self.section_v = 0.;
         self.notch_style_t = notch_style.min(1) as f64;
         self.notch_style_v = 0.;
-        self.style_t = style_index(bg_style);
-        self.style_v = 0.;
+        let (style_col, style_row) = style_grid_pos(bg_style);
+        self.style_col_t = style_col;
+        self.style_col_v = 0.;
+        self.style_row_t = style_row;
+        self.style_row_v = 0.;
         self.opacity_t = opacity_index(bg_opacity);
         self.opacity_v = 0.;
         self.framing_t = framing_index(bg_pos);
@@ -319,7 +328,7 @@ impl SettingsWindow {
         let open_goal = if self.open { 1. } else { 0. };
         let nav_goal = NAV_Y0 + self.section as usize as f64 * NAV_STEP;
         let notch_style_goal = notch_style.min(1) as f64;
-        let style_goal = style_index(bg_style);
+        let (style_col_goal, style_row_goal) = style_grid_pos(bg_style);
         let opacity_goal = opacity_index(bg_opacity);
         let framing_goal = framing_index(bg_pos);
 
@@ -344,9 +353,14 @@ impl SettingsWindow {
                 self.notch_style_v = 0.;
                 moving = true;
             }
-            if self.style_t != style_goal || self.style_v != 0. {
-                self.style_t = style_goal;
-                self.style_v = 0.;
+            if self.style_col_t != style_col_goal || self.style_col_v != 0. {
+                self.style_col_t = style_col_goal;
+                self.style_col_v = 0.;
+                moving = true;
+            }
+            if self.style_row_t != style_row_goal || self.style_row_v != 0. {
+                self.style_row_t = style_row_goal;
+                self.style_row_v = 0.;
                 moving = true;
             }
             if self.opacity_t != opacity_goal || self.opacity_v != 0. {
@@ -374,9 +388,17 @@ impl SettingsWindow {
                     dt,
                 );
                 moving |= crate::spring(
-                    &mut self.style_t,
-                    &mut self.style_v,
-                    style_goal,
+                    &mut self.style_col_t,
+                    &mut self.style_col_v,
+                    style_col_goal,
+                    24.,
+                    0.85,
+                    dt,
+                );
+                moving |= crate::spring(
+                    &mut self.style_row_t,
+                    &mut self.style_row_v,
+                    style_row_goal,
                     24.,
                     0.85,
                     dt,
@@ -1509,12 +1531,15 @@ impl SettingsWindow {
                     }
                 }
                 let tr0 = style_tile_rect(0);
-                let tr1 = style_tile_rect(1);
-                let style_x =
-                    tr0.0 + sw.style_t.clamp(0., (BG_STYLE_COUNT - 1) as f64) * (tr1.0 - tr0.0);
+                let tr_col1 = style_tile_rect(1);
+                let tr_row1 = style_tile_rect(BG_STYLE_COLS);
+                let style_x = tr0.0
+                    + sw.style_col_t.clamp(0., (BG_STYLE_COLS - 1) as f64) * (tr_col1.0 - tr0.0);
+                let style_y = tr0.1
+                    + sw.style_row_t.clamp(0., (BG_STYLE_ROWS - 1) as f64) * (tr_row1.1 - tr0.1);
                 r.round(
                     style_x,
-                    cy_off(tr0.1),
+                    cy_off(style_y),
                     tr0.2,
                     tr0.3,
                     8.,
@@ -1522,7 +1547,7 @@ impl SettingsWindow {
                 );
                 r.stroke_round(
                     style_x + 0.5,
-                    cy_off(tr0.1) + 0.5,
+                    cy_off(style_y) + 0.5,
                     tr0.2 - 1.,
                     tr0.3 - 1.,
                     8.,
@@ -1533,23 +1558,29 @@ impl SettingsWindow {
                     let tr = style_tile_rect(i);
                     let active = state.settings.bg_style == i as u32;
                     let h = sw.style_hover[i].clamp(0., 1.);
-                    r.round(
-                        tr.0 + 6.,
-                        cy_off(tr.1 + 5.),
-                        tr.2 - 12.,
-                        24.,
-                        5.,
-                        cf(BG_SWATCH_COLORS[i]),
-                    );
+                    let sw_x = tr.0 + 7.;
+                    let sw_y = cy_off(tr.1 + 7.);
+                    r.round(sw_x, sw_y, 26., 22., 5., cf(BG_SWATCH_COLORS[i]));
+                    if i as u32 == crate::settings::BG_STYLE_LIQUID_GLASS {
+                        r.stroke_round(
+                            sw_x + 0.5,
+                            sw_y + 0.5,
+                            25.,
+                            21.,
+                            5.,
+                            1.1,
+                            cf(rgb(170, 178, 192)),
+                        );
+                    }
                     draw_c_text(
                         3,
                         name,
                         blend_color(SECONDARY, WHITE, if active { 1. } else { h }),
-                        tr.0,
-                        tr.1 + 32.,
-                        tr.2,
+                        tr.0 + 39.,
+                        tr.1 + 10.,
+                        tr.2 - 44.,
                         16.,
-                        true,
+                        false,
                     );
                 }
 
@@ -2460,11 +2491,14 @@ pub const NOTCH_SWITCH_CARD_Y: f64 = 182.;
 pub const NOTCH_SWITCH_ROW_H: f64 = 50.;
 
 pub const STYLE_CARD_Y: f64 = 114.;
-pub const STYLE_CARD_H: f64 = 68.;
 pub const STYLE_TILE_PAD: f64 = 8.;
 pub const STYLE_TILE_GAP: f64 = 6.;
+pub const STYLE_TILE_H: f64 = 36.;
+pub const STYLE_CARD_H: f64 = 2. * STYLE_TILE_PAD
+    + BG_STYLE_ROWS as f64 * STYLE_TILE_H
+    + (BG_STYLE_ROWS - 1) as f64 * STYLE_TILE_GAP;
 
-pub const OPT_CARD_Y: f64 = 194.;
+pub const OPT_CARD_Y: f64 = STYLE_CARD_Y + STYLE_CARD_H + 10.;
 pub const OPT_ROW_H: f64 = 44.;
 pub const BLUR_ROW_H: f64 = 54.;
 pub const BLUR_TRACK_X0: f64 = CONTENT_X + 14.;
@@ -2588,10 +2622,13 @@ pub fn appearance_layout(has_custom_image: bool, bg_style: u32) -> AppearanceLay
 }
 
 pub fn style_tile_rect(i: usize) -> (f64, f64, f64, f64) {
-    let tile_w = (CONTENT_W - 2. * STYLE_TILE_PAD - (BG_STYLE_COUNT - 1) as f64 * STYLE_TILE_GAP)
-        / BG_STYLE_COUNT as f64;
-    let x = CONTENT_X + STYLE_TILE_PAD + i as f64 * (tile_w + STYLE_TILE_GAP);
-    (x, STYLE_CARD_Y + 8., tile_w, STYLE_CARD_H - 16.)
+    let col = i % BG_STYLE_COLS;
+    let row = i / BG_STYLE_COLS;
+    let tile_w = (CONTENT_W - 2. * STYLE_TILE_PAD - (BG_STYLE_COLS - 1) as f64 * STYLE_TILE_GAP)
+        / BG_STYLE_COLS as f64;
+    let x = CONTENT_X + STYLE_TILE_PAD + col as f64 * (tile_w + STYLE_TILE_GAP);
+    let y = STYLE_CARD_Y + STYLE_TILE_PAD + row as f64 * (STYLE_TILE_H + STYLE_TILE_GAP);
+    (x, y, tile_w, STYLE_TILE_H)
 }
 
 pub fn opacity_pill_rect(row_y: f64, i: usize) -> (f64, f64, f64, f64) {
@@ -2768,8 +2805,9 @@ pub fn clamp_window_pos(
     (x.clamp(left, max_x), y.clamp(top, max_y))
 }
 
-fn style_index(bg_style: u32) -> f64 {
-    bg_style.min((BG_STYLE_COUNT - 1) as u32) as f64
+fn style_grid_pos(bg_style: u32) -> (f64, f64) {
+    let idx = bg_style.min((BG_STYLE_COUNT - 1) as u32) as usize;
+    ((idx % BG_STYLE_COLS) as f64, (idx / BG_STYLE_COLS) as f64)
 }
 
 fn opacity_index(bg_opacity: u32) -> f64 {
@@ -2890,16 +2928,26 @@ mod tests {
             update_action_enabled: false,
             update_downloading: false,
         };
-        let mut previous_right = CONTENT_X;
-        for i in 0..6 {
-            let (x, y, w, h) = style_tile_rect(i);
+        let rects: Vec<_> = (0..BG_STYLE_COUNT).map(style_tile_rect).collect();
+        for (i, &(x, y, w, h)) in rects.iter().enumerate() {
             assert_eq!(
                 hit_test(ctx, x + w / 2., y + h / 2.),
                 HIT_BG_STYLE_BASE + i as i32
             );
-            assert!(x >= previous_right && x + w <= CONTENT_X + CONTENT_W);
-            previous_right = x + w;
+            assert!(x >= CONTENT_X && x + w <= CONTENT_X + CONTENT_W);
+            assert!(y >= STYLE_CARD_Y && y + h <= STYLE_CARD_Y + STYLE_CARD_H);
+            // Wide horizontal chip leaves ample room for "Liquid Glass" at 100%–150% DPI.
+            assert!(w >= 120.);
+            for (j, &(ox, oy, ow, oh)) in rects.iter().enumerate() {
+                if i != j {
+                    let separated = x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y;
+                    assert!(separated, "tiles {i} and {j} must not overlap");
+                }
+            }
         }
+        // Tallest Appearance state (Image + Framing + Blur + Opacity) stays inside SET_WIN_H.
+        let image_layout = appearance_layout(true, 4);
+        assert!(OPT_CARD_Y + image_layout.total_h <= SET_WIN_H - 12.);
         let layout = appearance_layout(false, 5);
         assert!(layout.blur_row_y.is_some());
         assert!(layout.framing_row_y.is_none());
@@ -3277,23 +3325,25 @@ mod tests {
         assert_eq!(w.section_t, 0.);
         assert_eq!(w.section_dir, 1.);
 
-        // Springs advance smoothly toward targets when reduced_motion is false
-        assert!(w.advance(true, 1, 0, 80, 2, false, 0.016));
+        // Springs advance smoothly toward targets when reduced_motion is false (OLED (0,1) -> Slate (2,0))
+        assert!(w.advance(true, 1, 2, 80, 2, false, 0.016));
         assert!(w.open_t > 0.01 && w.open_t < 1.);
         assert!(w.nav_y > NAV_Y0 && w.nav_y < NAV_Y0 + 2. * NAV_STEP);
         assert!(w.section_t > 0. && w.section_t < 1.);
         assert!(w.notch_style_t > 0. && w.notch_style_t < 1.);
-        assert!(w.style_t < 3. && w.style_t > 0.);
+        assert!(w.style_col_t > 0. && w.style_col_t < 2.);
+        assert!(w.style_row_t < 1. && w.style_row_t > 0.);
         assert!(w.opacity_t < 3. && w.opacity_t > 1.);
         assert!(w.framing_t > 1. && w.framing_t < 2.);
 
         // Reduced motion snaps every spring immediately
-        assert!(w.advance(true, 1, 0, 80, 2, true, 0.016));
+        assert!(w.advance(true, 1, 2, 80, 2, true, 0.016));
         assert_eq!(w.open_t, 1.);
         assert_eq!(w.nav_y, NAV_Y0 + 2. * NAV_STEP);
         assert_eq!(w.section_t, 1.);
         assert_eq!(w.notch_style_t, 1.);
-        assert_eq!(w.style_t, 0.);
+        assert_eq!(w.style_col_t, 2.);
+        assert_eq!(w.style_row_t, 0.);
         assert_eq!(w.opacity_t, 1.);
         assert_eq!(w.framing_t, 2.);
 
