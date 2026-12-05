@@ -2235,6 +2235,28 @@ fn animation_jitter_guards_lock_page_origin_symmetry_and_wake_dt() {
             assert_eq!(cap_x0 + ox as i32, win_x);
         }
     }
+
+    // Playback clock (play_pos) must track true wall-clock elapsed time even across PACE_AMBIENT
+    // (33 ms) and PACE_IDLE (100 ms) ticks where spring animation dt is clamped to <= 1/60 s.
+    let mut s = create_test_state();
+    s.media.playing = true;
+    s.media.duration = 180;
+    s.play_pos = 30.0;
+    for _ in 0..300 {
+        let raw_dt = 0.033;
+        s.advance_with_clock(clamp_frame_dt(raw_dt, false), raw_dt);
+    }
+    for _ in 0..100 {
+        let raw_dt = 0.100;
+        s.advance_with_clock(clamp_frame_dt(raw_dt, false), raw_dt);
+    }
+    let expected_pos = 30.0 + 300.0 * 0.033 + 100.0 * 0.100;
+    assert!(
+        (s.play_pos - expected_pos).abs() < 1e-6,
+        "play_pos drifted behind wall clock: got {}, expected {}",
+        s.play_pos,
+        expected_pos
+    );
 }
 
 #[test]

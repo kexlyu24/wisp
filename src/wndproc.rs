@@ -105,8 +105,8 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
             }
             0x8001 => {
                 let now = std::time::Instant::now();
-                let dt =
-                    clamp_frame_dt(now.duration_since(s.last_frame).as_secs_f64(), s.was_motion);
+                let raw_dt = now.duration_since(s.last_frame).as_secs_f64();
+                let dt = clamp_frame_dt(raw_dt, s.was_motion);
                 s.last_frame = now;
                 if !s.was_motion || s.fullscreen_mode != FullscreenMode::None {
                     s.update_fullscreen(hwnd, now);
@@ -462,7 +462,7 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                 let prev_lvs = s.lyric_view_scroll;
                 let prev_lft = s.lyric_follow_t;
                 let was_settings_visible = s.settings_win.is_visible();
-                let animating = s.advance(dt);
+                let animating = s.advance_with_clock(dt, raw_dt);
                 let settings_sw_moving = s.settings_win_moving;
                 let settings_dirty = s.settings_win.take_dirty();
                 let resized = s.progress != prev_p

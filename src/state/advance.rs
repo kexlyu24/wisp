@@ -4,6 +4,12 @@ use crate::*;
 
 impl State {
     pub(crate) fn advance(&mut self, dt: f64) -> bool {
+        self.advance_with_clock(dt, dt)
+    }
+    /// Advances visual springs by `dt` (clamped for smooth motion wakes) while advancing the live
+    /// playback clock `play_pos` by true wall-clock `clock_dt` so `PACE_AMBIENT` (33 ms) and
+    /// `PACE_IDLE` (100 ms) ticks never slow down song progress or synced lyrics.
+    pub(crate) fn advance_with_clock(&mut self, dt: f64, clock_dt: f64) -> bool {
         let geom_target = if self.expanded { 1. } else { 0. };
         let geom_animating = if self.progress == geom_target && self.velocity == 0. {
             false
@@ -123,7 +129,7 @@ impl State {
             )
         };
         if self.media.playing {
-            self.play_pos += dt;
+            self.play_pos += clock_dt.max(0.0);
             if self.media.duration > 0 {
                 self.play_pos = self.play_pos.min(self.media.duration as f64);
             }
