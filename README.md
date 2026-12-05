@@ -52,7 +52,7 @@ Wisp uses Apple's **SF Pro Display** if you've [installed it](https://developer.
 
 ## Build
 
-Needs [Rust](https://rustup.rs) with the `stable-x86_64-pc-windows-gnu` toolchain.
+Needs [Rust](https://rustup.rs) with the `stable-x86_64-pc-windows-gnu` toolchain and MinGW-w64 `windres` (from binutils) on `PATH`.
 
 ```bash
 cargo build --release
