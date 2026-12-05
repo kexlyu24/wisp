@@ -38,6 +38,43 @@ jobs:
     - name: Build release
       run: cargo build --release --locked
 
+    - name: Verify executable resources
+      shell: pwsh
+      run: |
+        $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+        $exe = Get-Item target/release/wisp.exe
+        $info = $exe.VersionInfo
+        if ($info.ProductName -cne 'Wisp' -or $info.FileVersion -cne $cargo -or $info.ProductVersion -cne $cargo) {
+          throw "Unexpected Wisp name or version metadata (expected 'Wisp' and '$cargo'): $info"
+        }
+        if ($info.FileDescription -cne 'Wisp — Animated Windows desktop notch') {
+          throw "Unexpected Wisp file description: '$($info.FileDescription)'"
+        }
+        $revision = if ($cargo.EndsWith('+hf')) { 1 } else { 0 }
+        $fixed = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+        if ($fixed -ne "$(($cargo -split '\+')[0]).$revision") { throw "Unexpected numeric Wisp file version: $fixed" }
+
+        Add-Type -Namespace WispChecks -Name Resources -MemberDefinition @'
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        public static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        public static extern bool FreeLibrary(IntPtr module);
+        '@
+        # Map the EXE for resource reads only, without executing any code.
+        $module = [WispChecks.Resources]::LoadLibraryExW($exe.FullName, [IntPtr]::Zero, 0x22)
+        if ($module -eq [IntPtr]::Zero) { throw 'Could not map wisp.exe to read its resources' }
+        try {
+          foreach ($type in @(14, 24)) {
+            if ([WispChecks.Resources]::FindResourceW($module, [IntPtr]1, [IntPtr]$type) -eq [IntPtr]::Zero) {
+              throw "Missing Wisp resource: type $type, ID 1 (icon group or manifest)"
+            }
+          }
+        } finally {
+          [void][WispChecks.Resources]::FreeLibrary($module)
+        }
+
     # The smoke test drives the real window and writes PASS or FAIL to smoke-result.txt.
     # wisp.exe is a GUI-subsystem app, so wait for it explicitly.
     - name: Smoke test
