@@ -370,7 +370,7 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
                 TAB_POMO => pomo_page(dc, s, dx, o),
                 TAB_SHELF => shelf_page(dc, s, dx, o),
                 TAB_QUICK => quick_page(dc, s, dx, o),
-                TAB_NOTIF => notif_page(dc, s, dx, o),
+                TAB_NOTIF => notif_page(dc, s, dx, o, width, height),
                 _ => {}
             }
         }

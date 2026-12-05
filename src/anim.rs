@@ -333,9 +333,10 @@ pub(crate) struct QuickAnim {
     pub(crate) del_hover_t: f64,
     pub(crate) del_hover_v: f64,
 }
-/// Spring state for Notification Center card hover/press and close button tint.
+/// Spring state for Notification Center card hover/press, per-card close reveal, and close button tint.
 pub(crate) struct NotifAnim {
     pub(crate) card_hover: HoverBox,
+    pub(crate) card_reveal: Vec<(f64, f64)>,
     pub(crate) press_idx: i32,
     pub(crate) press_t: f64,
     pub(crate) press_v: f64,
@@ -347,6 +348,7 @@ impl Default for NotifAnim {
     fn default() -> Self {
         Self {
             card_hover: HoverBox::default(),
+            card_reveal: Vec::new(),
             press_idx: -1,
             press_t: 0.,
             press_v: 0.,
@@ -357,8 +359,18 @@ impl Default for NotifAnim {
     }
 }
 impl NotifAnim {
+    pub(crate) fn card_reveal_t(&self, idx: usize) -> f64 {
+        self.card_reveal
+            .get(idx)
+            .map_or(0., |&(pos, _)| pos.clamp(0., 1.))
+    }
     pub(crate) fn reset_interaction(&mut self) -> bool {
+        let had_reveal = self.card_reveal.iter().any(|&(p, v)| p != 0. || v != 0.);
+        for slot in &mut self.card_reveal {
+            *slot = (0., 0.);
+        }
         let had = self.card_hover.reset()
+            || had_reveal
             || self.press_t != 0.
             || self.press_v != 0.
             || self.press_idx != -1

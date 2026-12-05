@@ -1424,6 +1424,9 @@ impl State {
         let rm = self.reduced_motion;
         let on_notif = self.expanded && self.active_tab == TAB_NOTIF;
         let n = self.notif_history.len();
+        if self.notif_anim.card_reveal.len() != n {
+            self.notif_anim.card_reveal.resize(n, (0., 0.));
+        }
         let mut m = false;
         let card_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
             if idx < 0 || idx as usize >= n {
@@ -1456,6 +1459,18 @@ impl State {
                 hovered.and_then(|idx| card_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
             let anchor = card_rect(self.notif_anim.card_hover.last);
             m |= self.notif_anim.card_hover.advance(target, anchor, rm, dt);
+            for (idx, (pos, vel)) in self.notif_anim.card_reveal.iter_mut().enumerate() {
+                let reveal_target = if hovered == Some(idx as i32)
+                    || (on_notif && self.pressed == 7000 + idx as i32)
+                {
+                    1.
+                } else {
+                    0.
+                };
+                if *pos != reveal_target || *vel != 0. {
+                    m |= spring_to(pos, vel, reveal_target, 24., 0.90, rm, dt);
+                }
+            }
         }
         let pressing_card =
             on_notif && (6000..7000).contains(&self.pressed) && self.hover == self.pressed;
@@ -1696,6 +1711,10 @@ impl State {
                 self.notif_history.insert(0, notice.clone());
                 if self.notif_history.len() > 50 {
                     self.notif_history.pop();
+                }
+                self.notif_anim.card_reveal.insert(0, (0., 0.));
+                if self.notif_anim.card_reveal.len() > 50 {
+                    self.notif_anim.card_reveal.pop();
                 }
                 if should_mark_notif_unread(self.expanded, self.active_tab) {
                     self.notif_unread = true;

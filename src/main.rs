@@ -116,6 +116,7 @@ pub(crate) const NOTIF_ROWS: usize = 3;
 pub(crate) const NOTIF_Y0: f64 = 46.;
 pub(crate) const NOTIF_CARD_H: f64 = 58.;
 pub(crate) const NOTIF_CARD_GAP: f64 = 6.;
+pub(crate) const NOTIF_GLASS_RADIUS: f64 = 18.;
 /// Switch rows in layout order: four in "Notch", three in "General". Ids are `tray::item`s.
 pub(crate) const SETTING_ROWS: [(&str, usize); 7] = [
     ("Open on hover", tray::item::OPEN_ON_HOVER),

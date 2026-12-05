@@ -2109,6 +2109,78 @@ fn todo_shelf_quick_and_notif_animations_transition_cleanly() {
     assert_eq!(s.notif_anim.press_idx, -1);
     assert_eq!(s.notif_anim.del_idx, -1);
     assert_eq!(s.notif_anim.card_hover.a, 0.);
+    assert_eq!(s.notif_anim.card_reveal_t(0), 0.);
+}
+
+#[test]
+fn notif_card_reveal_springs_independently_across_cards_and_close_button() {
+    let mut s = create_test_state();
+    s.expanded = true;
+    s.progress = 1.;
+    s.active_tab = TAB_NOTIF;
+    for title in ["First", "Second"] {
+        s.notif_history.push(notify::Notice {
+            aumid: "App.Test".into(),
+            app: "Test".into(),
+            title: title.into(),
+            body: "Body".into(),
+            icon: None,
+            picture: false,
+            circle: false,
+            arrival: 1,
+        });
+    }
+
+    // Hovering card 0 lifts only card 0's reveal spring.
+    s.hover = 6000;
+    for _ in 0..8 {
+        s.advance(0.016);
+    }
+    let r0_body = s.notif_anim.card_reveal_t(0);
+    assert!(
+        r0_body > 0.3,
+        "expected card 0 reveal to rise, got {r0_body}"
+    );
+    assert_eq!(s.notif_anim.card_reveal_t(1), 0.);
+
+    // Moving onto card 0's dismiss button keeps card 0 revealed without dipping.
+    s.hover = 7000;
+    for _ in 0..12 {
+        s.advance(0.016);
+    }
+    let r0_close = s.notif_anim.card_reveal_t(0);
+    assert!(
+        r0_close >= r0_body && r0_close > 0.85,
+        "expected card 0 reveal to stay high over close button, got {r0_close}"
+    );
+
+    // Moving straight to card 1 smoothly decays card 0 while revealing card 1 independently.
+    s.hover = 6001;
+    for _ in 0..4 {
+        s.advance(0.016);
+    }
+    let r0_fade = s.notif_anim.card_reveal_t(0);
+    let r1_rise = s.notif_anim.card_reveal_t(1);
+    assert!(
+        r0_fade > 0. && r0_fade < r0_close,
+        "card 0 should fade out smoothly instead of snapping, got {r0_fade}"
+    );
+    assert!(
+        r1_rise > 0. && r1_rise < 1.,
+        "card 1 should fade in smoothly, got {r1_rise}"
+    );
+
+    // Pressing card 1's close button holds card 1 revealed even if hover leaves briefly.
+    s.pressed = 7001;
+    s.hover = -1;
+    for _ in 0..10 {
+        s.advance(0.016);
+    }
+    assert!(s.notif_anim.card_reveal_t(1) > 0.85);
+
+    assert!(s.notif_anim.reset_interaction());
+    assert_eq!(s.notif_anim.card_reveal_t(0), 0.);
+    assert_eq!(s.notif_anim.card_reveal_t(1), 0.);
 }
 
 #[test]
