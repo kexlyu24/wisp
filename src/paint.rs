@@ -30,9 +30,9 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
         .unwrap_or(rgb(210, 210, 215));
     let bg_style = s.settings.bg_style;
     let (bg_r, bg_g, bg_b) = style_rgb(bg_style, tint);
-    // The closed notch stays black like the hardware notch; the theme fades in as it opens
-    // (and while a notification toast pops open in Liquid Glass mode).
-    let bg_reveal = bg_theme_reveal(bg_style, s.progress, s.notice_t);
+    // Other styles keep the closed notch black and fade in as it opens; Liquid Glass also
+    // styles the collapsed Classic Notch / Floating Island (+ side bubbles) and toasts.
+    let bg_reveal = bg_theme_reveal(bg_style, s.progress, s.notice_t, s.mini_t);
     let k = (bg_reveal * 256.) as u32;
     let dim = |c: u32| -> u32 {
         if k >= 256 {
@@ -57,27 +57,43 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
         let h = height.min((DIB_H * s.scale).ceil() as usize);
         let pixels = std::slice::from_raw_parts_mut(s.pixels, h * s.stride);
         let hf = h as f64;
-        let shape = if island_shape {
+        if island_shape {
             let x0 = geom.main_x * s.scale;
             let x1 = (geom.main_x + geom.main_w) * s.scale;
             let (top, bottom) =
                 island::island_corner_radii(s.panel_h_now(), p, s.notice_t, s.island_t, s.scale);
             let max_radius = ((x1 - x0) * 0.5).min(hf * 0.5);
-            liquid_glass::RimShape::Island {
+            let main_shape = liquid_glass::RimShape::Island {
                 x0,
                 x1,
                 top_r: top.min(max_radius),
                 bot_r: bottom.min(max_radius),
+            };
+            liquid_glass::apply_glass(
+                pixels, s.stride, w, h, s.scale, bg_reveal, main_shape, backdrop,
+            );
+            for bubble in [geom.left, geom.right].into_iter().flatten() {
+                let br = bubble.r * s.scale;
+                if br > 1.5 {
+                    let b_shape = liquid_glass::RimShape::Circle {
+                        cx: bubble.cx * s.scale,
+                        cy: bubble.cy * s.scale,
+                        r: br,
+                    };
+                    liquid_glass::apply_glass(
+                        pixels, s.stride, w, h, s.scale, bg_reveal, b_shape, backdrop,
+                    );
+                }
             }
         } else {
             let shoulder = 6. * s.scale;
             let radius = ((10. + 16. * p) * s.scale).min(hf * 0.5);
-            liquid_glass::RimShape::ClassicNotch {
+            let shape = liquid_glass::RimShape::ClassicNotch {
                 shoulder,
                 bot_r: radius,
-            }
-        };
-        liquid_glass::apply_glass(pixels, s.stride, w, h, s.scale, bg_reveal, shape, backdrop);
+            };
+            liquid_glass::apply_glass(pixels, s.stride, w, h, s.scale, bg_reveal, shape, backdrop);
+        }
     };
     let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
         // Both are captured for the centred DIB width; the window is centred too.
@@ -102,7 +118,7 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
     } else if needs_backdrop_capture(s.smoke, bg_style, s.settings.bg_opacity, s.settings.bg_blur) {
         if let Ok(guard) = s.backdrop.lock() {
             if let Some(frame) = guard.as_ref() {
-                if frame.w >= width && frame.h > 0 {
+                if frame.w >= width && frame.h >= height && frame.h > 0 {
                     copy_bg_rows(frame.w, frame.h, &frame.glass);
                     let glass_bg =
                         frame

@@ -31,6 +31,8 @@ pub(crate) enum RimShape {
     /// Classic Notch attached flush to the top monitor edge (`y = 0`):
     /// only the left/right concave shoulders, vertical sides, and bottom corners/edge are glass.
     ClassicNotch { shoulder: f64, bot_r: f64 },
+    /// Detached circular Floating Island side bubble (`cx, cy, r` in physical pixels).
+    Circle { cx: f64, cy: f64, r: f64 },
 }
 
 /// Pre-softened, rim-tone-mapped full-resolution desktop capture slice used for crisp
@@ -332,7 +334,7 @@ pub(crate) fn shape_sdf(
                 .clamp(0.0, ((width - 2.0 * sh) * 0.5).max(0.0))
                 .min((height - sh).max(0.0));
             // Smooth fade-out right where Classic Notch welds to the top monitor edge (y = 0).
-            let fade_h = (sh * 2.4).max(1.0);
+            let fade_h = (sh * 1.5).min(height * 0.28).max(1.0);
             let tf = (py / fade_h).clamp(0.0, 1.0);
             let top_mask = tf * tf * (3.0 - 2.0 * tf);
 
@@ -407,6 +409,27 @@ pub(crate) fn shape_sdf(
                 }
             }
         }
+        RimShape::Circle { cx, cy, r } => {
+            let r = r as f32;
+            if r <= 0.0 {
+                return None;
+            }
+            let dx = px - cx as f32;
+            let dy = py - cy as f32;
+            let len2 = dx * dx + dy * dy;
+            if len2 > r * r {
+                return None;
+            }
+            let len = len2.sqrt();
+            let dist = (r - len).max(0.0);
+            let (nx, ny) = if len > 1e-5 {
+                let inv = 1.0 / len;
+                (-dx * inv, -dy * inv)
+            } else {
+                (0.0, 0.0)
+            };
+            Some((dist, nx, ny, 1.0))
+        }
     }
 }
 
@@ -455,6 +478,7 @@ pub(crate) fn directional_specular(ox: f32, oy: f32, dist_pt: f32) -> (f32, f32,
 /// Blends one premultiplied BGRA pixel on the Liquid Glass perimeter with optional refracted
 /// RGB channels and directional specular lighting, strictly preserving `base`'s alpha and
 /// premultiplied bounds (`R, G, B <= alpha`).
+#[cfg(test)]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shade_rim_pixel(
@@ -468,6 +492,34 @@ pub(crate) fn shade_rim_pixel(
     rim_mask: f32,
     overhead_sheen: f32,
 ) -> u32 {
+    shade_rim_pixel_with_rim(
+        base,
+        refracted_rgb,
+        dist_px,
+        nx,
+        ny,
+        scale,
+        RIM as f32,
+        reveal,
+        rim_mask,
+        overhead_sheen,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn shade_rim_pixel_with_rim(
+    base: u32,
+    refracted_rgb: Option<[f32; 3]>,
+    dist_px: f32,
+    nx: f32,
+    ny: f32,
+    scale: f32,
+    eff_rim_pt: f32,
+    reveal: f32,
+    rim_mask: f32,
+    overhead_sheen: f32,
+) -> u32 {
     let alpha = base >> 24;
     let reveal = reveal.clamp(0.0, 1.0);
     if alpha == 0 || reveal <= 0.0 || scale <= 0.0 {
@@ -476,7 +528,7 @@ pub(crate) fn shade_rim_pixel(
     let alpha_f = alpha as f32;
     let inv_scale = 1.0 / scale;
     let dist_pt = dist_px * inv_scale;
-    let u = (1.0 - dist_pt * (1.0 / RIM as f32)).clamp(0.0, 1.0);
+    let u = (1.0 - dist_pt / eff_rim_pt.max(1.0)).clamp(0.0, 1.0);
     let mask = rim_mask.clamp(0.0, 1.0) * reveal;
 
     // Smooth seamless blend from crystal interior into the refracted curved glass bevel.
@@ -524,29 +576,62 @@ pub(crate) fn apply_glass(
     if reveal <= 0.0 || scale <= 0.0 || width == 0 || height == 0 || width > stride {
         return;
     }
-    let band = RIM as f32 * scale;
-    let inv_band = 1.0 / band;
     let w_f = width as f32;
     let h_f = height as f32;
-    let half_h = (h_f * 0.5).max(1.0);
-    let inv_half_h = 1.0 / half_h;
-    let is_island = matches!(shape, RimShape::Island { .. });
-    let (min_x, max_x, cx_f, inv_half_w) = match shape {
+    let (min_x, max_x, min_y, max_y, cx_f, cy_f, inv_half_w, inv_half_h, min_dim_pt) = match shape {
         RimShape::Island { x0, x1, .. } => {
             let cx = ((x0 + x1) * 0.5) as f32;
             let hw = ((x1 - x0) * 0.5).max(1.0) as f32;
+            let hh = (h_f * 0.5).max(1.0);
+            let md = ((x1 - x0) as f32 / scale).min(h_f / scale);
             (
                 (x0.floor().max(0.0) as usize).min(width),
                 (x1.ceil().max(0.0) as usize).min(width),
+                0usize,
+                height,
                 cx,
+                hh,
                 1.0 / hw,
+                1.0 / hh,
+                md,
             )
         }
-        RimShape::ClassicNotch { .. } => (0, width, w_f * 0.5, 1.0 / (w_f * 0.5).max(1.0)),
+        RimShape::ClassicNotch { .. } => {
+            let hw = (w_f * 0.5).max(1.0);
+            let hh = (h_f * 0.5).max(1.0);
+            let md = (w_f / scale).min(h_f / scale);
+            (0, width, 0usize, height, hw, hh, 1.0 / hw, 1.0 / hh, md)
+        }
+        RimShape::Circle { cx, cy, r } => {
+            let rf = (r as f32).max(0.0);
+            if rf <= 0.5 {
+                return;
+            }
+            let cxf = cx as f32;
+            let cyf = cy as f32;
+            (
+                ((cxf - rf).floor().max(0.0) as usize).min(width),
+                ((cxf + rf).ceil().max(0.0) as usize).min(width),
+                ((cyf - rf).floor().max(0.0) as usize).min(height),
+                ((cyf + rf).ceil().max(0.0) as usize).min(height),
+                cxf,
+                cyf,
+                1.0 / rf.max(1.0),
+                1.0 / rf.max(1.0),
+                (2.0 * rf) / scale,
+            )
+        }
     };
-    if min_x >= max_x {
+    if min_x >= max_x || min_y >= max_y {
         return;
     }
+    let eff_rim_pt = (RIM as f32).min(min_dim_pt * 0.44).max(4.0);
+    let rim_ratio = eff_rim_pt / RIM as f32;
+    let band = eff_rim_pt * scale;
+    let inv_band = 1.0 / band;
+    let is_island = matches!(shape, RimShape::Island { .. });
+    let is_circle = matches!(shape, RimShape::Circle { .. });
+
     let valid_bg = backdrop.filter(|b| {
         b.width > 0
             && b.height > 0
@@ -555,23 +640,33 @@ pub(crate) fn apply_glass(
                 .is_some_and(|n| n <= b.raw.len())
     });
     let bg_ox = valid_bg.map_or(0.0f32, |b| (b.width.saturating_sub(width) / 2) as f32);
-    let max_disp = MAX_REFRACTION_PT * scale;
-    let max_pinch = DOME_PINCH_PT * scale;
+    let max_disp = MAX_REFRACTION_PT * scale * rim_ratio;
+    let max_pinch = DOME_PINCH_PT * scale * rim_ratio;
 
-    for (y, row) in pixels.chunks_exact_mut(stride).take(height).enumerate() {
+    for (y, row) in pixels
+        .chunks_exact_mut(stride)
+        .take(max_y)
+        .enumerate()
+        .skip(min_y)
+    {
         let py = y as f32 + 0.5;
-        let overhead_sheen = if is_island {
+        let overhead_sheen = if is_circle {
+            let top_y = (cy_f - 1.0 / inv_half_h).max(0.0);
+            let span = (2.0 / inv_half_h).max(1.0);
+            let t = (1.0 - (py - top_y) / (span * 0.42)).clamp(0.0, 1.0);
+            t * t * 0.025
+        } else if is_island {
             let t = (1.0 - py / (h_f * 0.34)).clamp(0.0, 1.0);
             t * t * 0.022
         } else {
-            let t_top = (py / (18.0 * scale)).clamp(0.0, 1.0);
+            let t_top = (py / (12.0 * scale)).clamp(0.0, 1.0);
             let t_bot = (1.0 - py / (h_f * 0.38)).clamp(0.0, 1.0);
             t_top * t_bot * t_bot * 0.015
         };
 
         let in_top_band = is_island && py < band + 2.0;
         let in_bot_band = (h_f - py) < band + 2.0;
-        let full_rim_row = in_top_band || in_bot_band;
+        let full_rim_row = is_circle || in_top_band || in_bot_band;
 
         let (left_hi, right_lo) = if full_rim_row {
             (max_x, max_x)
@@ -595,6 +690,7 @@ pub(crate) fn apply_glass(
                     let r = if py > h_f - br - band { br } else { 0.0 };
                     (sh + r + band + 2.0).ceil() as usize
                 }
+                RimShape::Circle { .. } => max_x,
             };
             let lh = (min_x + margin).min(max_x);
             let rl = max_x.saturating_sub(margin).max(lh);
@@ -620,7 +716,7 @@ pub(crate) fn apply_glass(
             }
         }
 
-        let cy_rel = (py - half_h) * inv_half_h;
+        let cy_rel = (py - cy_f) * inv_half_h;
         let by = y as f32;
 
         for x in (min_x..left_hi).chain(right_lo..max_x) {
@@ -689,13 +785,14 @@ pub(crate) fn apply_glass(
                 [r, g, b]
             });
 
-            row[x] = shade_rim_pixel(
+            row[x] = shade_rim_pixel_with_rim(
                 row[x],
                 refracted,
                 dist,
                 nx,
                 ny,
                 scale,
+                eff_rim_pt,
                 reveal,
                 rim_mask,
                 overhead_sheen,
@@ -805,6 +902,26 @@ mod tests {
         // and rim stays visually seamless with the body (no bright picture-frame jump).
         assert!(white_body[0] < 100.0 && white_body[0] > 60.0);
         assert!((white_rim[0] - white_body[0]).abs() < 22.0);
+    }
+
+    #[test]
+    fn circle_bubble_rim_applies_directional_specular_and_stays_inside_circle() {
+        let base = 0xff14_1519;
+        let shape = RimShape::Circle {
+            cx: 40.0,
+            cy: 18.0,
+            r: 18.0,
+        };
+        let mut pixels = vec![base; 80 * 36];
+        apply_glass(&mut pixels, 80, 80, 36, 1.0, 1.0, shape, None);
+        // Pixels outside the bubble circle stay untouched.
+        assert_eq!(pixels[0], base);
+        assert_eq!(pixels[18 * 80 + 70], base);
+        // Top-left rim of circle shines brighter than quiet top-right rim.
+        let tl = pixels[6 * 80 + 28];
+        let tr = pixels[6 * 80 + 52];
+        assert!((tl & 255) > (base & 255));
+        assert!((tl & 255) > (tr & 255));
     }
 
     #[test]

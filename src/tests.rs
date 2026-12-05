@@ -672,6 +672,7 @@ pub(crate) fn create_test_state() -> State {
         backdrop_ready: Default::default(),
         backdrop_worker: None,
         backdrop_has_frame: false,
+        backdrop_capture_h: 0,
         backdrop_params_dirty: false,
         backdrop_at: None,
         backdrop_active_until: None,
@@ -3099,21 +3100,28 @@ fn backdrop_capture_policy_and_translucent_pixel_math() {
     assert!(!needs_backdrop_capture(false, 5, 100, 16));
     assert!(!needs_backdrop_capture(true, 5, 80, 16));
     assert_eq!(translucent_bg_pixel(style_rgb(5, 0), 80, 0.0), 0xff00_0000);
-    // Idle collapsed stays black; notification toast reveals Liquid Glass only.
+    // Liquid Glass applies to collapsed Classic Notch / Floating Island, toasts, and expanded
+    // panels, fading down smoothly only when shrunk to the Minimal sliver (`mini_t -> 1`).
     assert_eq!(
-        bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 0.0),
-        0.0
-    );
-    assert_eq!(
-        bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 1.0),
+        bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 0.0, 0.0),
         1.0
     );
     assert_eq!(
-        bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.4, 0.8),
+        bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 0.0, 1.0),
+        0.0
+    );
+    assert_eq!(
+        bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 1.0, 1.0),
+        1.0
+    );
+    assert_eq!(
+        bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.4, 0.8, 1.0),
         0.8
     );
-    assert_eq!(bg_theme_reveal(0, 0.0, 1.0), 0.0);
-    assert_eq!(bg_theme_reveal(3, 0.6, 1.0), 0.6);
+    assert_eq!(bg_theme_reveal(0, 0.0, 1.0, 0.0), 0.0);
+    assert_eq!(bg_theme_reveal(3, 0.6, 1.0, 0.0), 0.6);
+    assert_eq!(backdrop_capture_height(0.0, 1.0), NOTICE_H as usize);
+    assert_eq!(backdrop_capture_height(0.1, 1.0), DIB_H as usize);
     assert_ne!(
         translucent_bg_pixel(style_rgb(5, 0), 80, 1.0) & 0x00ff_ffff,
         0

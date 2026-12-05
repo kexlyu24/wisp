@@ -515,7 +515,8 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                         || s.quick_settling.is_some()
                 };
                 let backdrop_active = !exclusive_hidden
-                    && bg_theme_reveal(s.settings.bg_style, s.progress, s.notice_t) > 0.001
+                    && bg_theme_reveal(s.settings.bg_style, s.progress, s.notice_t, s.mini_t)
+                        > 0.001
                     && s.backdrop_active_until.is_some_and(|t| now < t);
                 s.update_backdrop(hwnd, resized, motion, backdrop_active);
                 let backdrop_ambient = backdrop_active && s.backdrop_active_until.is_some();

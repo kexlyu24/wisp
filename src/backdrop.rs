@@ -409,16 +409,28 @@ impl Drop for MagnifierGrabber {
     }
 }
 
-/// Visual theme reveal (`0.0..=1.0`): fades in as the panel opens (`progress`) and—for
-/// Liquid Glass—also while a notification toast is popped open (`notice_t`), while keeping the
-/// idle collapsed notch pure black.
-pub(crate) fn bg_theme_reveal(bg_style: u32, progress: f64, notice_t: f64) -> f64 {
+/// Visual theme reveal (`0.0..=1.0`):
+/// - For **Liquid Glass**, applies to the collapsed Classic Notch / Floating Island (plus side
+///   bubbles), notification toasts, and expanded panel, fading down smoothly only when shrunk to
+///   the 120×6 Minimal sliver (`mini_t -> 1`) so the tiny bezel sliver never glares.
+/// - For all other styles, keeps the closed notch pure black and fades in with `progress`.
+pub(crate) fn bg_theme_reveal(bg_style: u32, progress: f64, notice_t: f64, mini_t: f64) -> f64 {
     let p = progress.clamp(0., 1.);
     if bg_style == settings::BG_STYLE_LIQUID_GLASS {
-        p.max(notice_t.clamp(0., 1.))
+        (1.0 - mini_t.clamp(0., 1.))
+            .max(p)
+            .max(notice_t.clamp(0., 1.))
     } else {
         p
     }
+}
+
+/// Physical capture height for `BackdropWorker`: captures a compact `NOTICE_H` strip (`68 pt`)
+/// while collapsed or showing a notification toast (~5.6× lighter than `DIB_H`), and grows to full
+/// `DIB_H` as soon as the panel begins expanding (`progress > 0.001`).
+pub(crate) fn backdrop_capture_height(progress: f64, scale: f64) -> usize {
+    let logical_h = if progress > 0.001 { DIB_H } else { NOTICE_H };
+    ((logical_h * scale).ceil() as usize).max(16)
 }
 
 /// Desktop glass styles below full opacity use the real backdrop when capture is available.
