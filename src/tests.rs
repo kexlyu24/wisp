@@ -676,6 +676,7 @@ pub(crate) fn create_test_state() -> State {
         backdrop_params_dirty: false,
         backdrop_at: None,
         backdrop_active_until: None,
+        was_motion: false,
         bubble_r_t: 0.,
         bubble_r_v: 0.,
         bubble_r_kind: island::BubbleKind::None,
@@ -2184,6 +2185,59 @@ fn notif_card_reveal_springs_independently_across_cards_and_close_button() {
 }
 
 #[test]
+fn animation_jitter_guards_lock_page_origin_symmetry_and_wake_dt() {
+    // Waking from idle/ambient caps the first motion step to <= 1/60 s; active motion caps at 1/30 s.
+    assert!((clamp_frame_dt(0.095, false) - (1.0 / 60.0)).abs() < 1e-9);
+    assert!((clamp_frame_dt(0.006, false) - 0.006).abs() < 1e-9);
+    assert!((clamp_frame_dt(0.080, true) - (1.0 / 30.0)).abs() < 1e-9);
+    assert!((clamp_frame_dt(0.016, true) - 0.016).abs() < 1e-9);
+    assert_eq!(clamp_frame_dt(-0.01, false), 0.0);
+
+    // Symmetric window width matches screen parity while animating, and stays exact when settled
+    // (critical for odd physical widths at 125% DPI such as NP_W = 460 * 1.25 = 575).
+    for logical in [232.3, 301.2, 444.6, 445.4, 446.6, 459.1] {
+        let w = symmetric_window_width(logical, 1.0, 1920, 556, true, false);
+        assert_eq!(w & 1, 0, "expected even width on 1920px screen, got {w}");
+    }
+    assert_eq!(
+        symmetric_window_width(NP_W, 1.25, 1920, 696, false, false),
+        575
+    );
+    let bubble_w = symmetric_window_width(240.3, 1.0, 1920, 556, true, true);
+    assert_eq!(bubble_w & 1, 0);
+    assert!(bubble_w >= 241);
+
+    // Screen-locked page origin keeps every text column at a 100% constant screen X across both
+    // even and odd window widths at 100% and 125% DPI (zero 1 px horizontal text vibration).
+    for (scale, screen_w) in [(1.0, 1920), (1.25, 1920), (1.5, 2560)] {
+        let mut expected_screen_x = None;
+        for w in 360..=460 {
+            let win_x = (screen_w - w) / 2;
+            let page_left = screen_locked_page_left(screen_w, win_x, NP_W, scale);
+            let glyph_screen_x = win_x + ((page_left + 110.0) * scale).round() as i32;
+            if let Some(exp) = expected_screen_x {
+                assert_eq!(
+                    glyph_screen_x, exp,
+                    "glyph X drifted at scale={scale} w={w}: got {glyph_screen_x}, expected {exp}"
+                );
+            } else {
+                expected_screen_x = Some(glyph_screen_x);
+            }
+        }
+    }
+
+    // Backdrop horizontal slice aligns window x=0 with the exact captured screen column.
+    for bg_w in [556usize, 696] {
+        for win_w in [140usize, 232, 445, 460] {
+            let win_x = (1920 - win_w as i32) / 2;
+            let cap_x0 = (1920 - bg_w as i32) / 2;
+            let ox = backdrop_src_ox(1920, win_x, bg_w, win_w);
+            assert_eq!(cap_x0 + ox as i32, win_x);
+        }
+    }
+}
+
+#[test]
 fn blend_mask_alpha_into_fades_over_non_black_without_darkening() {
     // Non-black custom theme backdrop (BGR in memory: R=0x40, G=0x70, B=0xa0).
     let bg = 0xff40_70a0u32;
@@ -3192,8 +3246,12 @@ fn backdrop_capture_policy_and_translucent_pixel_math() {
     );
     assert_eq!(bg_theme_reveal(0, 0.0, 1.0, 0.0), 0.0);
     assert_eq!(bg_theme_reveal(3, 0.6, 1.0, 0.0), 0.6);
-    assert_eq!(backdrop_capture_height(0.0, 1.0), NOTICE_H as usize);
+    assert_eq!(backdrop_capture_height(0.0, 1.0), DIB_H as usize);
     assert_eq!(backdrop_capture_height(0.1, 1.0), DIB_H as usize);
+    assert_eq!(
+        backdrop_capture_height(0.0, 1.25),
+        (DIB_H * 1.25).ceil() as usize
+    );
     assert_ne!(
         translucent_bg_pixel(style_rgb(5, 0), 80, 1.0) & 0x00ff_ffff,
         0

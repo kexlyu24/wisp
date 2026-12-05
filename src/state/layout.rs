@@ -505,8 +505,9 @@ impl State {
             52.
         }
     }
-    /// Header tab positions: the pages and Quick Access from the left, Notification Center at the right edge next to the Gear action button.
-    pub(crate) fn tab_x(&self, tab: usize) -> (f64, f64) {
+    /// Header tab positions for a specific panel width: pages and Quick Access from the left,
+    /// Notification Center at the right edge next to the Gear action button.
+    pub(crate) fn tab_x_for(&self, tab: usize, panel_w: f64) -> (f64, f64) {
         if tab < TAB_SHELF {
             (24. + 35. * tab as f64, 34.)
         } else if tab == TAB_SHELF {
@@ -514,8 +515,12 @@ impl State {
         } else if tab == TAB_QUICK {
             (164. + self.shelf_tab_w() + 3., 34.)
         } else {
-            (gear_rect(self.panel_w_now()).0 - 38., 34.)
+            (gear_rect(panel_w).0 - 38., 34.)
         }
+    }
+    /// Header tab positions at the current logical panel width.
+    pub(crate) fn tab_x(&self, tab: usize) -> (f64, f64) {
+        self.tab_x_for(tab, self.panel_w_now())
     }
     /// Right edge of the header tabs.
     pub(crate) fn tabs_end(&self) -> f64 {
