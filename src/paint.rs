@@ -48,10 +48,11 @@ pub(crate) fn symmetric_window_width(
 /// Computes the window-local logical X offset for a centered page so every page glyph, icon, and
 /// card stays locked to a constant integer screen X (`(screen_w - px(page_w)) / 2`) throughout
 /// expand, collapse, and tab-switch width animations — eliminating 1 px horizontal text jitter.
+/// The `+ 1e-9` tie-breaker stabilizes IEEE-754 half-pixel `.round()` boundaries at 125%/150% DPI.
 pub(crate) fn screen_locked_page_left(screen_w: i32, win_x: i32, page_w: f64, scale: f64) -> f64 {
     let page_px = (page_w * scale).round() as i32;
     let page_screen_x = (screen_w - page_px) / 2;
-    (page_screen_x - win_x) as f64 / scale
+    (page_screen_x - win_x) as f64 / scale + 1e-9
 }
 
 /// Exact horizontal offset of window pixel `x = 0` inside a screen-centered backdrop buffer of
