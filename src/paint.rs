@@ -2,6 +2,66 @@
 
 use crate::*;
 
+/// Computes the physical window width for `paint()`/`UpdateLayeredWindow`:
+/// - When settled (`!animating`), returns exact `(logical_w * scale).round()` so final window
+///   bounds match `State::px()` at every DPI (including `--smoke-test`).
+/// - While horizontally animating, snaps width to match `screen_w`'s parity so `(screen_w - w) / 2`
+///   grows and shrinks symmetrically on both left and right edges without asymmetric 1 px wobble.
+///   When `round_up` is true (side bubbles visible), rounds up so bubbles never clip by 0.5 px.
+pub(crate) fn symmetric_window_width(
+    logical_w: f64,
+    scale: f64,
+    screen_w: i32,
+    max_w: i32,
+    animating: bool,
+    round_up: bool,
+) -> i32 {
+    let max_w = max_w.max(1);
+    let raw = (logical_w * scale).clamp(1.0, max_w as f64);
+    if !animating {
+        return (raw.round() as i32).clamp(1, max_w);
+    }
+    let parity = screen_w & 1;
+    let snapped = if round_up {
+        let c = raw.ceil() as i32;
+        if (c & 1) == parity {
+            c
+        } else {
+            c + 1
+        }
+    } else if parity == 0 {
+        ((raw * 0.5).round() as i32) * 2
+    } else {
+        (((raw - 1.0) * 0.5).round() as i32) * 2 + 1
+    };
+    let mut w = snapped.clamp(1, max_w);
+    if (w & 1) != parity {
+        if w > 1 {
+            w -= 1;
+        } else if w < max_w {
+            w += 1;
+        }
+    }
+    w
+}
+
+/// Computes the window-local logical X offset for a centered page so every page glyph, icon, and
+/// card stays locked to a constant integer screen X (`(screen_w - px(page_w)) / 2`) throughout
+/// expand, collapse, and tab-switch width animations — eliminating 1 px horizontal text jitter.
+/// The `+ 1e-9` tie-breaker stabilizes IEEE-754 half-pixel `.round()` boundaries at 125%/150% DPI.
+pub(crate) fn screen_locked_page_left(screen_w: i32, win_x: i32, page_w: f64, scale: f64) -> f64 {
+    let page_px = (page_w * scale).round() as i32;
+    let page_screen_x = (screen_w - page_px) / 2;
+    (page_screen_x - win_x) as f64 / scale + 1e-9
+}
+
+/// Exact horizontal offset of window pixel `x = 0` inside a screen-centered backdrop buffer of
+/// width `bg_w`, aligned to the window's screen X `win_x` regardless of width parity.
+pub(crate) fn backdrop_src_ox(screen_w: i32, win_x: i32, bg_w: usize, win_w: usize) -> usize {
+    let cap_x0 = (screen_w - bg_w as i32) / 2;
+    (win_x - cap_x0).clamp(0, bg_w.saturating_sub(win_w) as i32) as usize
+}
+
 pub(crate) fn classic_notch_row_inset(y: f64, height: f64, shoulder: f64, radius: f64) -> f64 {
     if y < shoulder {
         (shoulder * shoulder - (y - shoulder).powi(2))
@@ -20,8 +80,6 @@ pub(crate) fn classic_notch_row_inset(y: f64, height: f64, shoulder: f64, radius
 pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
     let mut ps: Paint = std::mem::zeroed();
     BeginPaint(hwnd, &mut ps);
-    let mut r = Rect::default();
-    GetClientRect(hwnd, &mut r);
     let dc = s.dc;
     let tint = s
         .renderer
@@ -42,9 +100,51 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
         0xff00_0000 | ch(16) | ch(8) | ch(0)
     };
     let solid = dim(0xff00_0000 | (bg_r << 16) | (bg_g << 8) | bg_b);
-    let (width, height) = (r.right as usize, r.bottom as usize);
     let p = s.progress;
-    let geom = s.island_geometry();
+    let mut geom = s.island_geometry();
+    let has_bubbles = geom.left.is_some() || geom.right.is_some();
+    let anim_w = (p > 0. && p < 1.)
+        || (s.panel_w - page_w(s.active_tab)).abs() > 0.01
+        || (s.play_progress > 0. && s.play_progress < 1.)
+        || (s.timer_t > 0. && s.timer_t < 1.)
+        || (s.clyric_t > 0. && s.clyric_t < 1.)
+        || (s.notice_t > 0. && s.notice_t < 1.)
+        || (s.mini_t > 0. && s.mini_t < 1.)
+        || (s.island_t > 0. && s.island_t < 1.)
+        || (s.pomo_center_t > 0. && s.pomo_center_t < 1.)
+        || (s.bubble_l_t > 0. && s.bubble_l_t < 1.)
+        || (s.bubble_r_t > 0. && s.bubble_r_t < 1.);
+    let screen_w = GetSystemMetrics(0);
+    let max_h = (DIB_H * s.scale).ceil() as i32;
+    let w_i32 = symmetric_window_width(
+        geom.total_w,
+        s.scale,
+        screen_w,
+        s.stride as i32,
+        anim_w,
+        has_bubbles,
+    );
+    let h_i32 = s.px(s.panel_h_now()).clamp(1, max_h);
+    let (width, height) = (w_i32 as usize, h_i32 as usize);
+    let win_x = (screen_w - w_i32) / 2;
+    let cur_w = w_i32 as f64 / s.scale;
+    if !has_bubbles {
+        geom.total_w = cur_w;
+        geom.main_x = 0.0;
+        geom.main_w = cur_w;
+    } else {
+        let shift_x = (cur_w - geom.total_w) * 0.5;
+        if shift_x.abs() > 1e-6 {
+            geom.main_x += shift_x;
+            if let Some(b) = geom.left.as_mut() {
+                b.cx += shift_x;
+            }
+            if let Some(b) = geom.right.as_mut() {
+                b.cx += shift_x;
+            }
+            geom.total_w = cur_w;
+        }
+    }
     let island_blend = s.island_t.clamp(0., 1.);
     let top_y_px = s.px(s.top_y_now());
     let island_active = s.is_island() || island_blend > 0.001;
@@ -96,8 +196,8 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
         }
     };
     let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
-        // Both are captured for the centred DIB width; the window is centred too.
-        let ox = (bw - width) / 2;
+        // Align window x = 0 to the exact screen column captured by BackdropWorker.
+        let ox = backdrop_src_ox(screen_w, win_x, bw, width);
         for y in 0..height {
             let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
             let start = y.min(bh - 1) * bw + ox;
@@ -148,13 +248,12 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
     }
     SetBkMode(dc, 1);
     let rv = s.reveal();
-    let cur_w = s.panel_w_now();
-    let page_left = |tab: usize| (cur_w - page_w(tab)) / 2.;
+    let page_left = |tab: usize| screen_locked_page_left(screen_w, win_x, page_w(tab), s.scale);
     if rv > 0. {
         // Header: icon tabs with a capsule that springs between them, overflow menu, Clear actions.
         let mix: [(f64, f64); TAB_COUNT] = std::array::from_fn(|i| s.page_mix(i));
-        let (fx, fw) = s.tab_x(s.tab_from);
-        let (tx, tw) = s.tab_x(s.tab_to);
+        let (fx, fw) = s.tab_x_for(s.tab_from, cur_w);
+        let (tx, tw) = s.tab_x_for(s.tab_to, cur_w);
         let t = s.tab_t;
         if s.header_hover_a > 0.001 && s.header_hover_w > 0. {
             pill_alpha_opt(
@@ -288,10 +387,11 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
         );
         let notif_lift = lift(TAB_NOTIF);
         let bell_hop = s.notif_bell_bounce * 2.5;
+        let notif_tab_x = s.tab_x_for(TAB_NOTIF, cur_w).0;
         icon_opt(
             s,
             13,
-            s.tab_x(TAB_NOTIF).0 + 8.,
+            notif_tab_x + 8.,
             13. - bell_hop - notif_lift,
             lit(TAB_NOTIF),
             rv,
@@ -302,7 +402,7 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
             let bpos = (5. - bsize) / 2.;
             pill_opt(
                 s,
-                s.tab_x(TAB_NOTIF).0 + 22. + bpos,
+                notif_tab_x + 22. + bpos,
                 12. + bpos - notif_lift,
                 bsize,
                 bsize,
@@ -370,7 +470,7 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
                 TAB_POMO => pomo_page(dc, s, dx, o),
                 TAB_SHELF => shelf_page(dc, s, dx, o),
                 TAB_QUICK => quick_page(dc, s, dx, o),
-                TAB_NOTIF => notif_page(dc, s, dx, o),
+                TAB_NOTIF => notif_page(dc, s, dx, o, width, height),
                 _ => {}
             }
         }
@@ -555,7 +655,7 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
     } else {
         // The bottom corners open up as the notch grows, like the hardware notch flowing into a panel.
         let shoulder = 6. * s.scale;
-        let radius = ((10. + 16. * p) * s.scale).min(r.bottom as f64 / 2.);
+        let radius = ((10. + 16. * p) * s.scale).min(height as f64 / 2.);
         for y in 0..height {
             // Integrate coverage vertically only at the silhouette; no full-surface supersampling.
             let insets: [f64; 8] = std::array::from_fn(|sample| {
@@ -586,13 +686,10 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
         }
     }
     let position = Point {
-        x: (GetSystemMetrics(0) - r.right) / 2,
+        x: win_x,
         y: top_y_px,
     };
-    let size = Size {
-        x: r.right,
-        y: r.bottom,
-    };
+    let size = Size { x: w_i32, y: h_i32 };
     UpdateLayeredWindow(
         hwnd,
         null_mut(),

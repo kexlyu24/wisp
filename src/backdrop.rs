@@ -425,12 +425,11 @@ pub(crate) fn bg_theme_reveal(bg_style: u32, progress: f64, notice_t: f64, mini_
     }
 }
 
-/// Physical capture height for `BackdropWorker`: captures a compact `NOTICE_H` strip (`68 pt`)
-/// while collapsed or showing a notification toast (~5.6× lighter than `DIB_H`), and grows to full
-/// `DIB_H` as soon as the panel begins expanding (`progress > 0.001`).
-pub(crate) fn backdrop_capture_height(progress: f64, scale: f64) -> usize {
-    let logical_h = if progress > 0.001 { DIB_H } else { NOTICE_H };
-    ((logical_h * scale).ceil() as usize).max(16)
+/// Physical capture height for `BackdropWorker`: kept fixed at full `DIB_H` so `WC_MAGNIFIER`
+/// never resizes mid-expand (resizing the magnifier window makes the first `MagSetWindowSource`
+/// drop a frame and flash unblurred glass for 250 ms). Static frames short-circuit before blurring.
+pub(crate) fn backdrop_capture_height(_progress: f64, scale: f64) -> usize {
+    ((DIB_H * scale).ceil() as usize).max(16)
 }
 
 /// Desktop glass styles below full opacity use the real backdrop when capture is available.
@@ -585,6 +584,7 @@ impl BackdropWorker {
                 let mut scratch_line: Vec<[f32; 3]> = Vec::new();
                 let mut scratch_x_lut: Vec<(usize, usize, f32)> = Vec::new();
                 let mut logged_no_frame = false;
+                let mut consecutive_misses: u8 = 0;
                 while let Ok(mut job) = rx.recv() {
                     let mut need_capture = job.capture_screen;
                     let mut force_output = job.force_output;
@@ -613,6 +613,7 @@ impl BackdropWorker {
                             .grab(area, job.exclude_hwnd as Hwnd)
                             .filter(|s| s.len() == job.w * job.h)
                         {
+                            consecutive_misses = 0;
                             if origin_changed || last_dims != dims || last_shot.as_slice() != shot {
                                 last_shot.clear();
                                 last_shot.extend_from_slice(shot);
@@ -621,20 +622,23 @@ impl BackdropWorker {
                                 shot_changed = true;
                             }
                         } else {
-                            if !grabber.failed && !logged_no_frame {
+                            consecutive_misses = consecutive_misses.saturating_add(1);
+                            if !grabber.failed && !logged_no_frame && consecutive_misses >= 2 {
                                 logged_no_frame = true;
                                 diagnostics::info(
                                     "backdrop",
                                     "Magnifier capture returned no frame; using native translucent backdrop",
                                 );
                             }
-                            if clear_stale_backdrop(
-                                &mut last_shot,
-                                &mut last_dims,
-                                &mut last_y0,
-                                &mut last_frost_key,
-                                &out,
-                            ) {
+                            if (grabber.failed || consecutive_misses >= 2)
+                                && clear_stale_backdrop(
+                                    &mut last_shot,
+                                    &mut last_dims,
+                                    &mut last_y0,
+                                    &mut last_frost_key,
+                                    &out,
+                                )
+                            {
                                 ready.store(true, std::sync::atomic::Ordering::Release);
                                 wake.signal();
                             }

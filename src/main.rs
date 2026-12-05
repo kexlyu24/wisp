@@ -116,6 +116,7 @@ pub(crate) const NOTIF_ROWS: usize = 3;
 pub(crate) const NOTIF_Y0: f64 = 46.;
 pub(crate) const NOTIF_CARD_H: f64 = 58.;
 pub(crate) const NOTIF_CARD_GAP: f64 = 6.;
+pub(crate) const NOTIF_GLASS_RADIUS: f64 = 18.;
 /// Switch rows in layout order: four in "Notch", three in "General". Ids are `tray::item`s.
 pub(crate) const SETTING_ROWS: [(&str, usize); 7] = [
     ("Open on hover", tray::item::OPEN_ON_HOVER),
@@ -372,11 +373,12 @@ fn main() {
                 match pace.load(std::sync::atomic::Ordering::Relaxed) {
                     PACE_MOTION => {
                         // DwmFlush waits for the next composition, so springs land on every vsync. When the display
-                        // is off or the session is locked it can return at once (or fail); then fall back to the
-                        // timer so the UI thread is never flooded and WM_PAINT is never starved.
+                        // is off or the session is locked it returns instantaneously (<1 ms) or fails; only then
+                        // fall back to a timed wait so high-refresh monitors (144–360 Hz) never falsely stall on
+                        // a 15.6 ms OS timer tick after waking mid-vsync.
                         let waited = flush() >= 0;
                         let elapsed = last.elapsed();
-                        if !waited || elapsed < std::time::Duration::from_millis(4) {
+                        if !waited || elapsed < std::time::Duration::from_millis(1) {
                             let rem = frame.saturating_sub(elapsed);
                             if !rem.is_zero() {
                                 wake.wait(rem.as_millis().max(1) as u32);

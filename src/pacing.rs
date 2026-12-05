@@ -9,6 +9,17 @@ pub(crate) const PACE_MOTION: u8 = 2;
 /// Ambient animation cadence (~30 Hz) for steady waveform / scrubber / download bar updates.
 pub(crate) const AMBIENT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 
+/// Clamps raw elapsed frame `dt` so waking from `PACE_IDLE` (100 ms) or `PACE_AMBIENT` (33 ms)
+/// starts an expand/collapse spring with a smooth single-frame step instead of leaping forward,
+/// while bounding brief OS stalls during active `PACE_MOTION` frames.
+pub(crate) fn clamp_frame_dt(raw_dt: f64, was_motion: bool) -> f64 {
+    if !raw_dt.is_finite() || raw_dt <= 0.0 {
+        return 0.0;
+    }
+    let cap = if was_motion { 1.0 / 30.0 } else { 1.0 / 60.0 };
+    raw_dt.min(cap)
+}
+
 /// True when an incoming notification should light up the unread badge/bubble: always when
 /// collapsed (even if Notifications was the last opened tab) or when another tab is open.
 pub(crate) fn should_mark_notif_unread(expanded: bool, active_tab: usize) -> bool {

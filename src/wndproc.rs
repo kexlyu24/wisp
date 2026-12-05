@@ -105,9 +105,12 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
             }
             0x8001 => {
                 let now = std::time::Instant::now();
-                let dt = now.duration_since(s.last_frame).as_secs_f64();
+                let raw_dt = now.duration_since(s.last_frame).as_secs_f64();
+                let dt = clamp_frame_dt(raw_dt, s.was_motion);
                 s.last_frame = now;
-                s.update_fullscreen(hwnd, now);
+                if !s.was_motion || s.fullscreen_mode != FullscreenMode::None {
+                    s.update_fullscreen(hwnd, now);
+                }
                 if s.island_top_bridge_hold {
                     if !s.expanded || !s.is_island() || s.fullscreen_mode != FullscreenMode::None {
                         s.island_top_bridge_hold = false;
@@ -459,7 +462,7 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                 let prev_lvs = s.lyric_view_scroll;
                 let prev_lft = s.lyric_follow_t;
                 let was_settings_visible = s.settings_win.is_visible();
-                let animating = s.advance(dt);
+                let animating = s.advance_with_clock(dt, raw_dt);
                 let settings_sw_moving = s.settings_win_moving;
                 let settings_dirty = s.settings_win.take_dirty();
                 let resized = s.progress != prev_p
@@ -477,9 +480,8 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                     || s.bubble_l_t != prev_bl;
                 if (animating || backdrop_changed) && s.fullscreen_mode != FullscreenMode::Exclusive
                 {
-                    if animating && resized {
-                        s.layout(hwnd);
-                    }
+                    // UpdateLayeredWindow inside paint() atomically commits position, size, and
+                    // pixels in one DWM frame—skip per-frame SetWindowPos to avoid layered resize tear.
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 if (s.settings_win.is_visible() || was_settings_visible)
@@ -551,6 +553,7 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                 } else {
                     PACE_IDLE
                 };
+                s.was_motion = motion;
                 s.pace
                     .store(pace_target, std::sync::atomic::Ordering::Relaxed);
                 if !s.usable() {
@@ -586,6 +589,9 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                     && (visual_ambient || (!s.expanded && !s.media.playing && minute_changed))
                 {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                if s.fullscreen_mode != FullscreenMode::Exclusive {
+                    UpdateWindow(hwnd);
                 }
                 if s.smoke {
                     if s.ticks == 2 {
@@ -656,9 +662,6 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                         DestroyWindow(hwnd);
                         return 0;
                     }
-                }
-                if s.fullscreen_mode != FullscreenMode::Exclusive {
-                    UpdateWindow(hwnd);
                 }
                 return 0;
             }

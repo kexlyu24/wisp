@@ -801,6 +801,305 @@ pub(crate) fn apply_glass(
     }
 }
 
+/// Renders a single iOS 26-style Liquid Glass pill card directly onto `pixels` with analytical
+/// rounded-rect SDF anti-aliasing, subtle outer elevation shadow, convex perimeter bevel
+/// refraction, luminance-adaptive crystal surface lift, and opposing top-left / bottom-right
+/// specular catch-lights. Allocates zero heap memory per frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_glass_card(
+    pixels: &mut [u32],
+    stride: usize,
+    buf_w: usize,
+    buf_h: usize,
+    x0: f64,
+    y0: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    clip_top: f64,
+    clip_bot: f64,
+    scale: f64,
+    opacity: f64,
+    hover_t: f64,
+    press_t: f64,
+    backdrop: Option<GlassBackdrop<'_>>,
+) {
+    let opacity = (opacity as f32).clamp(0.0, 1.0);
+    let scale = scale as f32;
+    if opacity <= 0.001
+        || scale <= 0.0
+        || buf_w == 0
+        || buf_h == 0
+        || buf_w > stride
+        || w <= 1.0
+        || h <= 1.0
+    {
+        return;
+    }
+    let max_buf_h = (pixels.len() / stride).min(buf_h);
+    if max_buf_h == 0 {
+        return;
+    }
+    let hover = (hover_t as f32).clamp(0.0, 1.0);
+    let press = (press_t as f32).clamp(0.0, 1.0);
+
+    let shadow_span = 2.6 * scale;
+    let shadow_pad = shadow_span + 1.0;
+    let min_x = (x0 - shadow_pad as f64).floor().max(0.0) as usize;
+    let max_x = (x0 + w + shadow_pad as f64).ceil().max(0.0) as usize;
+    let min_y = (y0 - shadow_pad as f64).max(clip_top).floor().max(0.0) as usize;
+    let max_y = (y0 + h + shadow_pad as f64 + 1.0)
+        .min(clip_bot)
+        .ceil()
+        .max(0.0) as usize;
+    let min_x = min_x.min(buf_w);
+    let max_x = max_x.min(buf_w);
+    let min_y = min_y.min(max_buf_h);
+    let max_y = max_y.min(max_buf_h);
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+
+    let x0_f = x0 as f32;
+    let y0_f = y0 as f32;
+    let w_f = w as f32;
+    let h_f = h as f32;
+    let hx = w_f * 0.5;
+    let hy = h_f * 0.5;
+    let cx = x0_f + hx;
+    let cy = y0_f + hy;
+    let r = (radius as f32).min(hx).min(hy).max(0.0);
+    let ix = hx - r;
+    let iy = hy - r;
+    let inv_scale = 1.0 / scale;
+    let inv_hx = 1.0 / hx.max(1.0);
+    let inv_hy = 1.0 / hy.max(1.0);
+    let inv_h = 1.0 / h_f.max(1.0);
+    let inv_shadow = 1.0 / shadow_span.max(1.0);
+
+    let card_rim_pt = 9.5f32.min((h_f * inv_scale) * 0.34).max(4.0);
+    let inv_card_rim_pt = 1.0 / card_rim_pt;
+    let max_disp = 3.8 * scale * (card_rim_pt / 9.5);
+    let max_pinch = 2.0 * scale * (card_rim_pt / 9.5);
+
+    let valid_bg = backdrop.filter(|b| {
+        b.width > 0
+            && b.height > 0
+            && b.width
+                .checked_mul(b.height)
+                .is_some_and(|n| n <= b.raw.len())
+    });
+    let bg_ox = valid_bg.map_or(0.0f32, |b| (b.width.saturating_sub(buf_w) / 2) as f32);
+
+    for (y, row) in pixels
+        .chunks_exact_mut(stride)
+        .take(max_y)
+        .enumerate()
+        .skip(min_y)
+    {
+        let py = y as f32 + 0.5;
+        let sy = py - cy;
+        let ay = sy.abs();
+        let qy = ay - iy;
+        let y_frac = ((py - y0_f) * inv_h).clamp(0.0, 1.0);
+        let top_t = (1.0 - y_frac / 0.50).clamp(0.0, 1.0);
+        let dome_sheen = top_t * top_t * 0.052;
+        let bot_t = ((y_frac - 0.74) / 0.26).clamp(0.0, 1.0);
+        let bot_glow = bot_t * bot_t * 0.016;
+        let cy_rel = sy * inv_hy;
+        let shadow_bias = 0.07 + 0.09 * cy_rel.clamp(0.0, 1.0);
+        let by = y as f32;
+
+        for x in min_x..max_x {
+            let base = row[x];
+            let alpha = base >> 24;
+            if alpha == 0 {
+                continue;
+            }
+            let px = x as f32 + 0.5;
+            let sx = px - cx;
+            let ax = sx.abs();
+            let qx = ax - ix;
+
+            let in_corner = qx > 0.0 && qy > 0.0;
+            let corner_len = if in_corner {
+                (qx * qx + qy * qy).sqrt()
+            } else {
+                0.0
+            };
+            let sdf = if in_corner {
+                corner_len - r
+            } else {
+                qx.max(qy) - r
+            };
+
+            if sdf >= 0.5 {
+                let d_out = sdf - 0.5;
+                if d_out < shadow_span {
+                    let st = 1.0 - d_out * inv_shadow;
+                    let dark = 1.0 - st * st * shadow_bias * opacity;
+                    let ro = ((((base >> 16) & 255) as f32 * dark + 0.5) as u32).min(alpha);
+                    let go = ((((base >> 8) & 255) as f32 * dark + 0.5) as u32).min(alpha);
+                    let bo = (((base & 255) as f32 * dark + 0.5) as u32).min(alpha);
+                    row[x] = (alpha << 24) | (ro << 16) | (go << 8) | bo;
+                }
+                continue;
+            }
+
+            let cov = (0.5 - sdf).clamp(0.0, 1.0) * opacity;
+            let dist_px = (-sdf).max(0.0);
+            let dist_pt = dist_px * inv_scale;
+
+            let (nx, ny) = if in_corner {
+                if corner_len > 1e-5 {
+                    let inv = 1.0 / corner_len;
+                    (
+                        if sx < 0.0 { qx * inv } else { -qx * inv },
+                        if sy < 0.0 { qy * inv } else { -qy * inv },
+                    )
+                } else {
+                    (0.0, 0.0)
+                }
+            } else if qx > qy {
+                (if sx < 0.0 { 1.0 } else { -1.0 }, 0.0)
+            } else {
+                (0.0, if sy < 0.0 { 1.0 } else { -1.0 })
+            };
+
+            let alpha_f = alpha as f32;
+            let base_r_pm = ((base >> 16) & 255) as f32;
+            let base_g_pm = ((base >> 8) & 255) as f32;
+            let base_b_pm = (base & 255) as f32;
+            let (base_r, base_g, base_b) = if alpha == 255 {
+                (base_r_pm, base_g_pm, base_b_pm)
+            } else {
+                let inv_a = 255.0 / alpha_f;
+                (
+                    (base_r_pm * inv_a).min(255.0),
+                    (base_g_pm * inv_a).min(255.0),
+                    (base_b_pm * inv_a).min(255.0),
+                )
+            };
+
+            let mut cr = base_r;
+            let mut cg = base_g;
+            let mut cb = base_b;
+            let cx_rel = sx * inv_hx;
+
+            if dist_pt < card_rim_pt {
+                if let Some(bg) = valid_bg {
+                    let u = (1.0 - dist_pt * inv_card_rim_pt).clamp(0.0, 1.0);
+                    let u2 = u * u;
+                    let lens = u2 * (0.35 + 0.65 * u);
+                    let disp = max_disp * lens;
+                    let pinch = u2 * (0.65 + 0.35 * u);
+                    let pinch_x = -cx_rel * (1.0 - nx.abs()) * max_pinch * pinch;
+                    let pinch_y = -cy_rel * (1.0 - ny.abs()) * max_pinch * pinch;
+                    let dx_base = nx * disp + pinch_x;
+                    let dy_base = ny * disp + pinch_y;
+                    let bx = bg_ox + x as f32;
+                    let rr = sample_bilinear_ch_unchecked(
+                        bg.raw,
+                        bg.width,
+                        bg.height,
+                        bx + dx_base * 1.12,
+                        by + dy_base * 1.12,
+                        16,
+                    );
+                    let rg = sample_bilinear_ch_unchecked(
+                        bg.raw,
+                        bg.width,
+                        bg.height,
+                        bx + dx_base,
+                        by + dy_base,
+                        8,
+                    );
+                    let rb = sample_bilinear_ch_unchecked(
+                        bg.raw,
+                        bg.width,
+                        bg.height,
+                        bx + dx_base * 0.88,
+                        by + dy_base * 0.88,
+                        0,
+                    );
+                    let refract_mix = u * u * (3.0 - 2.0 * u) * 0.44;
+                    cr += (rr - cr) * refract_mix;
+                    cg += (rg - cg) * refract_mix;
+                    cb += (rb - cb) * refract_mix;
+                }
+            }
+
+            // Luminance-adaptive luminous crystal fill so cards lift cleanly over dark backdrops
+            // while keeping labels crisp over bright desktop windows.
+            let luma_n = (0.2126 * cr + 0.7152 * cg + 0.0722 * cb) * (1.0 / 255.0);
+            let luma_damp = (1.0 - 0.44 * luma_n).clamp(0.54, 1.0);
+            let body_lift =
+                ((0.082 + dome_sheen + bot_glow) * luma_damp + 0.055 * hover + 0.065 * press)
+                    .clamp(0.0, 0.34);
+            cr += (246.0 - cr) * body_lift;
+            cg += (250.0 - cg) * body_lift;
+            cb += (255.0 - cb) * body_lift;
+
+            // Refined iOS 26 directional specular hairline: delicate continuous crystal contour
+            // along straight spans, concentrating jewel-like glints on opposing top-left &
+            // bottom-right curved arcs so stacked cards stay airy and never compete with the panel.
+            let mut spec = 0.0f32;
+            if dist_pt < 5.5 {
+                let ox = -nx;
+                let oy = -ny;
+                let key = (ox * -0.70 + oy * -0.714).max(0.0);
+                let bounce = (ox * 0.70 + oy * 0.714).max(0.0);
+                let k2 = key * key;
+                let b2 = bounce * bounce;
+                let end_focus = 0.58 + 0.42 * (cx_rel * cx_rel).min(1.0);
+                let dir_spec = 0.14 + (0.78 * k2 + 0.56 * b2) * end_focus;
+
+                let edge_d = (dist_pt - 0.72) * (1.0 / 0.44);
+                let crisp_rim = fast_gauss(edge_d) * dir_spec * (0.66 + 0.16 * hover);
+
+                let glow_t = (1.0 - (dist_pt - 0.72).max(0.0) * (1.0 / 2.8)).clamp(0.0, 1.0);
+                let caustic =
+                    glow_t * glow_t * (0.095 * k2 + 0.065 * b2) * end_focus * (1.0 + 0.22 * hover);
+
+                let outer_d = (dist_pt - 0.12) * (1.0 / 0.26);
+                let outer_dark = fast_gauss(outer_d) * 0.09;
+                let shade = 1.0 - outer_dark;
+                cr *= shade;
+                cg *= shade;
+                cb *= shade;
+
+                spec = (crisp_rim + caustic).clamp(0.0, 0.88);
+                cr += (247.0 - cr) * spec;
+                cg += (252.0 - cg) * spec;
+                cb += (255.0 - cb) * spec;
+            }
+
+            if alpha == 255 {
+                let ro = ((base_r_pm + (cr - base_r_pm) * cov + 0.5).clamp(0.0, 255.0)) as u32;
+                let go = ((base_g_pm + (cg - base_g_pm) * cov + 0.5).clamp(0.0, 255.0)) as u32;
+                let bo = ((base_b_pm + (cb - base_b_pm) * cov + 0.5).clamp(0.0, 255.0)) as u32;
+                row[x] = 0xff00_0000 | (ro << 16) | (go << 8) | bo;
+            } else {
+                let target_a = (alpha_f + (255.0 - alpha_f) * (0.14 + 0.08 * hover + spec * 0.60))
+                    .clamp(alpha_f, 255.0);
+                let out_a_f = alpha_f + (target_a - alpha_f) * cov;
+                let out_a = (out_a_f + 0.5).clamp(0.0, 255.0) as u32;
+                let out_scale = out_a_f * (1.0 / 255.0);
+                let target_r = cr * out_scale;
+                let target_g = cg * out_scale;
+                let target_b = cb * out_scale;
+                let ro =
+                    ((base_r_pm + (target_r - base_r_pm) * cov + 0.5).max(0.0) as u32).min(out_a);
+                let go =
+                    ((base_g_pm + (target_g - base_g_pm) * cov + 0.5).max(0.0) as u32).min(out_a);
+                let bo =
+                    ((base_b_pm + (target_b - base_b_pm) * cov + 0.5).max(0.0) as u32).min(out_a);
+                row[x] = (out_a << 24) | (ro << 16) | (go << 8) | bo;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +1232,135 @@ mod tests {
         assert_eq!(out.len(), 16 * 12);
         assert!(out.iter().all(|&p| (p >> 24) == 0xff));
         assert!(out.iter().all(|&p| p == out[0]));
+    }
+
+    #[test]
+    fn glass_card_zero_opacity_is_noop_and_respects_clip_and_specular() {
+        let base = 0xff1c_1e24u32;
+        let (w, h) = (440usize, 246usize);
+        let mut noop = vec![base; w * h];
+        apply_glass_card(
+            &mut noop, w, w, h, 20.0, 46.0, 400.0, 58.0, 18.0, 38.0, 246.0, 1.0, 0.0, 0.0, 0.0,
+            None,
+        );
+        assert!(noop.iter().all(|&p| p == base));
+
+        let mut img = vec![base; w * h];
+        // Card partially scrolled above clip_top = 42.0 must never touch y < 42.
+        apply_glass_card(
+            &mut img, w, w, h, 20.0, 30.0, 400.0, 58.0, 18.0, 42.0, 246.0, 1.0, 1.0, 0.0, 0.0, None,
+        );
+        for y in 0..42 {
+            assert!(
+                img[y * w..(y + 1) * w].iter().all(|&p| p == base),
+                "row {y} above clip_top should remain untouched"
+            );
+        }
+
+        let mut card = vec![base; w * h];
+        apply_glass_card(
+            &mut card, w, w, h, 20.0, 46.0, 400.0, 58.0, 18.0, 38.0, 246.0, 1.0, 1.0, 0.0, 0.0,
+            None,
+        );
+        // Pixels outside the card & shadow remain untouched.
+        assert_eq!(card[10 * w + 10], base);
+        assert_eq!(card[200 * w + 220], base);
+        // Center of the card is lifted brighter than the dark panel behind it.
+        let center = card[75 * w + 220];
+        assert!((center & 255) > (base & 255));
+        // Top-left corner rim catches stronger directional specular than quiet top-right corner
+        // (exact symmetric pixel centers: x=25.5 is 5.5 from x0=20, x=414.5 is 5.5 from x1=420).
+        let tl_rim = card[52 * w + 25];
+        let tr_rim = card[52 * w + 414];
+        assert!(
+            (tl_rim & 255) > (tr_rim & 255),
+            "top-left card specular ({}) should exceed quiet top-right ({})",
+            tl_rim & 255,
+            tr_rim & 255
+        );
+        // Bottom-right opposing bounce rim catches stronger specular than quiet bottom-left corner
+        // (exact symmetric pixel centers: y=97.5 is 6.5 from y1=104).
+        let br_rim = card[97 * w + 414];
+        let bl_rim = card[97 * w + 25];
+        assert!(
+            (br_rim & 255) > (bl_rim & 255),
+            "bottom-right card bounce ({}) should exceed quiet bottom-left ({})",
+            br_rim & 255,
+            bl_rim & 255
+        );
+    }
+
+    #[test]
+    fn glass_card_preserves_premultiplied_alpha_and_responds_to_hover_press() {
+        let base_trans = (0x80u32 << 24) | (0x20 << 16) | (0x22 << 8) | 0x26;
+        let (w, h) = (160usize, 80usize);
+        let mut buf = vec![base_trans; w * h];
+        // Leave top-left corner pixel transparent to verify zero-alpha stays untouched.
+        buf[20 * w + 20] = 0;
+        apply_glass_card(
+            &mut buf, w, w, h, 10.0, 10.0, 140.0, 58.0, 18.0, 0.0, 80.0, 1.0, 1.0, 0.5, 0.0, None,
+        );
+        assert_eq!(buf[20 * w + 20], 0);
+        for &px in &buf {
+            let a = px >> 24;
+            assert!(((px >> 16) & 255) <= a);
+            assert!(((px >> 8) & 255) <= a);
+            assert!((px & 255) <= a);
+        }
+
+        let base_opaque = 0xff18_1a20u32;
+        let mut rest = vec![base_opaque; w * h];
+        let mut hovered = vec![base_opaque; w * h];
+        let mut pressed = vec![base_opaque; w * h];
+        apply_glass_card(
+            &mut rest, w, w, h, 10.0, 10.0, 140.0, 58.0, 18.0, 0.0, 80.0, 1.0, 1.0, 0.0, 0.0, None,
+        );
+        apply_glass_card(
+            &mut hovered,
+            w,
+            w,
+            h,
+            10.0,
+            10.0,
+            140.0,
+            58.0,
+            18.0,
+            0.0,
+            80.0,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            None,
+        );
+        apply_glass_card(
+            &mut pressed,
+            w,
+            w,
+            h,
+            10.0,
+            10.0,
+            140.0,
+            58.0,
+            18.0,
+            0.0,
+            80.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            None,
+        );
+        let c_rest = rest[39 * w + 80] & 255;
+        let c_hov = hovered[39 * w + 80] & 255;
+        let c_prs = pressed[39 * w + 80] & 255;
+        assert!(
+            c_hov > c_rest,
+            "hover ({c_hov}) should lift over rest ({c_rest})"
+        );
+        assert!(
+            c_prs > c_hov,
+            "press ({c_prs}) should lift over hover ({c_hov})"
+        );
     }
 }

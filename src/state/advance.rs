@@ -4,6 +4,12 @@ use crate::*;
 
 impl State {
     pub(crate) fn advance(&mut self, dt: f64) -> bool {
+        self.advance_with_clock(dt, dt)
+    }
+    /// Advances visual springs by `dt` (clamped for smooth motion wakes) while advancing the live
+    /// playback clock `play_pos` by true wall-clock `clock_dt` so `PACE_AMBIENT` (33 ms) and
+    /// `PACE_IDLE` (100 ms) ticks never slow down song progress or synced lyrics.
+    pub(crate) fn advance_with_clock(&mut self, dt: f64, clock_dt: f64) -> bool {
         let geom_target = if self.expanded { 1. } else { 0. };
         let geom_animating = if self.progress == geom_target && self.velocity == 0. {
             false
@@ -123,7 +129,7 @@ impl State {
             )
         };
         if self.media.playing {
-            self.play_pos += dt;
+            self.play_pos += clock_dt.max(0.0);
             if self.media.duration > 0 {
                 self.play_pos = self.play_pos.min(self.media.duration as f64);
             }
@@ -1424,6 +1430,9 @@ impl State {
         let rm = self.reduced_motion;
         let on_notif = self.expanded && self.active_tab == TAB_NOTIF;
         let n = self.notif_history.len();
+        if self.notif_anim.card_reveal.len() != n {
+            self.notif_anim.card_reveal.resize(n, (0., 0.));
+        }
         let mut m = false;
         let card_rect = |idx: i32| -> Option<(f64, f64, f64, f64)> {
             if idx < 0 || idx as usize >= n {
@@ -1456,6 +1465,18 @@ impl State {
                 hovered.and_then(|idx| card_rect(idx).map(|(x, y, w, h)| (idx, x, y, w, h)));
             let anchor = card_rect(self.notif_anim.card_hover.last);
             m |= self.notif_anim.card_hover.advance(target, anchor, rm, dt);
+            for (idx, (pos, vel)) in self.notif_anim.card_reveal.iter_mut().enumerate() {
+                let reveal_target = if hovered == Some(idx as i32)
+                    || (on_notif && self.pressed == 7000 + idx as i32)
+                {
+                    1.
+                } else {
+                    0.
+                };
+                if *pos != reveal_target || *vel != 0. {
+                    m |= spring_to(pos, vel, reveal_target, 24., 0.90, rm, dt);
+                }
+            }
         }
         let pressing_card =
             on_notif && (6000..7000).contains(&self.pressed) && self.hover == self.pressed;
@@ -1696,6 +1717,10 @@ impl State {
                 self.notif_history.insert(0, notice.clone());
                 if self.notif_history.len() > 50 {
                     self.notif_history.pop();
+                }
+                self.notif_anim.card_reveal.insert(0, (0., 0.));
+                if self.notif_anim.card_reveal.len() > 50 {
+                    self.notif_anim.card_reveal.pop();
                 }
                 if should_mark_notif_unread(self.expanded, self.active_tab) {
                     self.notif_unread = true;

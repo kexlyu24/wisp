@@ -414,6 +414,7 @@ pub(crate) struct State {
     pub(crate) backdrop_params_dirty: bool,
     pub(crate) backdrop_at: Option<std::time::Instant>,
     pub(crate) backdrop_active_until: Option<std::time::Instant>,
+    pub(crate) was_motion: bool,
     pub(crate) bubble_r_t: f64,
     pub(crate) bubble_r_v: f64,
     pub(crate) bubble_r_kind: island::BubbleKind,
@@ -486,7 +487,8 @@ impl State {
             )
         });
         let dc = CreateCompatibleDC(null_mut());
-        let stride = (DIB_W * scale).ceil() as usize;
+        // Keep the DIB & backdrop capture stride even so centered offsets align across all DPIs.
+        let stride = ((DIB_W * scale).ceil() as usize + 1) & !1;
         let info = BitmapInfo {
             size: 40,
             width: stride as i32,
@@ -865,6 +867,7 @@ impl State {
             backdrop_params_dirty: false,
             backdrop_at: None,
             backdrop_active_until: None,
+            was_motion: false,
             bubble_r_t: 0.,
             bubble_r_v: 0.,
             bubble_r_kind: island::BubbleKind::None,

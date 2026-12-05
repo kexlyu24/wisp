@@ -154,7 +154,6 @@ extern "system" {
         h: i32,
         flags: u32,
     ) -> i32;
-    pub(crate) fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     pub(crate) fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     pub(crate) fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
     pub(crate) fn BeginPaint(hwnd: Hwnd, paint: *mut Paint) -> Handle;
