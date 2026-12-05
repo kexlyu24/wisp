@@ -2,6 +2,7 @@
 
 mod diagnostics;
 mod island;
+mod liquid_glass;
 mod lyrics;
 mod media;
 mod notify;
@@ -1255,10 +1256,10 @@ struct State {
     bg_custom_pixels: Option<(usize, usize, Vec<u32>)>,
     bg_custom_worker: Option<CustomBgWorker>,
     bg_custom_gen: u64,
-    /// Frosted glass: the blurred, tinted capture `(bw, bh, pixels)` of what is behind the panel
+    /// Frosted glass: the blurred, tinted capture (`BackdropFrame`) of what is behind the panel
     /// (opaque), captured via Windows Magnification API excluding Wisp's own window so frames never
     /// ghost or stall the UI thread.
-    backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
+    backdrop: std::sync::Arc<std::sync::Mutex<Option<BackdropFrame>>>,
     backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backdrop_worker: Option<BackdropWorker>,
@@ -1425,8 +1426,7 @@ impl State {
         } else {
             Some(CustomBgWorker::start(wake.clone()))
         };
-        let backdrop: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>> =
-            Default::default();
+        let backdrop: std::sync::Arc<std::sync::Mutex<Option<BackdropFrame>>> = Default::default();
         let backdrop_busy: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
         let backdrop_ready: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
         let backdrop_worker = if smoke {
@@ -5240,7 +5240,7 @@ impl State {
         let style = self.settings.bg_style;
         let wanted = !hwnd.is_null()
             && self.fullscreen_mode == FullscreenMode::None
-            && self.progress > 0.001
+            && bg_theme_reveal(style, self.progress, self.notice_t) > 0.001
             && needs_backdrop_capture(
                 self.smoke,
                 style,
@@ -5300,11 +5300,13 @@ impl State {
             .as_ref()
             .and_then(|r| r.tint())
             .unwrap_or(rgb(210, 210, 215));
+        let is_liquid_glass = style == settings::BG_STYLE_LIQUID_GLASS;
         let (color, blur) = (
             style_rgb(style, tint),
             settings::effective_bg_blur(style, self.settings.bg_blur),
         );
-        let alpha = self.settings.bg_opacity.clamp(50, 100) * 255 / 100;
+        let opacity = self.settings.bg_opacity.clamp(50, 100);
+        let alpha = opacity * 255 / 100;
         if worker
             .tx
             .send(BackdropJob {
@@ -5316,6 +5318,8 @@ impl State {
                 blur,
                 color,
                 alpha,
+                opacity,
+                liquid_glass: is_liquid_glass,
                 capture_screen,
                 force_output,
                 wake_on_ready,
@@ -6571,6 +6575,7 @@ fn style_rgb(style: u32, tint: u32) -> (u32, u32, u32) {
         }
         0 => (14, 15, 18),
         2 => (26, 27, 30),
+        settings::BG_STYLE_LIQUID_GLASS => (19, 20, 24),
         _ => (0, 0, 0),
     }
 }
@@ -6962,11 +6967,22 @@ impl Drop for MagnifierGrabber {
     }
 }
 
-/// True when settings request software frosted-glass screen capture (`Frost`/`Aura`/`Slate` with
-/// opacity < 100%). Those styles always keep blur enabled (`>= 1 px` via `effective_bg_blur`).
+/// Visual theme reveal (`0.0..=1.0`): fades in as the panel opens (`progress`) and—for
+/// Liquid Glass—also while a notification toast is popped open (`notice_t`), while keeping the
+/// idle collapsed notch pure black.
+fn bg_theme_reveal(bg_style: u32, progress: f64, notice_t: f64) -> f64 {
+    let p = progress.clamp(0., 1.);
+    if bg_style == settings::BG_STYLE_LIQUID_GLASS {
+        p.max(notice_t.clamp(0., 1.))
+    } else {
+        p
+    }
+}
+
+/// Desktop glass styles below full opacity use the real backdrop when capture is available.
 fn needs_backdrop_capture(smoke: bool, bg_style: u32, bg_opacity: u32, bg_blur: u32) -> bool {
     !smoke
-        && bg_style <= 2
+        && settings::is_desktop_glass_style(bg_style)
         && bg_opacity < 100
         && settings::effective_bg_blur(bg_style, bg_blur) > 0
 }
@@ -7042,6 +7058,33 @@ fn backdrop_capture_origin_changed(last_y0: i32, y0: i32) -> bool {
     last_y0 != y0
 }
 
+struct BackdropFrame {
+    w: usize,
+    h: usize,
+    glass: Vec<u32>,
+    /// Pre-softened, rim-tone-mapped full-res capture for Liquid Glass optical edge refraction.
+    /// `None` for Frost/Aura/Slate so other themes pay zero extra memory or CPU cost.
+    rim_raw: Option<Vec<u32>>,
+}
+
+type FrostKey = (usize, usize, u32, (u32, u32, u32), u32, bool, u32);
+
+/// Clears stale cached capture and published backdrop after a failed screen capture attempt.
+/// Returns `true` if a previously published frame was dropped and the UI should repaint the fallback.
+fn clear_stale_backdrop(
+    last_shot: &mut Vec<u32>,
+    last_dims: &mut (usize, usize),
+    last_y0: &mut i32,
+    last_frost_key: &mut Option<FrostKey>,
+    out: &std::sync::Mutex<Option<BackdropFrame>>,
+) -> bool {
+    last_shot.clear();
+    *last_dims = (0, 0);
+    *last_y0 = i32::MIN;
+    *last_frost_key = None;
+    out.lock().ok().is_some_and(|mut b| b.take().is_some())
+}
+
 struct BackdropJob {
     exclude_hwnd: usize,
     x0: i32,
@@ -7051,6 +7094,8 @@ struct BackdropJob {
     blur: u32,
     color: (u32, u32, u32),
     alpha: u32,
+    opacity: u32,
+    liquid_glass: bool,
     capture_screen: bool,
     force_output: bool,
     wake_on_ready: bool,
@@ -7060,7 +7105,7 @@ struct BackdropWorker {
 }
 impl BackdropWorker {
     fn start(
-        out: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, Vec<u32>)>>>,
+        out: std::sync::Arc<std::sync::Mutex<Option<BackdropFrame>>>,
         busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
         ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
         wake: std::sync::Arc<WakeEvent>,
@@ -7073,8 +7118,10 @@ impl BackdropWorker {
                 let mut last_shot: Vec<u32> = Vec::new();
                 let mut last_dims: (usize, usize) = (0, 0);
                 let mut last_y0: i32 = i32::MIN;
-                let mut last_frost_key: Option<(usize, usize, u32, (u32, u32, u32), u32)> = None;
+                let mut last_frost_key: Option<FrostKey> = None;
                 let mut scratch_glass: Vec<u32> = Vec::new();
+                let mut scratch_rim_tmp: Vec<u32> = Vec::new();
+                let mut scratch_rim_raw: Vec<u32> = Vec::new();
                 let mut scratch_small: Vec<[f32; 3]> = Vec::new();
                 let mut scratch_line: Vec<[f32; 3]> = Vec::new();
                 let mut scratch_x_lut: Vec<(usize, usize, f32)> = Vec::new();
@@ -7103,56 +7150,127 @@ impl BackdropWorker {
                             right: job.x0 + job.w as i32,
                             bottom: job.y0 + job.h as i32,
                         };
-                        if let Some(shot) = grabber.grab(area, job.exclude_hwnd as Hwnd) {
-                            if shot.len() == job.w * job.h {
-                                if origin_changed || last_dims != dims || last_shot.as_slice() != shot
-                                {
-                                    last_shot.clear();
-                                    last_shot.extend_from_slice(shot);
-                                    last_dims = dims;
-                                    last_y0 = job.y0;
-                                    shot_changed = true;
-                                }
+                        if let Some(shot) = grabber
+                            .grab(area, job.exclude_hwnd as Hwnd)
+                            .filter(|s| s.len() == job.w * job.h)
+                        {
+                            if origin_changed || last_dims != dims || last_shot.as_slice() != shot {
+                                last_shot.clear();
+                                last_shot.extend_from_slice(shot);
+                                last_dims = dims;
+                                last_y0 = job.y0;
+                                shot_changed = true;
                             }
-                        } else if !grabber.failed && !logged_no_frame {
-                            logged_no_frame = true;
-                            diagnostics::info(
-                                "backdrop",
-                                "Magnifier capture returned no frame; using native translucent backdrop",
-                            );
+                        } else {
+                            if !grabber.failed && !logged_no_frame {
+                                logged_no_frame = true;
+                                diagnostics::info(
+                                    "backdrop",
+                                    "Magnifier capture returned no frame; using native translucent backdrop",
+                                );
+                            }
+                            if clear_stale_backdrop(
+                                &mut last_shot,
+                                &mut last_dims,
+                                &mut last_y0,
+                                &mut last_frost_key,
+                                &out,
+                            ) {
+                                ready.store(true, std::sync::atomic::Ordering::Release);
+                                wake.signal();
+                            }
                         }
                     }
-                    let frost_key = (job.w, job.h, job.blur, job.color, job.alpha);
+                    let frost_key = (
+                        job.w,
+                        job.h,
+                        job.blur,
+                        job.color,
+                        job.alpha,
+                        job.liquid_glass,
+                        job.opacity,
+                    );
                     if last_dims == dims
                         && last_shot.len() == job.w * job.h
                         && (force_output || shot_changed || last_frost_key != Some(frost_key))
                     {
-                        frost_into(
-                            &last_shot,
-                            job.w,
-                            job.h,
-                            job.blur,
-                            job.color,
-                            job.alpha,
-                            &mut scratch_glass,
-                            &mut scratch_small,
-                            &mut scratch_line,
-                            &mut scratch_x_lut,
-                        );
+                        if job.liquid_glass {
+                            frost_liquid_glass_into(
+                                &last_shot,
+                                job.w,
+                                job.h,
+                                job.blur,
+                                job.opacity,
+                                &mut scratch_glass,
+                                &mut scratch_small,
+                                &mut scratch_line,
+                                &mut scratch_x_lut,
+                            );
+                            liquid_glass::prepare_rim_backdrop_into(
+                                &last_shot,
+                                job.w,
+                                job.h,
+                                job.opacity,
+                                &mut scratch_rim_tmp,
+                                &mut scratch_rim_raw,
+                            );
+                        } else {
+                            frost_into(
+                                &last_shot,
+                                job.w,
+                                job.h,
+                                job.blur,
+                                job.color,
+                                job.alpha,
+                                &mut scratch_glass,
+                                &mut scratch_small,
+                                &mut scratch_line,
+                                &mut scratch_x_lut,
+                            );
+                        }
                         last_frost_key = Some(frost_key);
                         let mut changed = false;
                         if let Ok(mut b) = out.lock() {
                             match b.as_mut() {
-                                Some((bw, bh, prev)) => {
-                                    if *bw != job.w || *bh != job.h || *prev != scratch_glass {
-                                        *bw = job.w;
-                                        *bh = job.h;
-                                        std::mem::swap(prev, &mut scratch_glass);
+                                Some(prev) => {
+                                    let rim_changed = if job.liquid_glass {
+                                        prev.rim_raw.as_deref() != Some(scratch_rim_raw.as_slice())
+                                    } else {
+                                        prev.rim_raw.is_some()
+                                    };
+                                    if prev.w != job.w
+                                        || prev.h != job.h
+                                        || prev.glass != scratch_glass
+                                        || rim_changed
+                                    {
+                                        prev.w = job.w;
+                                        prev.h = job.h;
+                                        std::mem::swap(&mut prev.glass, &mut scratch_glass);
+                                        if job.liquid_glass {
+                                            match prev.rim_raw.as_mut() {
+                                                Some(prev_rim) => {
+                                                    std::mem::swap(prev_rim, &mut scratch_rim_raw);
+                                                }
+                                                None => {
+                                                    prev.rim_raw =
+                                                        Some(std::mem::take(&mut scratch_rim_raw));
+                                                }
+                                            }
+                                        } else {
+                                            prev.rim_raw = None;
+                                        }
                                         changed = true;
                                     }
                                 }
                                 None => {
-                                    *b = Some((job.w, job.h, std::mem::take(&mut scratch_glass)));
+                                    *b = Some(BackdropFrame {
+                                        w: job.w,
+                                        h: job.h,
+                                        glass: std::mem::take(&mut scratch_glass),
+                                        rim_raw: job
+                                            .liquid_glass
+                                            .then(|| std::mem::take(&mut scratch_rim_raw)),
+                                    });
                                     changed = true;
                                 }
                             }
@@ -7169,6 +7287,96 @@ impl BackdropWorker {
             })
             .ok();
         Self { tx }
+    }
+}
+/// Liquid Glass crystal interior body from a screen capture `src` (w×h): blurs at half resolution
+/// (much clearer than Frost/Slate's quarter-res cloud blur so shapes & colors remain alive through
+/// the glass) and applies unified vibrancy + luminance-adaptive dark glass scrim. Reuses
+/// caller-owned scratch buffers with zero steady-state heap allocations.
+#[allow(clippy::too_many_arguments)]
+fn frost_liquid_glass_into(
+    src: &[u32],
+    w: usize,
+    h: usize,
+    blur: u32,
+    opacity: u32,
+    out: &mut Vec<u32>,
+    small: &mut Vec<[f32; 3]>,
+    line: &mut Vec<[f32; 3]>,
+    x_lut: &mut Vec<(usize, usize, f32)>,
+) {
+    let n = w * h;
+    if opacity >= 100 {
+        out.clear();
+        out.resize(n, 0xff10_1217);
+        return;
+    }
+    let radius = liquid_glass::liquid_glass_half_blur_radius(blur);
+    if radius == 0 || w < 4 || h < 4 {
+        out.clear();
+        out.reserve(src.len());
+        out.extend(src.iter().map(|&p| {
+            let [r, g, b] = liquid_glass::tone_map_body(
+                [
+                    ((p >> 16) & 255) as f32,
+                    ((p >> 8) & 255) as f32,
+                    (p & 255) as f32,
+                ],
+                opacity,
+            );
+            0xff00_0000
+                | (((r + 0.5) as u32).min(255) << 16)
+                | (((g + 0.5) as u32).min(255) << 8)
+                | ((b + 0.5) as u32).min(255)
+        }));
+        return;
+    }
+    let (sw, sh) = (w / 2, h / 2);
+    small.resize(sw * sh, [0f32; 3]);
+    for y in 0..sh {
+        let row0 = &src[y * 2 * w..y * 2 * w + w];
+        let row1 = &src[(y * 2 + 1) * w..(y * 2 + 1) * w + w];
+        let dst = &mut small[y * sw..y * sw + sw];
+        for x in 0..sw {
+            let sx = x * 2;
+            let (a, b, c, d) = (row0[sx], row0[sx + 1], row1[sx], row1[sx + 1]);
+            let r = ((a >> 16) & 255) + ((b >> 16) & 255) + ((c >> 16) & 255) + ((d >> 16) & 255);
+            let g = ((a >> 8) & 255) + ((b >> 8) & 255) + ((c >> 8) & 255) + ((d >> 8) & 255);
+            let bl = (a & 255) + (b & 255) + (c & 255) + (d & 255);
+            dst[x] = [r as f32 * 0.25, g as f32 * 0.25, bl as f32 * 0.25];
+        }
+    }
+    let passes = if blur <= 5 { 1 } else { 2 };
+    line.resize(sw.max(sh), [0f32; 3]);
+    for _ in 0..passes {
+        box_blur(small, sw, sh, radius, line);
+    }
+    for px in small.iter_mut() {
+        *px = liquid_glass::tone_map_body(*px, opacity);
+    }
+    let axis = |v: usize, n: usize| {
+        let f = ((v as f32 + 0.5) * 0.5 - 0.5).clamp(0., (n - 1) as f32);
+        let i = f as usize;
+        (i, (i + 1).min(n - 1), f - i as f32)
+    };
+    x_lut.clear();
+    x_lut.extend((0..w).map(|x| axis(x, sw)));
+    out.resize(n, 0);
+    for y in 0..h {
+        let (y0, y1, ty) = axis(y, sh);
+        let row0 = &small[y0 * sw..y0 * sw + sw];
+        let row1 = &small[y1 * sw..y1 * sw + sw];
+        let dst_row = &mut out[y * w..y * w + w];
+        for (dst, &(x0, x1, tx)) in dst_row.iter_mut().zip(x_lut.iter()) {
+            let (a, b, c, d) = (row0[x0], row0[x1], row1[x0], row1[x1]);
+            let r_top = a[0] + (b[0] - a[0]) * tx;
+            let g_top = a[1] + (b[1] - a[1]) * tx;
+            let b_top = a[2] + (b[2] - a[2]) * tx;
+            let r = ((r_top + (c[0] + (d[0] - c[0]) * tx - r_top) * ty).max(0.) as u32).min(255);
+            let g = ((g_top + (c[1] + (d[1] - c[1]) * tx - g_top) * ty).max(0.) as u32).min(255);
+            let bl = ((b_top + (c[2] + (d[2] - c[2]) * tx - b_top) * ty).max(0.) as u32).min(255);
+            *dst = 0xff00_0000 | (r << 16) | (g << 8) | bl;
+        }
     }
 }
 /// Frosted glass from a screen capture `src` (w×h) written into caller-owned scratch buffers:
@@ -8155,6 +8363,73 @@ unsafe fn pill_alpha_opt(
     extra_dx: f64,
 ) {
     round_alpha_opt(s, x, y, w, h, w.min(h) / 2., color, opacity, extra_dx);
+}
+/// Translucent frosted capsule in Liquid Glass mode (with optional subtle specular hairline for
+/// segmented pills), falling back to standard solid `pill_opt` on all other appearance styles.
+#[allow(clippy::too_many_arguments)]
+unsafe fn glass_pill_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    fallback_color: u32,
+    glass_alpha: f64,
+    rim_alpha: f64,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+        pill_alpha_opt(s, x, y, w, h, WHITE, glass_alpha * opacity, extra_dx);
+        if rim_alpha > 0.001 && w > 2. && h > 2. {
+            let r = (w.min(h) / 2. - 0.5).max(0.);
+            stroke_round_alpha_opt(
+                s,
+                x + 0.5,
+                y + 0.5,
+                w - 1.,
+                h - 1.,
+                r,
+                1.,
+                WHITE,
+                rim_alpha * opacity,
+                extra_dx,
+            );
+        }
+    } else {
+        pill_opt(s, x, y, w, h, fallback_color, opacity, extra_dx);
+    }
+}
+/// Borderless translucent surface in Liquid Glass mode so inputs, tracks, and cards blend
+/// naturally into the glass backdrop; falls back to standard `round_opt` on all other styles.
+#[allow(clippy::too_many_arguments)]
+unsafe fn glass_surface_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    fallback_color: u32,
+    glass_alpha: f64,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+        round_alpha_opt(
+            s,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            WHITE,
+            glass_alpha * opacity,
+            extra_dx,
+        );
+    } else {
+        round_opt(s, x, y, w, h, radius, fallback_color, opacity, extra_dx);
+    }
 }
 unsafe fn ring_alpha_opt(
     s: &State,
@@ -9328,13 +9603,21 @@ unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
 
     // The field: "Add an event" until clicked, then the title being typed.
     let (fx, fy, fw, fh) = (AGENDA_X, AGENDA_FIELD_Y, AGENDA_W, AGENDA_FIELD_H);
-    let bg = blend_color(
-        rgb(28, 28, 30),
-        rgb(38, 38, 42),
-        s.cal_anim.input_hover.clamp(0., 1.),
-    );
+    let cal_hover = s.cal_anim.input_hover.clamp(0., 1.);
+    let bg = blend_color(rgb(28, 28, 30), rgb(38, 38, 42), cal_hover);
     let inner_bg = blend_color(bg, rgb(30, 30, 32), c);
-    round_opt(s, fx, fy, fw, fh, 10., inner_bg, o, dx);
+    glass_surface_opt(
+        s,
+        fx,
+        fy,
+        fw,
+        fh,
+        10.,
+        inner_bg,
+        0.08 + 0.04 * cal_hover + 0.02 * c,
+        o,
+        dx,
+    );
     if c > 0.001 {
         // The focus ring fades in as the composer opens.
         stroke_round_alpha_opt(
@@ -10337,13 +10620,21 @@ unsafe fn input_text(
 unsafe fn todo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let (fx, fy, fw, fh) = (24., 44., TODO_W - 48., 30.);
     let ft = s.todo_anim.focus_t.clamp(0., 1.);
-    let bg = blend_color(
-        rgb(28, 28, 30),
-        rgb(38, 38, 42),
-        s.todo_anim.input_hover.clamp(0., 1.),
-    );
+    let todo_hover = s.todo_anim.input_hover.clamp(0., 1.);
+    let bg = blend_color(rgb(28, 28, 30), rgb(38, 38, 42), todo_hover);
     let inner_bg = blend_color(bg, rgb(30, 30, 32), ft);
-    round_opt(s, fx, fy, fw, fh, 10., inner_bg, o, dx);
+    glass_surface_opt(
+        s,
+        fx,
+        fy,
+        fw,
+        fh,
+        10.,
+        inner_bg,
+        0.08 + 0.04 * todo_hover + 0.02 * ft,
+        o,
+        dx,
+    );
     if ft > 0.001 {
         stroke_round_alpha_opt(
             s,
@@ -11132,13 +11423,21 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
 
     // Search bar background (smooth hover + blue focus ring fade)
     let qft = s.quick_anim.focus_t.clamp(0., 1.);
-    let search_bg = blend_color(
-        rgb(28, 28, 30),
-        rgb(38, 38, 42),
-        s.quick_anim.search_hover.clamp(0., 1.),
-    );
+    let search_hover = s.quick_anim.search_hover.clamp(0., 1.);
+    let search_bg = blend_color(rgb(28, 28, 30), rgb(38, 38, 42), search_hover);
     let search_inner_bg = blend_color(search_bg, rgb(30, 30, 32), qft);
-    round_opt(s, sx, sy, sw, sh, 10., search_inner_bg, o, dx);
+    glass_surface_opt(
+        s,
+        sx,
+        sy,
+        sw,
+        sh,
+        10.,
+        search_inner_bg,
+        0.08 + 0.04 * search_hover + 0.02 * qft,
+        o,
+        dx,
+    );
     if qft > 0.001 {
         stroke_round_alpha_opt(
             s,
@@ -11243,7 +11542,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     if go > 0.005 {
         let filtered = tasks::filter_quick_items(&s.quick_items, &s.quick_input);
         if filtered.is_empty() {
-            round_opt(
+            glass_surface_opt(
                 s,
                 24.,
                 86. + grid_dy,
@@ -11251,6 +11550,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                 110.,
                 12.,
                 rgb(28, 28, 30),
+                0.075,
                 go,
                 dx,
             );
@@ -11353,7 +11653,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                     if card_o <= 0.001 {
                         continue;
                     }
-                    round_opt(
+                    glass_surface_opt(
                         s,
                         cx,
                         draw_y,
@@ -11361,6 +11661,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                         QUICK_CARD_H,
                         10.,
                         rgb(28, 28, 30),
+                        0.08,
                         card_o,
                         dx,
                     );
@@ -11410,22 +11711,33 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                             dx,
                         );
                     }
-                    let bg = if lifted {
-                        blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift)
+                    if lifted {
+                        let bg = blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift);
+                        round_opt(
+                            s,
+                            cx,
+                            draw_y,
+                            QUICK_CARD_W,
+                            QUICK_CARD_H,
+                            10.,
+                            bg,
+                            card_o,
+                            dx,
+                        );
                     } else {
-                        rgb(28, 28, 30)
-                    };
-                    round_opt(
-                        s,
-                        cx,
-                        draw_y,
-                        QUICK_CARD_W,
-                        QUICK_CARD_H,
-                        10.,
-                        bg,
-                        card_o,
-                        dx,
-                    );
+                        glass_surface_opt(
+                            s,
+                            cx,
+                            draw_y,
+                            QUICK_CARD_W,
+                            QUICK_CARD_H,
+                            10.,
+                            rgb(28, 28, 30),
+                            0.08,
+                            card_o,
+                            dx,
+                        );
+                    }
                 }
 
                 draw_quick_icon(
@@ -11501,7 +11813,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     // Add Shortcut composer (fades in after grid clears while gliding gently upward)
     let fo = o * form_o;
     if fo > 0.005 {
-        round_opt(
+        glass_surface_opt(
             s,
             24.,
             86. + form_dy,
@@ -11509,6 +11821,7 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             150.,
             12.,
             rgb(28, 28, 30),
+            0.075,
             fo,
             dx,
         );
@@ -11530,18 +11843,34 @@ unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         // Field 0: App Name & Field 1: Command / Path (gliding focus ring + smooth field hover)
         let n_sel = s.quick_add_field == 0;
         let c_sel = s.quick_add_field == 1;
-        let n_bg = blend_color(
-            rgb(36, 36, 40),
-            rgb(46, 46, 52),
-            s.quick_anim.form_field_hover[0].clamp(0., 1.),
+        let n_h = s.quick_anim.form_field_hover[0].clamp(0., 1.);
+        let c_h = s.quick_anim.form_field_hover[1].clamp(0., 1.);
+        let n_bg = blend_color(rgb(36, 36, 40), rgb(46, 46, 52), n_h);
+        let c_bg = blend_color(rgb(36, 36, 40), rgb(46, 46, 52), c_h);
+        glass_surface_opt(
+            s,
+            36.,
+            122. + form_dy,
+            QUICK_W - 72.,
+            28.,
+            8.,
+            n_bg,
+            0.09 + 0.04 * n_h,
+            fo,
+            dx,
         );
-        let c_bg = blend_color(
-            rgb(36, 36, 40),
-            rgb(46, 46, 52),
-            s.quick_anim.form_field_hover[1].clamp(0., 1.),
+        glass_surface_opt(
+            s,
+            36.,
+            158. + form_dy,
+            QUICK_W - 72.,
+            28.,
+            8.,
+            c_bg,
+            0.09 + 0.04 * c_h,
+            fo,
+            dx,
         );
-        round_opt(s, 36., 122. + form_dy, QUICK_W - 72., 28., 8., n_bg, fo, dx);
-        round_opt(s, 36., 158. + form_dy, QUICK_W - 72., 28., 8., c_bg, fo, dx);
         let ring_y = 122. + s.quick_anim.form_field_t.clamp(0., 1.) * 36. + form_dy;
         stroke_round_alpha_opt(
             s,
@@ -11698,8 +12027,9 @@ unsafe fn draw_notif_card_bg(
     if card_opacity <= 0.001 {
         return;
     }
-    let card_bg = blend_color(rgb(26, 26, 28), rgb(46, 46, 52), press_t.clamp(0., 1.));
-    round_opt(
+    let press = press_t.clamp(0., 1.);
+    let card_bg = blend_color(rgb(26, 26, 28), rgb(46, 46, 52), press);
+    glass_surface_opt(
         s,
         card_x,
         card_y,
@@ -11707,6 +12037,7 @@ unsafe fn draw_notif_card_bg(
         card_h,
         10.,
         card_bg,
+        0.075 + 0.08 * press,
         card_opacity,
         extra_dx,
     );
@@ -12087,7 +12418,7 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     );
 
     let sw = 224. / 3.;
-    round_opt(s, 192., 46., 224., 28., 8., rgb(28, 28, 30), o, dx);
+    glass_surface_opt(s, 192., 46., 224., 28., 8., rgb(28, 28, 30), 0.075, o, dx);
     for i in 0..3 {
         let h = s.pomo_anim.seg_hover[i].clamp(0., 1.);
         if h > 0.005 {
@@ -12096,7 +12427,18 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         }
     }
     let seg_x = 192. + s.pomo_anim.seg_pos.clamp(0., 2.) * sw;
-    round_opt(s, seg_x + 2., 48., sw - 4., 24., 6., rgb(62, 62, 66), o, dx);
+    glass_surface_opt(
+        s,
+        seg_x + 2.,
+        48.,
+        sw - 4.,
+        24.,
+        6.,
+        rgb(62, 62, 66),
+        0.18,
+        o,
+        dx,
+    );
     for (i, label) in ["Focus", "Short", "Long"].iter().enumerate() {
         let x = 192. + i as f64 * sw;
         let prox = (1. - (s.pomo_anim.seg_pos - i as f64).abs()).clamp(0., 1.);
@@ -12158,17 +12500,31 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
             POMO_STEP_Y + (1. - step_t) * 6.,
             POMO_STEP_W / 2.,
         );
-        round_alpha_opt(
-            s,
-            sx,
-            sy,
-            POMO_STEP_W,
-            POMO_STEP_H,
-            8.,
-            rgb(28, 28, 30),
-            so,
-            dx,
-        );
+        if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+            round_alpha_opt(
+                s,
+                sx,
+                sy,
+                POMO_STEP_W,
+                POMO_STEP_H,
+                8.,
+                WHITE,
+                0.075 * so,
+                dx,
+            );
+        } else {
+            round_alpha_opt(
+                s,
+                sx,
+                sy,
+                POMO_STEP_W,
+                POMO_STEP_H,
+                8.,
+                rgb(28, 28, 30),
+                so,
+                dx,
+            );
+        }
         for (i, enabled) in [can_less, can_more].into_iter().enumerate() {
             let hx = sx + i as f64 * half;
             let sh = s.pomo_anim.step_hover[i].clamp(0., 1.);
@@ -12207,12 +12563,20 @@ unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         );
     }
 
-    let reset_bg = blend_color(
-        rgb(48, 48, 50),
-        rgb(66, 66, 70),
-        s.pomo_anim.reset_hover.clamp(0., 1.),
+    let reset_h = s.pomo_anim.reset_hover.clamp(0., 1.);
+    let reset_bg = blend_color(rgb(48, 48, 50), rgb(66, 66, 70), reset_h);
+    glass_pill_opt(
+        s,
+        192.,
+        136.,
+        104.,
+        36.,
+        reset_bg,
+        0.11 + 0.06 * reset_h,
+        0.16,
+        o,
+        dx,
     );
-    pill_opt(s, 192., 136., 104., 36., reset_bg, o, dx);
     text_opt(
         dc,
         s,
@@ -12289,6 +12653,21 @@ unsafe fn shelf_alert_view(dc: Handle, s: &State) {
     pill_opt(s, x, y, bw, bh, BLUE, 1., 0.);
     text_opt(dc, s, 2, "Yes", WHITE, x, y, bw, bh, true, 1., 0.);
 }
+fn classic_notch_row_inset(y: f64, height: f64, shoulder: f64, radius: f64) -> f64 {
+    if y < shoulder {
+        (shoulder * shoulder - (y - shoulder).powi(2))
+            .max(0.)
+            .sqrt()
+    } else if y > height - radius {
+        shoulder + radius
+            - (radius * radius - (y - (height - radius)).powi(2))
+                .max(0.)
+                .sqrt()
+    } else {
+        shoulder
+    }
+}
+
 unsafe fn paint(hwnd: Hwnd, s: &State) {
     let mut ps: Paint = std::mem::zeroed();
     BeginPaint(hwnd, &mut ps);
@@ -12302,8 +12681,10 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         .unwrap_or(rgb(210, 210, 215));
     let bg_style = s.settings.bg_style;
     let (bg_r, bg_g, bg_b) = style_rgb(bg_style, tint);
-    // The closed notch stays black like the hardware notch; the theme fades in as it opens.
-    let k = (s.progress.clamp(0., 1.) * 256.) as u32;
+    // The closed notch stays black like the hardware notch; the theme fades in as it opens
+    // (and while a notification toast pops open in Liquid Glass mode).
+    let bg_reveal = bg_theme_reveal(bg_style, s.progress, s.notice_t);
+    let k = (bg_reveal * 256.) as u32;
     let dim = |c: u32| -> u32 {
         if k >= 256 {
             return c;
@@ -12313,6 +12694,42 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     };
     let solid = dim(0xff00_0000 | (bg_r << 16) | (bg_g << 8) | bg_b);
     let (width, height) = (r.right as usize, r.bottom as usize);
+    let p = s.progress;
+    let geom = s.island_geometry();
+    let island_blend = s.island_t.clamp(0., 1.);
+    let top_y_px = s.px(s.top_y_now());
+    let island_active = s.is_island() || island_blend > 0.001;
+    let island_shape = island::use_island_silhouette(island_active, top_y_px);
+    let apply_glass_rim = |backdrop: Option<liquid_glass::GlassBackdrop<'_>>| {
+        if bg_style != settings::BG_STYLE_LIQUID_GLASS || k == 0 {
+            return;
+        }
+        let w = width.min(s.stride);
+        let h = height.min((DIB_H * s.scale).ceil() as usize);
+        let pixels = std::slice::from_raw_parts_mut(s.pixels, h * s.stride);
+        let hf = h as f64;
+        let shape = if island_shape {
+            let x0 = geom.main_x * s.scale;
+            let x1 = (geom.main_x + geom.main_w) * s.scale;
+            let (top, bottom) =
+                island::island_corner_radii(s.panel_h_now(), p, s.notice_t, s.island_t, s.scale);
+            let max_radius = ((x1 - x0) * 0.5).min(hf * 0.5);
+            liquid_glass::RimShape::Island {
+                x0,
+                x1,
+                top_r: top.min(max_radius),
+                bot_r: bottom.min(max_radius),
+            }
+        } else {
+            let shoulder = 6. * s.scale;
+            let radius = ((10. + 16. * p) * s.scale).min(hf * 0.5);
+            liquid_glass::RimShape::ClassicNotch {
+                shoulder,
+                bot_r: radius,
+            }
+        };
+        liquid_glass::apply_glass(pixels, s.stride, w, h, s.scale, bg_reveal, shape, backdrop);
+    };
     let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
         // Both are captured for the centred DIB width; the window is centred too.
         let ox = (bw - width) / 2;
@@ -12333,28 +12750,36 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 copied_bg = true;
             }
         }
-    } else if bg_style <= 2
-        && s.settings.bg_opacity < 100
-        && settings::effective_bg_blur(bg_style, s.settings.bg_blur) > 0
-    {
+    } else if needs_backdrop_capture(s.smoke, bg_style, s.settings.bg_opacity, s.settings.bg_blur) {
         if let Ok(guard) = s.backdrop.lock() {
-            if let Some((bw, bh, src)) = guard.as_ref() {
-                if *bw >= width && *bh > 0 {
-                    copy_bg_rows(*bw, *bh, src);
+            if let Some(frame) = guard.as_ref() {
+                if frame.w >= width && frame.h > 0 {
+                    copy_bg_rows(frame.w, frame.h, &frame.glass);
+                    let glass_bg =
+                        frame
+                            .rim_raw
+                            .as_deref()
+                            .map(|raw| liquid_glass::GlassBackdrop {
+                                width: frame.w,
+                                height: frame.h,
+                                raw,
+                            });
+                    apply_glass_rim(glass_bg);
                     copied_bg = true;
                 }
             }
         }
     }
     if !copied_bg {
-        let fill_px = if bg_style <= 2 && s.settings.bg_opacity < 100 {
-            translucent_bg_pixel((bg_r, bg_g, bg_b), s.settings.bg_opacity, s.progress)
+        let fill_px = if settings::is_desktop_glass_style(bg_style) && s.settings.bg_opacity < 100 {
+            translucent_bg_pixel((bg_r, bg_g, bg_b), s.settings.bg_opacity, bg_reveal)
         } else {
             solid
         };
         for y in 0..height {
             std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width).fill(fill_px);
         }
+        apply_glass_rim(None);
     }
     SetBkMode(dc, 1);
     let rv = s.reveal();
@@ -12378,17 +12803,20 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
                 0.,
             );
         }
-        pill_opt(
+        let active_pressed = s.pressed == 100 + s.active_tab as i32;
+        glass_pill_opt(
             s,
             fx + (tx - fx) * t,
             10.,
             fw + (tw - fw) * t,
             24.,
-            if s.pressed == 100 + s.active_tab as i32 {
+            if active_pressed {
                 rgb(54, 54, 58)
             } else {
                 rgb(40, 40, 43)
             },
+            if active_pressed { 0.22 } else { 0.14 },
+            0.20,
             rv,
             0.,
         );
@@ -12457,7 +12885,18 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         if total_count > 0 {
             let bw = s.shelf_tab_w() - 36.;
             let bx = s.tab_x(TAB_SHELF).0 + 28.;
-            pill_opt(s, bx, 15. - shelf_lift, bw, 14., rgb(66, 66, 70), rv, 0.);
+            glass_pill_opt(
+                s,
+                bx,
+                15. - shelf_lift,
+                bw,
+                14.,
+                rgb(66, 66, 70),
+                0.18,
+                0.0,
+                rv,
+                0.,
+            );
             text_opt(
                 dc,
                 s,
@@ -12511,7 +12950,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
         let gear_open = s.settings_win.is_open();
         let gear_h = hover_t(HEADER_HOVER_GEAR);
         if gear_open {
-            pill_opt(s, gx, 10., gw, 24., rgb(40, 40, 43), rv, 0.);
+            glass_pill_opt(s, gx, 10., gw, 24., rgb(40, 40, 43), 0.14, 0.20, rv, 0.);
         }
         icon_opt(
             s,
@@ -12571,13 +13010,9 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             }
         }
     }
-    let p = s.progress;
     let play_t = s.play_progress;
-    let geom = s.island_geometry();
     let main_x = geom.main_x;
     let main_w = geom.main_w;
-    let island_blend = s.island_t.clamp(0., 1.);
-    let island_active = s.is_island() || island_blend > 0.001;
     let center_timer_t = s.center_timer_t();
     let (music_o, music_dx) = s.page_mix(TAB_MUSIC);
     let island_pomo_hide = 1.0 - center_timer_t * island_blend;
@@ -12744,10 +13179,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
     if let Some(ren) = s.renderer.as_ref() {
         ren.flush();
     }
-    let width = r.right as usize;
-    let height = r.bottom as usize;
-    let top_y_px = s.px(s.top_y_now());
-    if island::use_island_silhouette(island_active, top_y_px) {
+    if island_shape {
         let max_h = (DIB_H * s.scale).ceil() as usize;
         let h = height.min(max_h);
         let w = width.min(s.stride);
@@ -12763,18 +13195,7 @@ unsafe fn paint(hwnd: Hwnd, s: &State) {
             // Integrate coverage vertically only at the silhouette; no full-surface supersampling.
             let insets: [f64; 8] = std::array::from_fn(|sample| {
                 let fy = y as f64 + (sample as f64 + 0.5) / 8.;
-                if fy < shoulder {
-                    (shoulder * shoulder - (fy - shoulder).powi(2))
-                        .max(0.)
-                        .sqrt()
-                } else if fy > height as f64 - radius {
-                    shoulder + radius
-                        - (radius * radius - (fy - (height as f64 - radius)).powi(2))
-                            .max(0.)
-                            .sqrt()
-                } else {
-                    shoulder
-                }
+                classic_notch_row_inset(fy, height as f64, shoulder, radius)
             });
             let row = std::slice::from_raw_parts_mut(s.pixels.add(y * s.stride), width);
             // Only the silhouette band at each end of the row needs coverage; the interior is already opaque
@@ -12844,7 +13265,17 @@ unsafe fn notice_view(dc: Handle, s: &State, main_x: f64, main_w: f64) {
     };
     let r = s.renderer.as_ref().unwrap();
     if !r.icon(icon_x, icon_y, NOTICE_ICON, radius, o) {
-        if o >= 0.999 {
+        if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+            r.round_alpha(
+                icon_x,
+                icon_y,
+                NOTICE_ICON,
+                NOTICE_ICON,
+                10.,
+                WHITE,
+                0.14 * o,
+            );
+        } else if o >= 0.999 {
             r.round(
                 icon_x,
                 icon_y,
@@ -13625,9 +14056,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                     .backdrop_ready
                     .swap(false, std::sync::atomic::Ordering::AcqRel);
                 if backdrop_changed {
-                    s.backdrop_has_frame = true;
-                    s.backdrop_active_until =
-                        Some(now + std::time::Duration::from_millis(BACKDROP_ACTIVE_HOLD_MS));
+                    let has_frame = s.backdrop.lock().ok().is_some_and(|b| b.is_some());
+                    s.backdrop_has_frame = has_frame;
+                    s.backdrop_active_until = has_frame
+                        .then_some(now + std::time::Duration::from_millis(BACKDROP_ACTIVE_HOLD_MS));
                 }
                 let prev_p = s.progress;
                 let prev_w = s.panel_w;
@@ -13704,7 +14136,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) ->
                         || s.quick_settling.is_some()
                 };
                 let backdrop_active = !exclusive_hidden
-                    && s.progress > 0.001
+                    && bg_theme_reveal(s.settings.bg_style, s.progress, s.notice_t) > 0.001
                     && s.backdrop_active_until.is_some_and(|t| now < t);
                 s.update_backdrop(hwnd, resized, motion, backdrop_active);
                 let backdrop_ambient = backdrop_active && s.backdrop_active_until.is_some();
@@ -19375,6 +19807,29 @@ mod tests {
         assert!(!needs_backdrop_capture(false, 3, 80, 16));
         assert!(!needs_backdrop_capture(false, 4, 80, 16));
         assert!(!needs_backdrop_capture(true, 0, 80, 16));
+        assert!(needs_backdrop_capture(false, 5, 80, 0));
+        assert!(!needs_backdrop_capture(false, 5, 100, 16));
+        assert!(!needs_backdrop_capture(true, 5, 80, 16));
+        assert_eq!(translucent_bg_pixel(style_rgb(5, 0), 80, 0.0), 0xff00_0000);
+        // Idle collapsed stays black; notification toast reveals Liquid Glass only.
+        assert_eq!(
+            bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 0.0),
+            0.0
+        );
+        assert_eq!(
+            bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.0, 1.0),
+            1.0
+        );
+        assert_eq!(
+            bg_theme_reveal(settings::BG_STYLE_LIQUID_GLASS, 0.4, 0.8),
+            0.8
+        );
+        assert_eq!(bg_theme_reveal(0, 0.0, 1.0), 0.0);
+        assert_eq!(bg_theme_reveal(3, 0.6, 1.0), 0.6);
+        assert_ne!(
+            translucent_bg_pixel(style_rgb(5, 0), 80, 1.0) & 0x00ff_ffff,
+            0
+        );
 
         // Closed notch (progress = 0) stays opaque pure black; expanded notch is premultiplied.
         assert_eq!(translucent_bg_pixel((14, 15, 18), 80, 0.0), 0xff00_0000);
@@ -19503,6 +19958,38 @@ mod tests {
         assert_eq!(out, expected);
         assert_eq!(out.as_ptr(), ptr_before);
         assert_eq!(out.capacity(), cap_before);
+
+        // Failed screen capture clears stale backdrop samples so paint() falls back cleanly.
+        let mut stale_shot = vec![0xff20_3040u32; 16];
+        let mut stale_dims = (4, 4);
+        let mut stale_y0 = 10;
+        let mut stale_key = Some((4, 4, 16, (19, 20, 24), 178, true, 70));
+        let published = std::sync::Mutex::new(Some(BackdropFrame {
+            w: 4,
+            h: 4,
+            glass: vec![0xff11_1215; 16],
+            rim_raw: Some(vec![0xff22_2429; 16]),
+        }));
+        assert!(clear_stale_backdrop(
+            &mut stale_shot,
+            &mut stale_dims,
+            &mut stale_y0,
+            &mut stale_key,
+            &published,
+        ));
+        assert!(stale_shot.is_empty());
+        assert_eq!(stale_dims, (0, 0));
+        assert_eq!(stale_y0, i32::MIN);
+        assert!(stale_key.is_none());
+        assert!(published.lock().unwrap().is_none());
+        // Calling again when already empty returns false (no redundant wake/repaint).
+        assert!(!clear_stale_backdrop(
+            &mut stale_shot,
+            &mut stale_dims,
+            &mut stale_y0,
+            &mut stale_key,
+            &published,
+        ));
     }
 
     #[test]

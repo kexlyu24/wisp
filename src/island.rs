@@ -763,6 +763,8 @@ mod tests {
         let b_cx = (100.0 + BUBBLE_GAP + BUBBLE_SIZE * 0.5) as usize;
         let b_left = (100.0 + BUBBLE_GAP) as usize;
         let mut pixels = vec![0xff00_0000u32; w * h];
+        pixels[cy * w + gap_x] =
+            crate::liquid_glass::shade_rim_pixel(0xff22_2222, None, 0.5, 1., 0., 1., 1., 1., 0.02);
         apply_island_silhouette(
             &mut pixels,
             w,

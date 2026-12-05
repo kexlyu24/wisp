@@ -23,11 +23,11 @@ pub struct Settings {
     pub minimal_when_covering: bool,
     /// Pomodoro lengths in minutes: focus, short break, long break.
     pub pomo_minutes: [u32; 3],
-    /// Background style: 0 = Frost (blurred translucent), 1 = Aura (ambient tint), 2 = Slate (charcoal), 3 = OLED (solid black), 4 = Image (custom image).
+    /// Background style: Frost (0), Aura (1), Slate (2), OLED (3), Image (4), Liquid Glass (5).
     pub bg_style: u32,
-    /// Background opacity percentage: 50..=100 (default 80).
+    /// Background opacity percentage: 50..=100 (default 100).
     pub bg_opacity: u32,
-    /// Background blur level: 1..=30 px for Frost/Aura/Slate (always on), 0..=30 px for Image (default 16).
+    /// Background blur level: 1..=30 px for desktop glass styles, 0..=30 px for Image (default 16).
     pub bg_blur: u32,
     /// Background image framing position: 0 = Center, 1 = Top, 2 = Bottom.
     pub bg_pos: u32,
@@ -63,18 +63,17 @@ const KEYS: [&str; 6] = [
     "minimal_when_covering",
 ];
 
-/// Minimum blur radius (in pixels) allowed for a background style.
-/// Frost (0), Aura (1), and Slate (2) always keep blur enabled (at least 1 px);
-/// Image (4) still permits 0 px ("None") for sharp custom images.
-pub(crate) fn min_blur_for_style(bg_style: u32) -> u32 {
-    if bg_style <= 2 {
-        1
-    } else {
-        0
-    }
+pub(crate) const BG_STYLE_LIQUID_GLASS: u32 = 5;
+
+pub(crate) fn is_desktop_glass_style(bg_style: u32) -> bool {
+    matches!(bg_style, 0..=2 | BG_STYLE_LIQUID_GLASS)
 }
 
-/// Clamps `bg_blur` into the valid range for `bg_style` (`1..=30` for Frost/Aura/Slate, `0..=30` otherwise).
+pub(crate) fn min_blur_for_style(bg_style: u32) -> u32 {
+    u32::from(is_desktop_glass_style(bg_style))
+}
+
+/// Desktop glass styles keep blur enabled; custom images may stay sharp.
 pub(crate) fn effective_bg_blur(bg_style: u32, bg_blur: u32) -> u32 {
     bg_blur.clamp(min_blur_for_style(bg_style), 30)
 }
@@ -112,7 +111,7 @@ impl Settings {
             }
             if key.trim() == "bg_style" {
                 if let Ok(v) = value.trim().parse::<u32>() {
-                    if v <= 4 {
+                    if v <= BG_STYLE_LIQUID_GLASS {
                         settings.bg_style = v;
                     }
                 }
@@ -343,6 +342,18 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn liquid_glass_style_round_trips_without_renumbering() {
+        assert_eq!(Settings::default().bg_style, 3);
+        for id in 0..=5 {
+            let parsed = Settings::parse(&format!("bg_style={id}\nbg_blur=0\n"));
+            assert_eq!(parsed.bg_style, id);
+            assert_eq!(Settings::parse(&parsed.format()).bg_style, id);
+        }
+        assert_eq!(Settings::parse("bg_style=6\n").bg_style, 3);
+        assert_eq!(Settings::parse("bg_style=5\nbg_blur=0\n").bg_blur, 1);
     }
 
     #[test]
