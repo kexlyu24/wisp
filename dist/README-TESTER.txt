@@ -1,4 +1,4 @@
-WISP 0.3.0 FOR WINDOWS
+WISP 0.3.1 FOR WINDOWS
 ======================
 
 Wisp is a Dynamic Island-style notch for Windows 10/11. It sits at the top
@@ -57,11 +57,13 @@ Want the exact original look? SF Pro is a free download from Apple:
   - Text fields (To-do, Calendar, Quick Access) support selecting with the
     mouse or Shift+arrows, Home/End and Ctrl+A/C/X/V.
   - Notifications from any app pop up in the notch.
-  - When the notch would hide something (say, browser tabs that reach
-    it), it shrinks to a thin sliver so it stays visible. An empty title
-    bar behind the notch doesn't count. Move the mouse to
-    the top edge to open it. Turn this off in Settings > "Shrink over
-    content".
+  - Minimal mode & Auto minimal mode: in Settings > Notch you can toggle
+    "Auto minimal mode" (automatically shrinks to a thin sliver when
+    covering browser tabs or content; an empty title bar doesn't count)
+    and manual "Minimal mode" (always-sliver). Press Ctrl+Alt+M from any
+    app to toggle manual Minimal mode, or change/clear the shortcut in
+    Settings > General > Shortcuts. Move the mouse to the top edge to open
+    the notch anytime.
   - If two music apps are open, Wisp follows the one Windows shows in
     its media overlay (the one you used last). To pin one, use
     Settings > Music player.

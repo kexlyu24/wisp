@@ -21,10 +21,10 @@ An original, animated "dynamic notch" for Windows 10 and 11, inspired by Apple's
 
 - **Settings popup:** clicking the notch header gear icon or tray **Settings…** opens a standalone 620×420 Apple dark-mode floating popup (`Notch`, `General`, `Appearance`, `Updates`, plus `Quit Wisp`).
 
-- **Minimal mode:** when the closed notch would cover real content, such as browser tabs, it shrinks to a sliver.
+- **Minimal mode:** two independent switches in **Settings → Notch**—manual **Minimal mode** (always-sliver, toggled globally with **`Ctrl+Alt+M`** by default, customizable in **Settings → General → Shortcuts**) and **Auto minimal mode** (shrinks automatically when covering real content such as browser tabs).
 - **Supported players:** Spotify, Spotifast, Apple Music (detection only for volume), the SoundCloud app, and Chrome or Edge (YouTube and so on).
 
-Current version: **0.3.0**. Releases: <https://github.com/kexlyu24/wisp/releases>.
+Current version: **0.3.1**. Releases: <https://github.com/kexlyu24/wisp/releases>.
 
 ## People
 
