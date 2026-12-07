@@ -273,6 +273,8 @@ fn updater_settings_targets_stay_inside_the_updates_page() {
         bg_style: 3,
         update_action_enabled: true,
         update_downloading: false,
+        has_minimal_hotkey: true,
+        recording_hotkey: false,
     };
     assert_eq!(
         settings_win::hit_test(ctx, 350., settings_win::UPD_CARD_Y + 26.),
@@ -762,6 +764,8 @@ fn test_appearance_settings_and_hit_testing() {
         bg_style: state.settings.bg_style,
         update_action_enabled: true,
         update_downloading: false,
+        has_minimal_hotkey: true,
+        recording_hotkey: false,
     };
     assert_eq!(
         settings_win::hit_test(
@@ -787,6 +791,8 @@ fn test_appearance_settings_and_hit_testing() {
         bg_style: 4,
         update_action_enabled: true,
         update_downloading: false,
+        has_minimal_hotkey: true,
+        recording_hotkey: false,
     };
     let layout = settings_win::appearance_layout(false, 4);
     assert_eq!(settings_win::blur_from_x(settings_win::BLUR_TRACK_X0, 4), 0);
