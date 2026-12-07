@@ -43,9 +43,44 @@ pub(crate) fn island_click_action(
     }
 }
 
+/// Whether Auto minimal mode may dispatch or apply a background cover check.
+/// Waits until any expanded panel has settled within the 2 pt outer strip gap (`progress <= 0.005`)
+/// and no notification toast is active, so DWM `BitBlt` never self-captures a closing panel.
+pub(crate) fn cover_check_allowed(expanded: bool, progress: f64, notice_active: bool) -> bool {
+    !expanded && progress <= 0.005 && !notice_active
+}
+
+/// Computes the screen-centered collapsed footprint rectangle in physical pixels, matching
+/// `island::compute_island_geometry` + `paint()`/`layout()` centering so asymmetric 1-bubble
+/// Island states never put the left sample strip inside Wisp's shifted main pill.
+/// Returns `(footprint, has_bubbles)`.
+pub(crate) fn cover_footprint_rect(
+    screen_w: i32,
+    is_island: bool,
+    base_w: f64,
+    bubble_l_t: f64,
+    bubble_r_t: f64,
+    top_off: i32,
+    col_h_px: i32,
+    scale: f64,
+) -> (Rect, bool) {
+    let geom = island::compute_island_geometry(
+        is_island, base_w, COL_H, bubble_l_t, bubble_r_t, 0.0, DIB_W,
+    );
+    let total_px = (geom.total_w * scale).round() as i32;
+    let left = (screen_w - total_px) / 2;
+    let footprint = Rect {
+        left,
+        top: top_off,
+        right: left + total_px,
+        bottom: top_off + col_h_px,
+    };
+    let has_bubbles = geom.left.is_some() || geom.right.is_some();
+    (footprint, has_bubbles)
+}
+
 /// Computes the left and right cover-detection sample strips outside `footprint`, offset by any
-/// visible Island side-bubble widths (`left_extra`, `right_extra`) so DWM `BitBlt` never
-/// self-captures Wisp's own side bubbles.
+/// safety halo (`left_extra`, `right_extra`) so DWM `BitBlt` never self-captures Wisp's own UI.
 pub(crate) fn cover_strip_bounds(
     footprint: Rect,
     left_extra: i32,
@@ -352,6 +387,33 @@ impl State {
         self.fullscreen_mode != FullscreenMode::Exclusive
             && (self.settings.minimal_mode || self.covered)
     }
+    /// Island bubble occupancy that would appear if Auto minimal mode un-shrunk right now.
+    fn unshrunk_island_bubbles(&self) -> (f64, f64) {
+        if !self.is_island() {
+            return (0., 0.);
+        }
+        let slots = island::resolve_island_slots(
+            true,
+            true,
+            self.pomo.active(),
+            self.media.playing,
+            self.notif_unread && !self.notif_history.is_empty(),
+            self.island_lyrics_priority(),
+            self.island_center_override,
+        );
+        (
+            if slots.left != island::BubbleKind::None {
+                1.
+            } else {
+                0.
+            },
+            if slots.right != island::BubbleKind::None {
+                1.
+            } else {
+                0.
+            },
+        )
+    }
     /// Checks a few times a second on a persistent worker thread whether the closed notch would
     /// cover another window (say, a maximized browser's tabs). A change must be seen twice in a
     /// row, so windows passing by don't make it flicker.
@@ -382,8 +444,9 @@ impl State {
                 }
             }
         }
+        let allowed = cover_check_allowed(self.expanded, self.progress, self.notice.is_some());
         if let Some(covers) = completed {
-            if !self.expanded && self.notice.is_none() {
+            if allowed {
                 let since = now.duration_since(self.cover_switched).as_secs_f64();
                 let next = apply_cover_observation(
                     self.covered,
@@ -399,11 +462,12 @@ impl State {
                     if next {
                         self.cover_w = self.col_base_w();
                     }
+                    self.wake_motion();
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             }
         }
-        if self.expanded || self.notice.is_some() {
+        if !allowed {
             return;
         }
         if self.cover_in_flight
@@ -423,47 +487,40 @@ impl State {
             self.cover_w =
                 effective_cover_width(self.cover_w, self.col_base_w(), self.clyric_t > 0.05);
         }
-        let w = self.px(if self.covered {
+        let base_w = if self.covered {
             self.cover_w
         } else {
             self.col_base_w()
-        });
+        };
         let screen = GetSystemMetrics(0);
         let top_off = if self.is_island() {
             self.px(island::ISLAND_TOP_GAP)
         } else {
             0
         };
-        let footprint = Rect {
-            left: (screen - w) / 2,
-            top: top_off,
-            right: (screen + w) / 2,
-            bottom: top_off + self.px(COL_H),
+        let island_active = self.is_island() || self.island_t > 0.001;
+        let (bl, br) = if self.covered {
+            self.unshrunk_island_bubbles()
+        } else {
+            (self.bubble_l_t, self.bubble_r_t)
         };
+        let (footprint, has_bubbles) = cover_footprint_rect(
+            screen,
+            island_active,
+            base_w,
+            bl,
+            br,
+            top_off,
+            self.px(COL_H),
+            self.scale,
+        );
         // A window behind the notch only counts if something is actually drawn there: an empty title bar
         // or tab strip is one flat color, while tabs, text or icons reaching the notch are not. While the
-        // notch is normal only thin strips outside the pill (and any visible Island side bubbles) are
-        // sampled; once it is a sliver, the area under it shows too.
+        // notch is normal only thin strips outside the centered footprint (main pill + any Island side
+        // bubbles) are sampled; once it is a sliver, the area under it shows too.
         let (gap, strip, bottom) = (self.px(2.), self.px(14.), footprint.bottom);
-        let (left_extra, right_extra) = if !self.covered && self.is_island() {
-            let slot_span = island::BUBBLE_GAP + island::BUBBLE_SIZE + 4.;
-            (
-                if self.bubble_l_t > 0.01 {
-                    self.px(slot_span * self.bubble_l_t.clamp(0., 1.))
-                } else {
-                    0
-                },
-                if self.bubble_r_t > 0.01 {
-                    self.px(slot_span * self.bubble_r_t.clamp(0., 1.))
-                } else {
-                    0
-                },
-            )
-        } else {
-            (0, 0)
-        };
-        let (left_strip, right_strip) =
-            cover_strip_bounds(footprint, left_extra, right_extra, gap, strip);
+        let halo = if has_bubbles { self.px(4.) } else { 0 };
+        let (left_strip, right_strip) = cover_strip_bounds(footprint, halo, halo, gap, strip);
         let mut areas = Vec::with_capacity(5);
         areas.push(left_strip);
         areas.push(right_strip);

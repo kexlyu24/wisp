@@ -4,6 +4,19 @@ use crate::*;
 
 pub(crate) const HOTKEY_ID_MINIMAL: i32 = 1;
 
+/// Whether turning manual Minimal mode OFF should provisionally seed `covered = true`
+/// while Auto minimal mode runs an immediate background cover check, preventing a bounce-open
+/// flash and ensuring the 3 interior sliver rects are sampled.
+pub(crate) fn should_seed_auto_cover_handoff(
+    auto_minimal: bool,
+    fullscreen_none: bool,
+    check_allowed: bool,
+    mini_t: f64,
+    has_cover_worker: bool,
+) -> bool {
+    auto_minimal && fullscreen_none && check_allowed && mini_t > 0.5 && has_cover_worker
+}
+
 /// Pure resolution of attempting to replace the Minimal mode hotkey (`prev` -> `next`).
 pub(crate) fn apply_hotkey_update_result(
     prev: Option<settings::Hotkey>,
@@ -66,6 +79,16 @@ impl State {
                 } else if self.settings.minimal_when_covering {
                     self.cover_checked = None;
                     self.cover_immediate = true;
+                    if should_seed_auto_cover_handoff(
+                        self.settings.minimal_when_covering,
+                        self.fullscreen_mode == FullscreenMode::None,
+                        cover_check_allowed(self.expanded, self.progress, self.notice.is_some()),
+                        self.mini_t,
+                        self.cover_worker.is_some(),
+                    ) {
+                        self.covered = true;
+                        self.cover_w = self.col_base_w();
+                    }
                 }
                 self.wake_motion();
             }

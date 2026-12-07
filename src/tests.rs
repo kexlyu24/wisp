@@ -3988,3 +3988,106 @@ fn auto_minimal_cover_helpers_avoid_island_bubbles_and_sticky_lyric_width() {
     s.fullscreen_mode = FullscreenMode::Exclusive;
     assert!(!s.is_minimal_active());
 }
+
+#[test]
+fn auto_minimal_asymmetric_island_centering_closing_guard_and_manual_handoff() {
+    // 1. Asymmetric 1-bubble Island centering (common state: right bubble only, bl=0, br=1):
+    //    `compute_island_geometry` produces total_w = 232 + 44 = 276, centered on 1920 -> [822, 1098].
+    //    Real main pill shifts left to [822, 1054] and right bubble occupies [1062, 1098].
+    //    Both `footprint` and sample strips must clear the real shifted window with zero overlap.
+    let (fp_1b, has_1b) = cover_footprint_rect(1920, true, 232., 0., 1., 10, 36, 1.0);
+    assert!(has_1b);
+    assert_eq!(
+        (fp_1b.left, fp_1b.right, fp_1b.top, fp_1b.bottom),
+        (822, 1098, 10, 46)
+    );
+    let (l_1b, r_1b) = cover_strip_bounds(fp_1b, 4, 4, 2, 14);
+    assert_eq!((l_1b.left, l_1b.right), (802, 816));
+    assert_eq!((r_1b.left, r_1b.right), (1104, 1118));
+    assert!(
+        l_1b.right < 822,
+        "left strip must clear shifted-left main pill"
+    );
+    assert!(
+        r_1b.left > 1098 && r_1b.left - 1098 <= 8,
+        "right strip must clear bubble without blind spot"
+    );
+
+    // Symmetric 2-bubble Island (total_w = 232 + 88 = 320 -> [800, 1120]) and 0-bubble Island.
+    let (fp_2b, has_2b) = cover_footprint_rect(1920, true, 232., 1., 1., 10, 36, 1.0);
+    assert!(has_2b);
+    assert_eq!((fp_2b.left, fp_2b.right), (800, 1120));
+    let (fp_0b, has_0b) = cover_footprint_rect(1920, true, 232., 0., 0., 10, 36, 1.0);
+    assert!(!has_0b);
+    assert_eq!((fp_0b.left, fp_0b.right), (844, 1076));
+
+    // Wide synced lyrics + bubble still honors DIB_W clamp, matching compute_island_geometry.
+    let (fp_clamped, has_clamped) = cover_footprint_rect(1920, true, 620., 0., 1., 10, 36, 1.0);
+    assert!(has_clamped);
+    assert_eq!(fp_clamped.right - fp_clamped.left, DIB_W as i32);
+
+    // 2. Closing-panel & toast guard: never dispatch/apply cover checks while expanded,
+    //    while the closing panel still exceeds the 2 pt outer strip gap, or during a toast.
+    assert!(!cover_check_allowed(true, 0.0, false));
+    assert!(!cover_check_allowed(false, 0.8, false));
+    assert!(!cover_check_allowed(false, 0.05, false));
+    assert!(!cover_check_allowed(false, 0.01, false));
+    assert!(!cover_check_allowed(false, 0.0, true));
+    assert!(cover_check_allowed(false, 0.005, false));
+    assert!(cover_check_allowed(false, 0.0, false));
+
+    // 3. Manual Minimal OFF -> Auto Minimal ON handoff: provisionally seeds `covered = true`
+    //    only when Auto minimal is enabled, collapsed cleanly as a sliver, not fullscreen,
+    //    and a CoverWorker is present to resolve the immediate check (~5 ms) without bouncing open.
+    assert!(should_seed_auto_cover_handoff(true, true, true, 1.0, true));
+    assert!(!should_seed_auto_cover_handoff(
+        false, true, true, 1.0, true
+    ));
+    assert!(!should_seed_auto_cover_handoff(
+        true, false, true, 1.0, true
+    ));
+    assert!(!should_seed_auto_cover_handoff(
+        true, true, false, 1.0, true
+    ));
+    assert!(!should_seed_auto_cover_handoff(true, true, true, 0.2, true));
+    assert!(!should_seed_auto_cover_handoff(
+        true, true, true, 1.0, false
+    ));
+
+    let mut s = create_test_state();
+    s.smoke = false;
+    s.settings.minimal_mode = true;
+    s.settings.minimal_when_covering = true;
+    s.fullscreen_mode = FullscreenMode::None;
+    s.expanded = false;
+    s.progress = 0.0;
+    s.mini_t = 1.0;
+    s.covered = false;
+    let (tx, _job_rx) = std::sync::mpsc::channel();
+    let (_res_tx, rx) = std::sync::mpsc::channel();
+    s.cover_worker = Some(CoverWorker { tx, rx });
+
+    unsafe {
+        s.change_setting(null_mut(), tray::item::MINIMAL_MANUAL);
+    }
+    assert!(!s.settings.minimal_mode);
+    assert!(
+        s.covered,
+        "sliver should stay held until immediate cover check completes"
+    );
+    assert!(s.is_minimal_active());
+    assert!(s.cover_immediate);
+    assert!(s.cover_checked.is_none());
+
+    // If the immediate check sees a clear screen 5 ms later, it opens right away.
+    let next = apply_cover_observation(
+        s.covered,
+        &mut s.cover_pending,
+        &mut s.cover_count,
+        &mut s.cover_immediate,
+        0.005,
+        false,
+    );
+    assert!(!next);
+    assert!(!s.cover_immediate);
+}
