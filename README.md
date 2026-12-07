@@ -26,7 +26,7 @@ Now Playing, synced lyrics, notifications, calendar, to-dos, Pomodoro, Quick Acc
 - **File shelf:** drop local files or browser images onto the notch, group them into folders, and drag them back out into any app.
 - **Quick Access:** search and launch apps or custom shortcuts with drag-to-reorder.
 - **Appearance & Liquid Glass:** Frost, Aura, Slate, OLED, custom image, or optical Liquid Glass with live desktop refraction.
-- **Minimal & game-aware fullscreen:** shrinks to a sliver when covering browser tabs, hides during exclusive fullscreen games, and turns click-through in borderless fullscreen without stealing focus.
+- **Minimal & game-aware fullscreen:** supports manual Minimal mode (toggleable anytime via a customizable global hotkey, default `Ctrl+Alt+M`) and Auto minimal mode over browser tabs, hides during exclusive fullscreen games, and turns click-through in borderless fullscreen without stealing focus.
 - **Standalone Settings & updates:** dark-mode Settings popup window and in-app updates from official GitHub Releases.
 
 <table>
@@ -42,9 +42,9 @@ Now Playing, synced lyrics, notifications, calendar, to-dos, Pomodoro, Quick Acc
 
 ## Install
 
-1. Download the zip from [Releases](https://github.com/kexlyu24/wisp/releases/latest) and extract it.
-2. Run `wisp.exe` (portable, no installer). Because builds are currently unsigned, click **More info → Run anyway** if SmartScreen prompts.
-3. Hover the notch at the top of your screen. Settings and Quit live under the gear button and the system tray icon.
+1. Download **`Wisp-…-windows-x64-setup.exe`** from [Releases](https://github.com/kexlyu24/wisp/releases/latest) and run it (lightweight per-user installer to `%LOCALAPPDATA%\Wisp\wisp.exe`, no admin prompt). Or download **`Wisp-…-windows-x64.zip`** if you prefer a portable folder.
+2. Because builds are currently unsigned, click **More info → Run anyway** if SmartScreen prompts.
+3. Hover the notch at the top of your screen. Settings and Quit live under the gear button and the system tray icon, and future updates run in-app with one click from **Settings → Updates** (no need to re-run the installer).
 
 Wisp uses **SF Pro Display** if you have [installed it](https://developer.apple.com/fonts/), and falls back to the bundled Inter font otherwise.
 

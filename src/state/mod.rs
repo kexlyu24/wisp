@@ -7,6 +7,7 @@ mod pages;
 mod settings_shelf;
 
 pub(crate) use layout::*;
+pub(crate) use settings_shelf::*;
 
 use crate::*;
 
@@ -434,14 +435,15 @@ pub(crate) struct State {
     pub(crate) pomo_center_v: f64,
     pub(crate) island_hover_suppress_until: Option<std::time::Instant>,
     pub(crate) autostart: bool,
-    pub(crate) switch_t: [f64; 7],
-    pub(crate) switch_v: [f64; 7],
+    pub(crate) switch_t: [f64; 8],
+    pub(crate) switch_v: [f64; 8],
     pub(crate) mini_t: f64,
     pub(crate) mini_v: f64,
     pub(crate) covered: bool,
     pub(crate) cover_pending: bool,
     pub(crate) cover_count: u8,
-    pub(crate) cover_checked: std::time::Instant,
+    pub(crate) cover_immediate: bool,
+    pub(crate) cover_checked: Option<std::time::Instant>,
     pub(crate) cover_switched: std::time::Instant,
     pub(crate) cover_w: f64,
     pub(crate) cover_worker: Option<CoverWorker>,
@@ -450,6 +452,8 @@ pub(crate) struct State {
     pub(crate) fullscreen_mode: FullscreenMode,
     pub(crate) fullscreen_checked: Option<std::time::Instant>,
     pub(crate) topmost_blocked_by: Hwnd,
+    pub(crate) minimal_hotkey_registered: Option<settings::Hotkey>,
+    pub(crate) minimal_hotkey_conflict: bool,
 }
 impl State {
     pub(crate) unsafe fn new(hwnd: Hwnd, smoke: bool, drop_target: *mut DropTarget) -> Self {
@@ -828,14 +832,15 @@ impl State {
             notif_badge_t: 0.,
             notif_badge_v: 0.,
             autostart: !smoke && settings::starts_with_windows(),
-            switch_t: [0.; 7],
-            switch_v: [0.; 7],
+            switch_t: [0.; 8],
+            switch_v: [0.; 8],
             mini_t: 0.,
             mini_v: 0.,
             covered: false,
             cover_pending: false,
             cover_count: 0,
-            cover_checked: std::time::Instant::now(),
+            cover_immediate: false,
+            cover_checked: None,
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
             cover_worker,
@@ -844,6 +849,8 @@ impl State {
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
             topmost_blocked_by: null_mut(),
+            minimal_hotkey_registered: None,
+            minimal_hotkey_conflict: false,
             settings: loaded_settings,
             main_hwnd: hwnd,
             settings_win: settings_win::SettingsWindow::new(),

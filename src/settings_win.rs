@@ -11,7 +11,7 @@ use std::{
 use crate::{
     blend_color, cached_text_into, render, rgb, settings, tray, update_note_lines, updater, wide,
     BeginPaint, BitmapInfo, Blend, CreateCompatibleDC, CreateDIBSection, CreateWindowExW,
-    DefWindowProcW, DeleteDC, DeleteObject, DestroyWindow, EndPaint, GetModuleHandleW,
+    DefWindowProcW, DeleteDC, DeleteObject, DestroyWindow, EndPaint, GetKeyState, GetModuleHandleW,
     GetWindowLongPtrW, GetWindowRect, Handle, Hwnd, InvalidateRect, LoadCursorW, MouseTracking,
     Paint, Point, PostMessageW, Rect, RegisterClassExW, ReleaseCapture, SelectObject, SendMessageW,
     SetBkMode, SetCapture, SetForegroundWindow, SetTextColor, SetWindowLongPtrW, SetWindowPos,
@@ -39,14 +39,18 @@ const CARD_BG: u32 = 0x1e1c1c; // rgb(28, 28, 30) (#1c1c1e)
 const DIVIDER: u32 = 0x262424; // rgb(36, 36, 38) (#242426)
 const ROW_SEP: u32 = 0x2e2c2c; // rgb(44, 44, 46) (#2c2c2e)
 
-const NOTCH_ROWS: [(&str, &str); 4] = [
+const NOTCH_ROWS: [(&str, &str); 5] = [
     (
         "Open on hover",
         "Expand the panel when the pointer reaches the top edge",
     ),
     (
         "Minimal mode",
-        "Shrink to a thin sliver when covering browser tabs or content",
+        "Keep the closed notch shrunk to a thin sliver",
+    ),
+    (
+        "Auto minimal mode",
+        "Shrink automatically when covering browser tabs or content",
     ),
     (
         "Lyrics when closed",
@@ -57,6 +61,7 @@ const NOTCH_ROWS: [(&str, &str); 4] = [
         "Briefly spring open for incoming Windows notifications",
     ),
 ];
+const NOTCH_SWITCH_COUNT: usize = NOTCH_ROWS.len();
 
 const GENERAL_ROWS: [(&str, &str); 3] = [
     (
@@ -139,10 +144,12 @@ pub struct SettingsWindow {
     framing_hover_v: [f64; 3],
     opacity_hover: [f64; 4],
     opacity_hover_v: [f64; 4],
-    btn_hover: [f64; 4],
-    btn_hover_v: [f64; 4],
+    btn_hover: [f64; 6],
+    btn_hover_v: [f64; 6],
     blur_th_t: f64,
     blur_th_v: f64,
+    recording_hotkey: bool,
+    hotkey_error: Option<&'static str>,
     pos: Option<(i32, i32)>,
     dirty: std::cell::Cell<bool>,
     notes_cache: std::cell::RefCell<(String, Vec<String>)>,
@@ -200,10 +207,12 @@ impl SettingsWindow {
             framing_hover_v: [0.; 3],
             opacity_hover: [0.; 4],
             opacity_hover_v: [0.; 4],
-            btn_hover: [0.; 4],
-            btn_hover_v: [0.; 4],
+            btn_hover: [0.; 6],
+            btn_hover_v: [0.; 6],
             blur_th_t: 0.,
             blur_th_v: 0.,
+            recording_hotkey: false,
+            hotkey_error: None,
             pos: None,
             dirty: std::cell::Cell::new(false),
             notes_cache: std::cell::RefCell::new((String::new(), Vec::new())),
@@ -231,6 +240,15 @@ impl SettingsWindow {
     }
 
     #[cfg(test)]
+    pub fn set_open_for_test(&mut self, open: bool) {
+        self.open = open;
+    }
+
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.recording_hotkey
+    }
+
+    #[cfg(test)]
     pub fn section(&self) -> SettingsSection {
         self.section
     }
@@ -245,6 +263,8 @@ impl SettingsWindow {
             }
         }
         if section != self.section {
+            self.recording_hotkey = false;
+            self.hotkey_error = None;
             self.section_dir = if (section as usize) > (self.section as usize) {
                 1.
             } else {
@@ -273,8 +293,8 @@ impl SettingsWindow {
         self.framing_hover_v = [0.; 3];
         self.opacity_hover = [0.; 4];
         self.opacity_hover_v = [0.; 4];
-        self.btn_hover = [0.; 4];
-        self.btn_hover_v = [0.; 4];
+        self.btn_hover = [0.; 6];
+        self.btn_hover_v = [0.; 6];
         self.blur_th_t = 0.;
         self.blur_th_v = 0.;
     }
@@ -448,7 +468,8 @@ impl SettingsWindow {
             let sw_rect = |hit: i32| -> Option<(f64, f64, f64, f64)> {
                 match self.section {
                     SettingsSection::Notch
-                        if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + 4).contains(&hit) =>
+                        if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32)
+                            .contains(&hit) =>
                     {
                         let k = (hit - HIT_SWITCH_BASE) as f64;
                         Some((
@@ -459,9 +480,11 @@ impl SettingsWindow {
                         ))
                     }
                     SettingsSection::General
-                        if (HIT_SWITCH_BASE + 4..HIT_SWITCH_BASE + 7).contains(&hit) =>
+                        if (HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32
+                            ..HIT_SWITCH_BASE + SETTING_ROWS.len() as i32)
+                            .contains(&hit) =>
                     {
-                        let k = (hit - (HIT_SWITCH_BASE + 4)) as f64;
+                        let k = (hit - (HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32)) as f64;
                         Some((
                             CONTENT_X + 4.,
                             SWITCH_CARD_Y + k * SWITCH_ROW_H + 4.,
@@ -569,11 +592,14 @@ impl SettingsWindow {
                     dt,
                 );
             }
+            let on_general = self.section == SettingsSection::General;
             let btn_hits = [
                 (HIT_BG_CHOOSE, on_app),
                 (HIT_BG_RESET, on_app),
                 (HIT_UPD_ACTION, self.section == SettingsSection::Updates),
                 (HIT_UPD_CANCEL, self.section == SettingsSection::Updates),
+                (HIT_HOTKEY_MINIMAL, on_general),
+                (HIT_HOTKEY_CLEAR, on_general),
             ];
             for (i, &(hit, ok)) in btn_hits.iter().enumerate() {
                 moving |= crate::spring_to(
@@ -811,7 +837,58 @@ impl SettingsWindow {
         }
     }
 
+    pub unsafe fn cancel_hotkey_recording(state: &mut State) {
+        if state.settings_win.recording_hotkey {
+            state.settings_win.recording_hotkey = false;
+            state.settings_win.hotkey_error = None;
+            state.sync_minimal_hotkey(state.main_hwnd);
+            state.wake_motion();
+            state.settings_win.request_paint();
+        }
+    }
+
+    pub unsafe fn handle_record_key(state: &mut State, mods: u32, vk: u32) {
+        match settings::classify_record_key(mods, vk) {
+            settings::RecordKeyResult::IgnoreModifierOnly => {}
+            settings::RecordKeyResult::Cancel => {
+                Self::cancel_hotkey_recording(state);
+            }
+            settings::RecordKeyResult::Clear => {
+                state.settings_win.recording_hotkey = false;
+                state.settings_win.hotkey_error = None;
+                state.try_set_minimal_hotkey(state.main_hwnd, None);
+                state.wake_motion();
+                state.settings_win.request_paint();
+            }
+            settings::RecordKeyResult::Invalid => {
+                if (mods & settings::MOD_ALT) != 0
+                    && (mods & (settings::MOD_CONTROL | settings::MOD_WIN)) == 0
+                    && vk == 0x73
+                {
+                    Self::cancel_hotkey_recording(state);
+                } else {
+                    state.settings_win.hotkey_error =
+                        Some("Use Ctrl or Alt with a letter, number, or F-key.");
+                    state.wake_motion();
+                    state.settings_win.request_paint();
+                }
+            }
+            settings::RecordKeyResult::Accept(hk) => {
+                state.settings_win.recording_hotkey = false;
+                if state.try_set_minimal_hotkey(state.main_hwnd, Some(hk)) {
+                    state.settings_win.hotkey_error = None;
+                } else {
+                    state.settings_win.hotkey_error =
+                        Some("Shortcut is already in use by another app.");
+                }
+                state.wake_motion();
+                state.settings_win.request_paint();
+            }
+        }
+    }
+
     pub unsafe fn hide_with_motion(state: &mut State) {
+        Self::cancel_hotkey_recording(state);
         let reduced = state.reduced_motion || state.smoke;
         if reduced {
             state.settings_win.hide();
@@ -835,6 +912,7 @@ impl SettingsWindow {
             }
         }
         self.open = false;
+        self.hotkey_error = None;
         self.hover = HIT_NONE;
         self.pressed = HIT_NONE;
         if self.hwnd.is_null() {
@@ -860,6 +938,7 @@ impl SettingsWindow {
             ShowWindow(self.hwnd, 0);
         }
         self.open = false;
+        self.hotkey_error = None;
         self.open_t = 0.;
         self.open_v = 0.;
         self.hover = HIT_NONE;
@@ -898,12 +977,17 @@ impl SettingsWindow {
             bg_style: state.settings.bg_style,
             update_action_enabled: state.updater.action_enabled(),
             update_downloading: state.updater.phase == updater::Phase::Downloading,
+            has_minimal_hotkey: state.settings.minimal_hotkey.is_some(),
+            recording_hotkey: state.settings_win.recording_hotkey,
         }
     }
 
     pub unsafe fn handle_click(state: &mut State, hit: i32) {
         if state.modal_dialog_open {
             return;
+        }
+        if state.settings_win.recording_hotkey && hit != HIT_HOTKEY_MINIMAL {
+            Self::cancel_hotkey_recording(state);
         }
         let main_hwnd = state.main_hwnd;
         match hit {
@@ -915,18 +999,35 @@ impl SettingsWindow {
                 return;
             }
             HIT_QUIT => {
+                Self::cancel_hotkey_recording(state);
                 state.settings_win.hide();
                 if !main_hwnd.is_null() {
                     PostMessageW(main_hwnd, 0x0010, 0, 0);
                 }
                 return;
             }
+            HIT_HOTKEY_MINIMAL => {
+                if state.settings_win.recording_hotkey {
+                    Self::cancel_hotkey_recording(state);
+                } else {
+                    state.settings_win.recording_hotkey = true;
+                    state.settings_win.hotkey_error = None;
+                    state.suspend_minimal_hotkey(main_hwnd);
+                    state.wake_motion();
+                }
+            }
+            HIT_HOTKEY_CLEAR => {
+                state.settings_win.recording_hotkey = false;
+                state.settings_win.hotkey_error = None;
+                state.try_set_minimal_hotkey(main_hwnd, None);
+                state.wake_motion();
+            }
             h if (HIT_NAV_BASE..HIT_NAV_BASE + 4).contains(&h) => {
                 state
                     .settings_win
                     .set_section(SettingsSection::from_index((h - HIT_NAV_BASE) as usize));
             }
-            h if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + 7).contains(&h) => {
+            h if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + SETTING_ROWS.len() as i32).contains(&h) => {
                 let item = SETTING_ROWS[(h - HIT_SWITCH_BASE) as usize].1;
                 state.change_setting(main_hwnd, item);
             }
@@ -1312,7 +1413,7 @@ impl SettingsWindow {
                     "BEHAVIOR",
                     SECONDARY,
                     CONTENT_X + 4.,
-                    166.,
+                    165.,
                     160.,
                     14.,
                     false,
@@ -1321,12 +1422,13 @@ impl SettingsWindow {
                     CONTENT_X,
                     cy_off(NOTCH_SWITCH_CARD_Y),
                     CONTENT_W,
-                    4. * NOTCH_SWITCH_ROW_H,
+                    NOTCH_SWITCH_COUNT as f64 * NOTCH_SWITCH_ROW_H,
                     12.,
                     cf(CARD_BG),
                 );
                 if sw.switch_hover.a > 0.001 && sw.switch_hover.w > 0. {
-                    let sw_pressed = (HIT_SWITCH_BASE..HIT_SWITCH_BASE + 4).contains(&sw.pressed);
+                    let sw_pressed = (HIT_SWITCH_BASE..HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32)
+                        .contains(&sw.pressed);
                     let a = if sw_pressed { 0.14 } else { 0.08 }
                         * sw.switch_hover.a.clamp(0., 1.)
                         * content_a;
@@ -1347,9 +1449,9 @@ impl SettingsWindow {
                         title,
                         WHITE,
                         CONTENT_X + 14.,
-                        ry + 7.,
+                        ry + 4.,
                         CONTENT_W - 74.,
-                        18.,
+                        17.,
                         false,
                     );
                     draw_c_text(
@@ -1357,9 +1459,9 @@ impl SettingsWindow {
                         sub,
                         SECONDARY,
                         CONTENT_X + 14.,
-                        ry + 26.,
+                        ry + 22.,
                         CONTENT_W - 74.,
-                        16.,
+                        15.,
                         false,
                     );
                     draw_c_switch(
@@ -1367,7 +1469,7 @@ impl SettingsWindow {
                         ry + (NOTCH_SWITCH_ROW_H - 20.) / 2.,
                         state.switch_t[k],
                     );
-                    if k < 3 {
+                    if k + 1 < NOTCH_SWITCH_COUNT {
                         r.round(
                             CONTENT_X + 14.,
                             cy_off(ry + NOTCH_SWITCH_ROW_H - 1.),
@@ -1383,7 +1485,7 @@ impl SettingsWindow {
                     "Changes save automatically.",
                     TERTIARY,
                     CONTENT_X + 4.,
-                    NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 10.,
+                    NOTCH_SWITCH_CARD_Y + NOTCH_SWITCH_COUNT as f64 * NOTCH_SWITCH_ROW_H + 8.,
                     CONTENT_W,
                     16.,
                     false,
@@ -1393,7 +1495,7 @@ impl SettingsWindow {
                 draw_c_text(0, "General", WHITE, CONTENT_X, 56., CONTENT_W, 22., false);
                 draw_c_text(
                     3,
-                    "Clock format, motion preference, and Windows startup.",
+                    "Clock format, motion preference, startup, and shortcuts.",
                     SECONDARY,
                     CONTENT_X,
                     79.,
@@ -1420,8 +1522,9 @@ impl SettingsWindow {
                     cf(CARD_BG),
                 );
                 if sw.switch_hover.a > 0.001 && sw.switch_hover.w > 0. {
-                    let sw_pressed =
-                        (HIT_SWITCH_BASE + 4..HIT_SWITCH_BASE + 7).contains(&sw.pressed);
+                    let sw_pressed = (HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32
+                        ..HIT_SWITCH_BASE + SETTING_ROWS.len() as i32)
+                        .contains(&sw.pressed);
                     let a = if sw_pressed { 0.14 } else { 0.08 }
                         * sw.switch_hover.a.clamp(0., 1.)
                         * content_a;
@@ -1436,7 +1539,7 @@ impl SettingsWindow {
                     );
                 }
                 for (k, &(title, sub)) in GENERAL_ROWS.iter().enumerate() {
-                    let idx = 4 + k;
+                    let idx = NOTCH_SWITCH_COUNT + k;
                     let ry = SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H;
                     draw_c_text(
                         7,
@@ -1474,6 +1577,130 @@ impl SettingsWindow {
                         );
                     }
                 }
+                draw_c_text(
+                    3,
+                    "SHORTCUTS",
+                    SECONDARY,
+                    CONTENT_X + 4.,
+                    SHORTCUT_LABEL_Y,
+                    160.,
+                    14.,
+                    false,
+                );
+                r.round(
+                    CONTENT_X,
+                    cy_off(SHORTCUT_CARD_Y),
+                    CONTENT_W,
+                    SHORTCUT_ROW_H,
+                    12.,
+                    cf(CARD_BG),
+                );
+                let has_hk = state.settings.minimal_hotkey.is_some();
+                let (pill_r, clear_opt) = minimal_hotkey_rects(has_hk, sw.recording_hotkey);
+                let text_w = (pill_r.0 - (CONTENT_X + 14.) - 10.).max(120.);
+                draw_c_text(
+                    7,
+                    "Toggle Minimal mode",
+                    WHITE,
+                    CONTENT_X + 14.,
+                    SHORTCUT_CARD_Y + 9.,
+                    text_w,
+                    18.,
+                    false,
+                );
+                draw_c_text(
+                    3,
+                    "Global on/off shortcut",
+                    SECONDARY,
+                    CONTENT_X + 14.,
+                    SHORTCUT_CARD_Y + 29.,
+                    text_w,
+                    16.,
+                    false,
+                );
+                let pill_bg = if sw.recording_hotkey {
+                    BLUE
+                } else {
+                    let p_h = sw.btn_hover[4].clamp(0., 1.);
+                    let p_t = if sw.pressed == HIT_HOTKEY_MINIMAL {
+                        rgb(62, 62, 68)
+                    } else {
+                        rgb(54, 54, 58)
+                    };
+                    blend_color(rgb(42, 42, 46), p_t, p_h)
+                };
+                r.round(
+                    pill_r.0,
+                    cy_off(pill_r.1),
+                    pill_r.2,
+                    pill_r.3,
+                    8.,
+                    cf(pill_bg),
+                );
+                let pill_text = if sw.recording_hotkey {
+                    "Press keys...".to_string()
+                } else if let Some(hk) = state.settings.minimal_hotkey {
+                    hk.display_label()
+                } else {
+                    "Not set".to_string()
+                };
+                let pill_fg = if sw.recording_hotkey || has_hk {
+                    WHITE
+                } else {
+                    TERTIARY
+                };
+                draw_c_text(
+                    3,
+                    &pill_text,
+                    pill_fg,
+                    pill_r.0 + 6.,
+                    pill_r.1,
+                    pill_r.2 - 12.,
+                    pill_r.3,
+                    true,
+                );
+                if let Some(clr) = clear_opt {
+                    let c_h = sw.btn_hover[5].clamp(0., 1.);
+                    let c_t = if sw.pressed == HIT_HOTKEY_CLEAR {
+                        rgb(62, 62, 68)
+                    } else {
+                        rgb(54, 54, 58)
+                    };
+                    let c_bg = blend_color(rgb(42, 42, 46), c_t, c_h);
+                    r.round(clr.0, cy_off(clr.1), clr.2, clr.3, 12., cf(c_bg));
+                    draw_c_text(
+                        3,
+                        "×",
+                        blend_color(SECONDARY, WHITE, c_h),
+                        clr.0,
+                        clr.1 - 0.5,
+                        clr.2,
+                        clr.3,
+                        true,
+                    );
+                }
+                let (footer_msg, footer_col) = if let Some(err) = sw.hotkey_error {
+                    (err, WHITE)
+                } else if sw.recording_hotkey {
+                    (
+                        "Press Ctrl or Alt + a key · Esc to cancel · Backspace to clear",
+                        SECONDARY,
+                    )
+                } else if state.minimal_hotkey_conflict {
+                    ("Shortcut is already in use by another app.", WHITE)
+                } else {
+                    ("Changes save automatically.", TERTIARY)
+                };
+                draw_c_text(
+                    3,
+                    footer_msg,
+                    footer_col,
+                    CONTENT_X + 4.,
+                    SHORTCUT_CARD_Y + SHORTCUT_ROW_H + 10.,
+                    CONTENT_W,
+                    16.,
+                    false,
+                );
             }
             SettingsSection::Appearance => {
                 draw_c_text(
@@ -2286,9 +2513,49 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             }
             0
         }
-        0x0100 => {
-            // WM_KEYDOWN: Escape hides Settings popup
-            if w == 0x1B {
+        0x0006 => {
+            // WM_ACTIVATE: cancel active hotkey recording when window loses focus
+            if (w & 0xffff) == 0 && s.settings_win.recording_hotkey {
+                SettingsWindow::cancel_hotkey_recording(s);
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        0x0106 => {
+            // WM_SYSCHAR: custom borderless popup has no Win32 menu bar; suppress default beep
+            // and Alt+Space SC_KEYMENU (Alt+F4 uses WM_SYSKEYDOWN, not WM_SYSCHAR).
+            0
+        }
+        0x0105 => {
+            // WM_SYSKEYUP: while recording, prevent bare Alt release from entering menu mode.
+            if s.settings_win.recording_hotkey {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
+        0x0100 | 0x0104 => {
+            // WM_KEYDOWN / WM_SYSKEYDOWN: capture shortcut while recording, otherwise Esc hides Settings
+            if s.settings_win.recording_hotkey {
+                if s.modal_dialog_open {
+                    return 0;
+                }
+                let mut mods = 0u32;
+                if GetKeyState(0x11) < 0 {
+                    mods |= settings::MOD_CONTROL;
+                }
+                if GetKeyState(0x12) < 0 {
+                    mods |= settings::MOD_ALT;
+                }
+                if GetKeyState(0x10) < 0 {
+                    mods |= settings::MOD_SHIFT;
+                }
+                if GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0 {
+                    mods |= settings::MOD_WIN;
+                }
+                SettingsWindow::handle_record_key(s, mods, w as u32);
+                return 0;
+            }
+            if msg == 0x0100 && w == 0x1B {
                 if s.modal_dialog_open {
                     return 0;
                 }
@@ -2357,6 +2624,9 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             let x = (l as i16) as f64 / s.scale;
             let y = ((l >> 16) as i16) as f64 / s.scale;
             let hit = hit_test(SettingsWindow::hit_context(s), x, y);
+            if s.settings_win.recording_hotkey && hit != HIT_HOTKEY_MINIMAL {
+                SettingsWindow::cancel_hotkey_recording(s);
+            }
             if hit == HIT_TITLEBAR {
                 ReleaseCapture();
                 SendMessageW(hwnd, 0x00A1, 2, 0);
@@ -2493,9 +2763,12 @@ pub const QUIT_H: f64 = 30.;
 
 pub const SWITCH_CARD_Y: f64 = 120.;
 pub const SWITCH_ROW_H: f64 = 54.;
+pub const SHORTCUT_LABEL_Y: f64 = 298.;
+pub const SHORTCUT_CARD_Y: f64 = 316.;
+pub const SHORTCUT_ROW_H: f64 = 54.;
 pub const NOTCH_STYLE_CARD_Y: f64 = 114.;
-pub const NOTCH_SWITCH_CARD_Y: f64 = 182.;
-pub const NOTCH_SWITCH_ROW_H: f64 = 50.;
+pub const NOTCH_SWITCH_CARD_Y: f64 = 180.;
+pub const NOTCH_SWITCH_ROW_H: f64 = 42.;
 
 pub const STYLE_CARD_Y: f64 = 114.;
 pub const STYLE_TILE_PAD: f64 = 8.;
@@ -2556,6 +2829,8 @@ pub const HIT_BG_BLUR: i32 = 5340;
 pub const HIT_UPD_ACTION: i32 = 5400;
 pub const HIT_UPD_AUTO: i32 = 5401;
 pub const HIT_UPD_CANCEL: i32 = 5402;
+pub const HIT_HOTKEY_MINIMAL: i32 = 5500;
+pub const HIT_HOTKEY_CLEAR: i32 = 5501;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsSection {
@@ -2583,6 +2858,8 @@ pub struct HitContext {
     pub bg_style: u32,
     pub update_action_enabled: bool,
     pub update_downloading: bool,
+    pub has_minimal_hotkey: bool,
+    pub recording_hotkey: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2668,6 +2945,23 @@ pub fn image_button_rects(
     }
 }
 
+pub fn minimal_hotkey_rects(
+    has_hotkey: bool,
+    recording: bool,
+) -> ((f64, f64, f64, f64), Option<(f64, f64, f64, f64)>) {
+    let right = CONTENT_X + CONTENT_W - 14.;
+    let pill_y = SHORTCUT_CARD_Y + (SHORTCUT_ROW_H - 28.) / 2.;
+    let clear_y = SHORTCUT_CARD_Y + (SHORTCUT_ROW_H - 24.) / 2.;
+    if has_hotkey && !recording {
+        let clear = (right - 24., clear_y, 24., 24.);
+        let pill = (clear.0 - 6. - 134., pill_y, 134., 28.);
+        (pill, Some(clear))
+    } else {
+        let pill = (right - 134., pill_y, 134., 28.);
+        (pill, None)
+    }
+}
+
 fn in_rect(x: f64, y: f64, r: (f64, f64, f64, f64)) -> bool {
     (r.0..r.0 + r.2).contains(&x) && (r.1..r.1 + r.3).contains(&y)
 }
@@ -2704,7 +2998,7 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
                     return HIT_NOTCH_STYLE_BASE + i as i32;
                 }
             }
-            for k in 0..4 {
+            for k in 0..NOTCH_SWITCH_COUNT {
                 let ry = NOTCH_SWITCH_CARD_Y + k as f64 * NOTCH_SWITCH_ROW_H;
                 if in_rect(x, y, (CONTENT_X, ry, CONTENT_W, NOTCH_SWITCH_ROW_H)) {
                     return HIT_SWITCH_BASE + k as i32;
@@ -2713,10 +3007,20 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
             HIT_NONE
         }
         SettingsSection::General => {
-            for k in 0..3 {
+            for k in 0..GENERAL_ROWS.len() {
                 let ry = SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H;
                 if in_rect(x, y, (CONTENT_X, ry, CONTENT_W, SWITCH_ROW_H)) {
-                    return HIT_SWITCH_BASE + 4 + k as i32;
+                    return HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32 + k as i32;
+                }
+            }
+            let (pill_r, clear_opt) =
+                minimal_hotkey_rects(ctx.has_minimal_hotkey, ctx.recording_hotkey);
+            if in_rect(x, y, pill_r) {
+                return HIT_HOTKEY_MINIMAL;
+            }
+            if let Some(clr) = clear_opt {
+                if in_rect(x, y, clr) {
+                    return HIT_HOTKEY_CLEAR;
                 }
             }
             HIT_NONE
@@ -2863,6 +3167,8 @@ mod tests {
             bg_style: 3,
             update_action_enabled: true,
             update_downloading: false,
+            has_minimal_hotkey: true,
+            recording_hotkey: false,
         }
     }
 
@@ -2893,7 +3199,7 @@ mod tests {
                 HIT_NOTCH_STYLE_BASE + i as i32
             );
         }
-        for k in 0..4 {
+        for k in 0..NOTCH_SWITCH_COUNT {
             assert_eq!(
                 hit_test(
                     notch,
@@ -2907,17 +3213,19 @@ mod tests {
             hit_test(
                 notch,
                 350.,
-                NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 20.
+                NOTCH_SWITCH_CARD_Y + NOTCH_SWITCH_COUNT as f64 * NOTCH_SWITCH_ROW_H + 20.
             ),
             HIT_NONE
         );
-        assert!(NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 26. <= SET_WIN_H);
+        assert!(
+            NOTCH_SWITCH_CARD_Y + NOTCH_SWITCH_COUNT as f64 * NOTCH_SWITCH_ROW_H + 24. <= SET_WIN_H
+        );
 
         let general = ctx(SettingsSection::General);
-        for k in 0..3 {
+        for k in 0..GENERAL_ROWS.len() {
             assert_eq!(
                 hit_test(general, 350., SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H + 20.),
-                HIT_SWITCH_BASE + 4 + k as i32
+                HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32 + k as i32
             );
         }
         assert_eq!(
@@ -2934,6 +3242,8 @@ mod tests {
             bg_style: 5,
             update_action_enabled: false,
             update_downloading: false,
+            has_minimal_hotkey: true,
+            recording_hotkey: false,
         };
         let rects: Vec<_> = (0..BG_STYLE_COUNT).map(style_tile_rect).collect();
         for (i, &(x, y, w, h)) in rects.iter().enumerate() {
@@ -2969,6 +3279,8 @@ mod tests {
             bg_style: 3,
             update_action_enabled: true,
             update_downloading: false,
+            has_minimal_hotkey: true,
+            recording_hotkey: false,
         };
         let oled_layout = appearance_layout(oled.has_custom_image, oled.bg_style);
         assert!(oled_layout.blur_row_y.is_none());
@@ -3416,5 +3728,187 @@ mod tests {
         }
         assert_eq!(w.blur_th_t, 0.);
         assert_eq!(w.nav_hover.a, 0.);
+    }
+
+    #[test]
+    fn general_shortcuts_card_layout_and_hit_testing() {
+        assert!(SHORTCUT_CARD_Y + SHORTCUT_ROW_H + 26. <= SET_WIN_H);
+
+        let (pill, clear_opt) = minimal_hotkey_rects(true, false);
+        let clear = clear_opt.expect("clear button visible when hotkey set and not recording");
+        assert_eq!(pill.2, 134.);
+        assert_eq!(clear.2, 24.);
+        assert_eq!(clear.3, 24.);
+        assert!(pill.0 - (CONTENT_X + 14.) >= 200.);
+        assert!(pill.0 + pill.2 < clear.0);
+        assert!(clear.0 + clear.2 <= CONTENT_X + CONTENT_W - 14. + 0.01);
+
+        let (pill_empty, clear_empty) = minimal_hotkey_rects(false, false);
+        assert!(clear_empty.is_none());
+        assert!((pill_empty.0 + pill_empty.2 - (CONTENT_X + CONTENT_W - 14.)).abs() < 0.01);
+
+        let (pill_rec, clear_rec) = minimal_hotkey_rects(true, true);
+        assert!(clear_rec.is_none());
+        assert!((pill_rec.0 + pill_rec.2 - (CONTENT_X + CONTENT_W - 14.)).abs() < 0.01);
+
+        let mut g = ctx(SettingsSection::General);
+        g.has_minimal_hotkey = true;
+        g.recording_hotkey = false;
+        assert_eq!(
+            hit_test(g, pill.0 + pill.2 * 0.5, pill.1 + pill.3 * 0.5),
+            HIT_HOTKEY_MINIMAL
+        );
+        assert_eq!(
+            hit_test(g, clear.0 + clear.2 * 0.5, clear.1 + clear.3 * 0.5),
+            HIT_HOTKEY_CLEAR
+        );
+        assert_eq!(
+            hit_test(g, 350., SWITCH_CARD_Y + 3. * SWITCH_ROW_H + 20.),
+            HIT_NONE
+        );
+
+        g.has_minimal_hotkey = false;
+        assert_eq!(
+            hit_test(
+                g,
+                pill_empty.0 + pill_empty.2 * 0.5,
+                pill_empty.1 + pill_empty.3 * 0.5
+            ),
+            HIT_HOTKEY_MINIMAL
+        );
+        assert_eq!(
+            hit_test(g, clear.0 + clear.2 * 0.5, clear.1 + clear.3 * 0.5),
+            HIT_HOTKEY_MINIMAL
+        );
+    }
+
+    #[test]
+    fn settings_proc_recording_handles_syskeydown_esc_and_deactivate() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                100,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+
+            let mut s = crate::tests::create_test_state();
+            s.smoke = true;
+            s.scale = 1.0;
+            s.settings_win.open = true;
+            s.settings_win.set_section(SettingsSection::General);
+            SetWindowLongPtrW(hwnd, -21, &mut s as *mut State as isize);
+
+            // Clicking HIT_HOTKEY_MINIMAL enters recording mode.
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            assert!(s.settings_win.is_recording_hotkey());
+
+            // Esc cancels recording WITHOUT closing the Settings popup.
+            assert_eq!(settings_proc(hwnd, 0x0100, 0x1B, 0), 0);
+            assert!(!s.settings_win.is_recording_hotkey());
+            assert!(s.settings_win.is_open());
+
+            // WM_SYSKEYDOWN with Alt modifier key alone stays in recording mode without beep.
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            assert!(s.settings_win.is_recording_hotkey());
+            assert_eq!(settings_proc(hwnd, 0x0104, 0x12, 0), 0);
+            assert!(s.settings_win.is_recording_hotkey());
+
+            // Backspace clears the shortcut and stops recording.
+            assert_eq!(settings_proc(hwnd, 0x0100, 0x08, 0), 0);
+            assert!(!s.settings_win.is_recording_hotkey());
+            assert_eq!(s.settings.minimal_hotkey, None);
+
+            // WM_ACTIVATE (WA_INACTIVE = 0) cancels recording cleanly.
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            assert!(s.settings_win.is_recording_hotkey());
+            assert_eq!(settings_proc(hwnd, 0x0006, 0, 0), 0);
+            assert!(!s.settings_win.is_recording_hotkey());
+
+            // Switching tabs cancels recording cleanly.
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            assert!(s.settings_win.is_recording_hotkey());
+            SettingsWindow::handle_click(&mut s, HIT_NAV_BASE);
+            assert!(!s.settings_win.is_recording_hotkey());
+
+            // Clicking outside the pill while recording cancels recording cleanly and wakes motion.
+            s.settings_win.set_section(SettingsSection::General);
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            s.pace
+                .store(crate::PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+            assert!(s.settings_win.is_recording_hotkey());
+            let pack =
+                |x: i16, y: i16| -> isize { ((y as u16 as isize) << 16) | (x as u16 as isize) };
+            let outside_l = pack(240, 290);
+            settings_proc(hwnd, 0x0201, 0, outside_l);
+            assert!(!s.settings_win.is_recording_hotkey());
+            assert_eq!(
+                s.pace.load(std::sync::atomic::Ordering::Relaxed),
+                crate::PACE_MOTION
+            );
+
+            // Recording Alt+M accepts cleanly, and WM_SYSCHAR / WM_SYSKEYUP return 0 (no beep).
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            assert_eq!(settings_proc(hwnd, 0x0105, 0x12, 0), 0);
+            SettingsWindow::handle_record_key(&mut s, settings::MOD_ALT, b'M' as u32);
+            assert!(!s.settings_win.is_recording_hotkey());
+            assert!(s.settings_win.hotkey_error.is_none());
+            assert_eq!(
+                s.settings.minimal_hotkey,
+                Some(settings::Hotkey {
+                    mods: settings::MOD_ALT,
+                    vk: b'M' as u32,
+                })
+            );
+            assert_eq!(settings_proc(hwnd, 0x0106, b'm' as usize, 0), 0);
+
+            // Alt+F4 cancels recording cleanly without pinning a stale error message.
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            SettingsWindow::handle_record_key(&mut s, settings::MOD_ALT, 0x73);
+            assert!(!s.settings_win.is_recording_hotkey());
+            assert!(s.settings_win.hotkey_error.is_none());
+            assert_eq!(
+                s.settings.minimal_hotkey,
+                Some(settings::Hotkey {
+                    mods: settings::MOD_ALT,
+                    vk: b'M' as u32,
+                })
+            );
+
+            // Win+Ctrl+M is rejected (keeps recording active, sets hint, wakes motion, keeps chord).
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            s.pace
+                .store(crate::PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+            SettingsWindow::handle_record_key(
+                &mut s,
+                settings::MOD_WIN | settings::MOD_CONTROL,
+                b'M' as u32,
+            );
+            assert!(s.settings_win.is_recording_hotkey());
+            assert!(s.settings_win.hotkey_error.is_some());
+            assert_eq!(
+                s.pace.load(std::sync::atomic::Ordering::Relaxed),
+                crate::PACE_MOTION
+            );
+
+            // Hiding Settings clears stale hotkey_error.
+            s.settings_win.recording_hotkey = false;
+            s.settings_win.hotkey_error = Some("Shortcut is already in use by another app.");
+            s.settings_win.begin_hide();
+            assert!(s.settings_win.hotkey_error.is_none());
+
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
     }
 }

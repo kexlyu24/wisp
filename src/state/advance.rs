@@ -376,8 +376,8 @@ impl State {
             let b = spring(&mut self.agenda_t, &mut self.agenda_v, 1., 14., 1., dt);
             a || b
         };
-        // Minimal mode: the closed notch shrinks to a sliver at the top edge while it would cover a window.
-        let mini_target = if self.covered && !self.expanded {
+        // Minimal mode: manual always-sliver or auto-minimal when covering a window.
+        let mini_target = if self.is_minimal_active() && !self.expanded {
             1.
         } else {
             0.

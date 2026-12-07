@@ -2,12 +2,41 @@
 
 use crate::*;
 
+pub(crate) const HOTKEY_ID_MINIMAL: i32 = 1;
+
+/// Whether turning manual Minimal mode OFF should provisionally seed `covered = true`
+/// while Auto minimal mode runs an immediate background cover check, preventing a bounce-open
+/// flash and ensuring the 3 interior sliver rects are sampled.
+pub(crate) fn should_seed_auto_cover_handoff(
+    auto_minimal: bool,
+    fullscreen_none: bool,
+    check_allowed: bool,
+    mini_t: f64,
+    has_cover_worker: bool,
+) -> bool {
+    auto_minimal && fullscreen_none && check_allowed && mini_t > 0.5 && has_cover_worker
+}
+
+/// Pure resolution of attempting to replace the Minimal mode hotkey (`prev` -> `next`).
+pub(crate) fn apply_hotkey_update_result(
+    prev: Option<settings::Hotkey>,
+    next: Option<settings::Hotkey>,
+    register_ok: bool,
+) -> (Option<settings::Hotkey>, bool) {
+    match next {
+        None => (None, true),
+        Some(hk) if register_ok => (Some(hk), true),
+        Some(_) => (prev, false),
+    }
+}
+
 impl State {
     /// Whether the switch for `item` (a `tray::item` id) is on.
     pub(crate) fn setting_on(&self, item: usize) -> bool {
         use tray::item::*;
         match item {
             OPEN_ON_HOVER => self.settings.open_on_hover,
+            MINIMAL_MANUAL => self.settings.minimal_mode,
             MINIMAL => self.settings.minimal_when_covering,
             COLLAPSED_LYRICS => self.settings.collapsed_lyrics,
             NOTIFICATIONS => self.settings.notifications,
@@ -38,11 +67,50 @@ impl State {
             FOLLOW_ANIMATIONS => {
                 self.settings.follow_windows_animations = !self.settings.follow_windows_animations
             }
-            MINIMAL => self.settings.minimal_when_covering = !self.settings.minimal_when_covering,
+            MINIMAL_MANUAL => {
+                self.settings.minimal_mode = !self.settings.minimal_mode;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                self.cover_in_flight = false;
+                self.cover_gen = self.cover_gen.wrapping_add(1);
+                if self.settings.minimal_mode {
+                    self.covered = false;
+                    self.cover_immediate = false;
+                } else if self.settings.minimal_when_covering {
+                    self.cover_checked = None;
+                    self.cover_immediate = true;
+                    if should_seed_auto_cover_handoff(
+                        self.settings.minimal_when_covering,
+                        self.fullscreen_mode == FullscreenMode::None,
+                        cover_check_allowed(self.expanded, self.progress, self.notice.is_some()),
+                        self.mini_t,
+                        self.cover_worker.is_some(),
+                    ) {
+                        self.covered = true;
+                        self.cover_w = self.col_base_w();
+                    }
+                }
+                self.wake_motion();
+            }
+            MINIMAL => {
+                self.settings.minimal_when_covering = !self.settings.minimal_when_covering;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                self.cover_in_flight = false;
+                self.cover_gen = self.cover_gen.wrapping_add(1);
+                if self.settings.minimal_when_covering {
+                    self.cover_checked = None;
+                    self.cover_immediate = true;
+                } else {
+                    self.covered = false;
+                    self.cover_immediate = false;
+                }
+                self.wake_motion();
+            }
             _ => return,
         }
         self.apply_settings();
-        if !self.smoke {
+        if !self.smoke && !cfg!(test) {
             self.settings.save();
         }
         if !self.settings.notifications {
@@ -52,7 +120,7 @@ impl State {
             self.notices.clear();
             self.notice_until = None;
             self.notif_history.clear();
-        } else if !self.smoke && self.notify_rx.is_none() {
+        } else if !self.smoke && !cfg!(test) && self.notify_rx.is_none() {
             let (rx, stop) = notify::start(None);
             self.notify_rx = Some(rx);
             self.notify_stop = Some(stop);
@@ -60,6 +128,104 @@ impl State {
         if !hwnd.is_null() {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
+    }
+
+    /// Unregisters the Minimal mode global hotkey if currently registered.
+    pub(crate) unsafe fn suspend_minimal_hotkey(&mut self, hwnd: Hwnd) {
+        if self.minimal_hotkey_registered.take().is_some() && !hwnd.is_null() {
+            UnregisterHotKey(hwnd, HOTKEY_ID_MINIMAL);
+        }
+    }
+
+    /// Synchronizes OS global hotkey registration with `self.settings.minimal_hotkey`.
+    /// No-op in smoke mode or without an HWND.
+    pub(crate) unsafe fn sync_minimal_hotkey(&mut self, hwnd: Hwnd) -> bool {
+        if self.smoke || hwnd.is_null() {
+            return true;
+        }
+        self.suspend_minimal_hotkey(hwnd);
+        let Some(hk) = self.settings.minimal_hotkey else {
+            self.minimal_hotkey_conflict = false;
+            return true;
+        };
+        let ok = RegisterHotKey(
+            hwnd,
+            HOTKEY_ID_MINIMAL,
+            hk.mods | settings::MOD_NOREPEAT,
+            hk.vk,
+        ) != 0;
+        if ok {
+            self.minimal_hotkey_registered = Some(hk);
+            self.minimal_hotkey_conflict = false;
+            true
+        } else {
+            self.minimal_hotkey_conflict = true;
+            diagnostics::info(
+                "hotkey",
+                "Minimal mode global hotkey could not be registered (already in use)",
+            );
+            false
+        }
+    }
+
+    /// Attempts to change and persist the Minimal mode global hotkey. On OS conflict, keeps and
+    /// restores the previously configured hotkey.
+    pub(crate) unsafe fn try_set_minimal_hotkey(
+        &mut self,
+        hwnd: Hwnd,
+        next: Option<settings::Hotkey>,
+    ) -> bool {
+        if self.smoke || hwnd.is_null() {
+            self.settings.minimal_hotkey = next;
+            self.minimal_hotkey_conflict = false;
+            if !self.smoke && !cfg!(test) {
+                self.settings.save();
+            }
+            return true;
+        }
+        let prev = self.settings.minimal_hotkey;
+        self.suspend_minimal_hotkey(hwnd);
+        let register_ok = match next {
+            None => true,
+            Some(hk) => {
+                RegisterHotKey(
+                    hwnd,
+                    HOTKEY_ID_MINIMAL,
+                    hk.mods | settings::MOD_NOREPEAT,
+                    hk.vk,
+                ) != 0
+            }
+        };
+        let (final_hk, accepted) = apply_hotkey_update_result(prev, next, register_ok);
+        if accepted {
+            self.settings.minimal_hotkey = final_hk;
+            self.minimal_hotkey_registered = final_hk;
+            self.minimal_hotkey_conflict = false;
+            if !self.smoke && !cfg!(test) {
+                self.settings.save();
+            }
+            true
+        } else {
+            self.settings.minimal_hotkey = prev;
+            self.sync_minimal_hotkey(hwnd);
+            false
+        }
+    }
+
+    /// Handles a `WM_HOTKEY` trigger for manual Minimal mode.
+    pub(crate) unsafe fn handle_minimal_hotkey(&mut self, hwnd: Hwnd) -> bool {
+        if self.smoke
+            || self.menu_active
+            || self.modal_dialog_open
+            || self.settings_win.is_recording_hotkey()
+        {
+            return false;
+        }
+        self.change_setting(hwnd, tray::item::MINIMAL_MANUAL);
+        if self.settings_win.is_open() {
+            self.settings_win.request_paint();
+        }
+        true
     }
     pub(crate) fn has_custom_image(&self) -> bool {
         self.bg_custom_exists || self.bg_custom_pixels.is_some()

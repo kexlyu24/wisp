@@ -2,6 +2,20 @@
 
 All notable changes to Wisp in this development checkpoint are documented in this file.
 
+## [0.3.1] - 2026-12-07
+
+### Added
+- **Lightweight Windows per-user installer & single-instance protection** (by `@kexlyu24`, #73): adds an Inno Setup 6.7.4 per-user setup executable (`Wisp-<version>-windows-x64-setup.exe`, ~2.8 MB, no UAC prompt) installing `wisp.exe` to `%LOCALAPPDATA%\Wisp\wisp.exe` with Start Menu shortcut, opt-in Desktop shortcut, default-on *Start with Windows*, and a clean Windows **Settings → Installed apps** uninstaller (asking before removing `%APPDATA%\Wisp`). Future updates stay 100% handled by the in-app one-click updater, which automatically syncs `DisplayVersion` in Installed apps (`settings::sync_installed_version`). Also adds a single-instance mutex (`Local\WispNotchSingleInstance`) + `WM_WISP_ACTIVATE` handoff so launching Wisp while already running reveals the active notch (~3 s on normal desktop, ignored during fullscreen games) instead of spawning duplicate instances.
+- **Separate manual Minimal mode, Auto minimal mode & global hotkey** (by `@kexlyu24`, #74): splits Minimal mode in **Settings → Notch** into two independent switches—**Minimal mode** (`minimal_mode=0|1`, manual always-sliver, default off) and **Auto minimal mode** (`minimal_when_covering=0|1`, automatic shrink over browser tabs/content, default on)—and adds a zero-hook Win32 `RegisterHotKey` (`MOD_NOREPEAT`) global shortcut (default **`Ctrl+Alt+M`**) to toggle manual Minimal mode from any app without altering Auto minimal mode. Configurable or clearable to `Not set` (`minimal_hotkey=none`) in **Settings → General → SHORTCUTS**.
+
+### Fixed
+- **Auto minimal mode cover-detection bugs** (by `@kexlyu24`, #74): centers the collapsed Island cover footprint via `island::compute_island_geometry` (including asymmetric 1-bubble centering and mirroring unshrunk bubble slots while shrunk) with outer sample strips clear of Wisp's shifted pill and circular side bubbles; guards `update_cover` while an expanded panel is closing (`progress > 0.005`) or a toast is active so DWM `BitBlt` never self-captures Wisp's own UI; releases sticky `cover_w` back to `col_base_w()` when collapsed lyrics are inactive; seamlessly hands off manual Minimal OFF → Auto minimal ON without a bounce-open flash; and updates `covers_window` to use `visible_window_rect` while skipping Wisp's Settings popup and transient shell overlay classes.
+
+### Known limitations
+- Clients running `0.2.2` through `0.3.0` can auto-update directly to `0.3.1` via Settings → Updates (HTTPS + SHA-256). Clients on `0.2.1` or older still need to download the installer or ZIP once to switch to the HTTPS + SHA-256 updater.
+- WhatsApp Web image drops are not supported (blob URLs / virtual-file data).
+- Apple Music's volume adapter only detects the app; it does not change the volume yet.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

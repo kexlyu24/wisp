@@ -4,9 +4,26 @@ use crate::*;
 
 pub(crate) const WM_SETTINGS_IMPORT_BG: u32 = 0x8009;
 pub(crate) const WM_QUICK_BROWSE: u32 = 0x800A;
+pub(crate) const WM_HOTKEY: u32 = 0x0312;
+pub(crate) const WM_WISP_ACTIVATE: u32 = 0x800B;
 
 pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     let ptr = GetWindowLongPtrW(hwnd, -21) as *mut State;
+    if msg == WM_HOTKEY && !ptr.is_null() {
+        // Avoid aliasing `&mut State` while `TrackPopupMenu` or a modal dialog holds the UI loop.
+        if w as i32 == HOTKEY_ID_MINIMAL && !(*ptr).menu_active && !(*ptr).modal_dialog_open {
+            let s = &mut *ptr;
+            s.handle_minimal_hotkey(hwnd);
+        }
+        return 0;
+    }
+    if msg == WM_WISP_ACTIVATE && !ptr.is_null() {
+        if !(*ptr).menu_active && !(*ptr).modal_dialog_open {
+            let s = &mut *ptr;
+            s.handle_second_instance_activate(hwnd, std::time::Instant::now());
+        }
+        return 0;
+    }
     if msg == WM_SETTINGS_IMPORT_BG && !ptr.is_null() {
         let owner = {
             let s = &mut *ptr;
@@ -2189,6 +2206,7 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                 return 0;
             }
             2 => {
+                s.suspend_minimal_hotkey(hwnd);
                 if !s.smoke && s.shelf_dirty && s.shelf_load_rx.is_none() {
                     s.shelf_dirty = false;
                     let data = serialize_shelf(&s.shelf_items);
