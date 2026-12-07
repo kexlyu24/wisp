@@ -3859,7 +3859,7 @@ fn single_instance_policy_skips_smoke_and_helper_modes() {
 #[test]
 fn second_instance_activate_respects_fullscreen_and_existing_expansion() {
     let now = std::time::Instant::now();
-    let mut s = unsafe { State::new(null_mut(), true, null_mut()) };
+    let mut s = create_test_state();
     s.pace
         .store(PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
 
