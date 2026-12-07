@@ -237,6 +237,21 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                     _ => {}
                 }
                 let updater_changed = s.updater.poll();
+                if !s.smoke && s.updater.take_auto_install() {
+                    match s.updater.install() {
+                        Ok(()) => {
+                            s.settings_win.hide();
+                            PostMessageW(hwnd, 0x0010, 0, 0);
+                            return 0;
+                        }
+                        Err(e) => {
+                            s.updater.status = e;
+                            if s.settings_win.is_open() {
+                                s.settings_win.request_paint();
+                            }
+                        }
+                    }
+                }
                 s.ticks += 1;
                 while let Ok(mut media) = s.receiver.try_recv() {
                     if !s.smoke {
