@@ -2,6 +2,30 @@
 
 All notable changes to Wisp in this development checkpoint are documented in this file.
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Floating Island pill mode & adaptive split side bubbles** (by `@kexlyu24`, #59): adds a **Notch shape** (**Notch** | **Island**) selector in Settings → Notch (`notch_style=0|1`) with a smooth spring transition (`island_t`), rendering a floating 4-corner pill (`10 pt` below the top edge, tucking flush to `y = 0` in Minimal mode) inside one click-through layered window (`src/island.rs`). Active secondary items split into circular `36×36` click-only side bubbles (right bubble for Music/Pomodoro, left bubble for unread Notifications): synced lyrics take priority over Pomodoro in the center pill, clicking the Music or Pomodoro bubble swaps the collapsed pill in place without opening the panel, and clicking the Notification bubble jumps straight to Notification Center.
+- **Opt-in Liquid Glass theme** (by `@kexlyu24`, #63, #65, #66): adds **Liquid Glass** to Settings → Appearance (3×2 grid) for both Classic Notch and Floating Island (`src/liquid_glass.rs`), with luminance-adaptive crystal clarity, desktop backdrop refraction and subtle RGB chromatic dispersion, directional specular rim highlights (with analytical SDF geometry keeping Classic Notch's top bezel edge unlit), and translucent glass controls. Covers the expanded panel, collapsed Notch and Floating Island, circular side bubbles (fading smoothly when tucked to the Minimal sliver), notification toasts, and iOS 26–style rounded-pill Notification Center cards (`18 pt` radius) with per-card refraction and hover-revealed frosted `×` close buttons. OLED remains the default.
+- **Windows executable metadata & application manifest** (by `@kexlyu24`, #67): embeds `VS_VERSION_INFO` (product name, description, and Cargo version) and `assets/icons/wisp.manifest` (`amd64`, `asInvoker`, Windows 10/11 compatibility, system DPI awareness) into `wisp.exe` via `build.rs`, failing the build if `windres` is unavailable, and verifies executable resources in Windows CI.
+
+### Changed
+- **One-click in-app updater** (by `@kexlyu24`, #69): replaces the two-click download-then-restart flow in Settings → Updates with a single-click **Update now** (or **Retry update**) action that downloads, verifies HTTPS + SHA-256 + x64 PE integrity, and automatically installs and restarts Wisp when ready. **Cancel** disarms auto-install safely, and **Restart & update** stays available as a fallback if installation fails.
+- **Compact collapsed pill widths & minimum glass blur** (by `@kexlyu24`, #59, #61): trims collapsed Notch and Island pill widths (`140×36 pt` idle clock, `232×36 pt` playing) while keeping the `36 pt` height and internal layout clear; enforces a minimum `1 px` blur radius (`1..=30 px`) for **Frost**, **Aura**, and **Slate** glass styles (**Image** keeps `0..=30 px`).
+
+### Improved
+- **Modular codebase refactor & README cleanup** (by `@kexlyu24`, #64, #68): splits monolithic `src/main.rs` (20,346 → 416 lines) into focused modules (`src/win32.rs`, `src/state/*`, `src/pages/*`, `src/anim.rs`, `src/backdrop.rs`, `src/pacing.rs`, `src/cover.rs`, `src/shelf_io.rs`, `src/text_cache.rs`, `src/draw.rs`, `src/paint.rs`, `src/wndproc.rs`, `src/tests.rs`) with no behavior change, and tightens `README.md` copy without emojis.
+
+### Fixed
+- **Frosted glass ghosting, blur stutter, and high-refresh animation jitter** (by `@kexlyu24`, #58, #66): migrates the GDI+ renderer to premultiplied `PixelFormat32bppPARGB` and `SrcOver` alpha compositing; captures behind-notch blur via the Windows Magnification API (`Magnification.dll` excluding Wisp's HWND) with adaptive ~30 FPS zero-alloc double buffering; holds `BackdropWorker`'s capture at full `DIB_H` with transient miss tolerance to stop expand-frame pop-in; commits window position, symmetric width, screen-locked page origin (`screen_locked_page_left`), and pixels atomically in `UpdateLayeredWindow` without per-frame `SetWindowPos` jitter; clamps wake-from-idle animation delta (`clamp_frame_dt` without slowing playback progress `play_pos`), skips fullscreen/z-order polling during active springs, and lowers the `DwmFlush` fallback threshold to `< 1 ms` for 165–240 Hz monitors.
+- **Collapsed lyrics clipping beside Island side bubbles** (by `@kexlyu24`, #60): limits the collapsed lyric width cap to when an unread Notification bubble is visible (`effective_lyric_cap`), allowing full lyric width (`620 pt`) beside Music/Pomodoro bubbles, and tightens collapsed lyric side margins (`50 → 44 pt`).
+- **Volume slider pop-in delay & abrupt hide on expand/collapse** (by `@kexlyu24`, #70): retains the last known volume/mute state across `AudioSessionVolumeAdapter` disconnects (Spotify, Chrome, Edge, SoundCloud) so reopening Now Playing shows the slider on frame 1 while refreshing off-thread; defers disconnect until collapse or tab-switch transitions settle; bypasses the 350 ms throttle during cold starts; and smoothly fades the slider in/out (`MusicAnim::vol_vis_t`) when volume attaches while the panel is already open.
+
+### Known limitations
+- Clients running `0.2.2`, `0.2.3`, or `0.2.4` can auto-update directly to `0.3.0` via Settings → Updates (HTTPS + SHA-256). Clients on `0.2.1` or older still need to download the ZIP once to switch to the HTTPS + SHA-256 updater.
+- WhatsApp Web image drops are not supported (blob URLs / virtual-file data).
+- Apple Music's volume adapter only detects the app; it does not change the volume yet.
+
 ## [0.2.4] - 2026-12-02
 
 ### Fixed

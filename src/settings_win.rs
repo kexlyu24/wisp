@@ -74,13 +74,17 @@ const GENERAL_ROWS: [(&str, &str); 3] = [
 ];
 
 const NAV_LABELS: [&str; 4] = ["Notch", "General", "Appearance", "Updates"];
-const BG_STYLE_NAMES: [&str; 5] = ["Frost", "Aura", "Slate", "OLED", "Image"];
-const BG_SWATCH_COLORS: [u32; 5] = [
+const BG_STYLE_NAMES: [&str; 6] = ["Frost", "Aura", "Slate", "OLED", "Image", "Liquid Glass"];
+const BG_STYLE_COUNT: usize = BG_STYLE_NAMES.len();
+const BG_STYLE_COLS: usize = 3;
+const BG_STYLE_ROWS: usize = BG_STYLE_COUNT.div_ceil(BG_STYLE_COLS);
+const BG_SWATCH_COLORS: [u32; BG_STYLE_COUNT] = [
     0x342d28, // Frost cool steel
     0x38212a, // Aura subtle plum
     0x2d2927, // Slate charcoal
     0x000000, // OLED pure black
     0x684b26, // Image blue-slate preview
+    0x302924, // Liquid Glass deep cool crystal
 ];
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -109,12 +113,16 @@ pub struct SettingsWindow {
     section_t: f64,
     section_v: f64,
     section_dir: f64,
-    style_t: f64,
-    style_v: f64,
+    style_col_t: f64,
+    style_col_v: f64,
+    style_row_t: f64,
+    style_row_v: f64,
     opacity_t: f64,
     opacity_v: f64,
     framing_t: f64,
     framing_v: f64,
+    notch_style_t: f64,
+    notch_style_v: f64,
     auto_switch_t: f64,
     auto_switch_v: f64,
     nav_hover: crate::HoverBox,
@@ -123,8 +131,10 @@ pub struct SettingsWindow {
     close_hover_v: f64,
     quit_hover: f64,
     quit_hover_v: f64,
-    style_hover: [f64; 5],
-    style_hover_v: [f64; 5],
+    notch_style_hover: [f64; 2],
+    notch_style_hover_v: [f64; 2],
+    style_hover: [f64; BG_STYLE_COUNT],
+    style_hover_v: [f64; BG_STYLE_COUNT],
     framing_hover: [f64; 3],
     framing_hover_v: [f64; 3],
     opacity_hover: [f64; 4],
@@ -164,12 +174,16 @@ impl SettingsWindow {
             section_t: 1.,
             section_v: 0.,
             section_dir: 1.,
-            style_t: 3.,
-            style_v: 0.,
+            style_col_t: 0.,
+            style_col_v: 0.,
+            style_row_t: 1.,
+            style_row_v: 0.,
             opacity_t: 3.,
             opacity_v: 0.,
             framing_t: 1.,
             framing_v: 0.,
+            notch_style_t: 0.,
+            notch_style_v: 0.,
             auto_switch_t: 0.,
             auto_switch_v: 0.,
             nav_hover: crate::HoverBox::default(),
@@ -178,8 +192,10 @@ impl SettingsWindow {
             close_hover_v: 0.,
             quit_hover: 0.,
             quit_hover_v: 0.,
-            style_hover: [0.; 5],
-            style_hover_v: [0.; 5],
+            notch_style_hover: [0.; 2],
+            notch_style_hover_v: [0.; 2],
+            style_hover: [0.; BG_STYLE_COUNT],
+            style_hover_v: [0.; BG_STYLE_COUNT],
             framing_hover: [0.; 3],
             framing_hover_v: [0.; 3],
             opacity_hover: [0.; 4],
@@ -249,8 +265,10 @@ impl SettingsWindow {
         self.close_hover_v = 0.;
         self.quit_hover = 0.;
         self.quit_hover_v = 0.;
-        self.style_hover = [0.; 5];
-        self.style_hover_v = [0.; 5];
+        self.notch_style_hover = [0.; 2];
+        self.notch_style_hover_v = [0.; 2];
+        self.style_hover = [0.; BG_STYLE_COUNT];
+        self.style_hover_v = [0.; BG_STYLE_COUNT];
         self.framing_hover = [0.; 3];
         self.framing_hover_v = [0.; 3];
         self.opacity_hover = [0.; 4];
@@ -271,22 +289,29 @@ impl SettingsWindow {
         self.auto_switch_v = 0.;
     }
 
-    fn snap_visuals(&mut self, bg_style: u32, bg_opacity: u32, bg_pos: u32) {
+    fn snap_visuals(&mut self, notch_style: u32, bg_style: u32, bg_opacity: u32, bg_pos: u32) {
         self.nav_y = NAV_Y0 + self.section as usize as f64 * NAV_STEP;
         self.nav_v = 0.;
         self.section_t = 1.;
         self.section_v = 0.;
-        self.style_t = style_index(bg_style);
-        self.style_v = 0.;
+        self.notch_style_t = notch_style.min(1) as f64;
+        self.notch_style_v = 0.;
+        let (style_col, style_row) = style_grid_pos(bg_style);
+        self.style_col_t = style_col;
+        self.style_col_v = 0.;
+        self.style_row_t = style_row;
+        self.style_row_v = 0.;
         self.opacity_t = opacity_index(bg_opacity);
         self.opacity_v = 0.;
         self.framing_t = framing_index(bg_pos);
         self.framing_v = 0.;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn advance(
         &mut self,
         auto_on: bool,
+        notch_style: u32,
         bg_style: u32,
         bg_opacity: u32,
         bg_pos: u32,
@@ -302,7 +327,8 @@ impl SettingsWindow {
         );
         let open_goal = if self.open { 1. } else { 0. };
         let nav_goal = NAV_Y0 + self.section as usize as f64 * NAV_STEP;
-        let style_goal = style_index(bg_style);
+        let notch_style_goal = notch_style.min(1) as f64;
+        let (style_col_goal, style_row_goal) = style_grid_pos(bg_style);
         let opacity_goal = opacity_index(bg_opacity);
         let framing_goal = framing_index(bg_pos);
 
@@ -322,9 +348,19 @@ impl SettingsWindow {
                 self.section_v = 0.;
                 moving = true;
             }
-            if self.style_t != style_goal || self.style_v != 0. {
-                self.style_t = style_goal;
-                self.style_v = 0.;
+            if self.notch_style_t != notch_style_goal || self.notch_style_v != 0. {
+                self.notch_style_t = notch_style_goal;
+                self.notch_style_v = 0.;
+                moving = true;
+            }
+            if self.style_col_t != style_col_goal || self.style_col_v != 0. {
+                self.style_col_t = style_col_goal;
+                self.style_col_v = 0.;
+                moving = true;
+            }
+            if self.style_row_t != style_row_goal || self.style_row_v != 0. {
+                self.style_row_t = style_row_goal;
+                self.style_row_v = 0.;
                 moving = true;
             }
             if self.opacity_t != opacity_goal || self.opacity_v != 0. {
@@ -344,9 +380,25 @@ impl SettingsWindow {
                 moving |=
                     crate::spring(&mut self.section_t, &mut self.section_v, 1., 22., 0.88, dt);
                 moving |= crate::spring(
-                    &mut self.style_t,
-                    &mut self.style_v,
-                    style_goal,
+                    &mut self.notch_style_t,
+                    &mut self.notch_style_v,
+                    notch_style_goal,
+                    24.,
+                    0.85,
+                    dt,
+                );
+                moving |= crate::spring(
+                    &mut self.style_col_t,
+                    &mut self.style_col_v,
+                    style_col_goal,
+                    24.,
+                    0.85,
+                    dt,
+                );
+                moving |= crate::spring(
+                    &mut self.style_row_t,
+                    &mut self.style_row_v,
+                    style_row_goal,
                     24.,
                     0.85,
                     dt,
@@ -401,9 +453,9 @@ impl SettingsWindow {
                         let k = (hit - HIT_SWITCH_BASE) as f64;
                         Some((
                             CONTENT_X + 4.,
-                            SWITCH_CARD_Y + k * SWITCH_ROW_H + 4.,
+                            NOTCH_SWITCH_CARD_Y + k * NOTCH_SWITCH_ROW_H + 4.,
                             CONTENT_W - 8.,
-                            SWITCH_ROW_H - 8.,
+                            NOTCH_SWITCH_ROW_H - 8.,
                         ))
                     }
                     SettingsSection::General
@@ -463,8 +515,22 @@ impl SettingsWindow {
                 reduced_motion,
                 dt,
             );
+            let on_notch = self.section == SettingsSection::Notch;
+            for i in 0..2 {
+                let hit = HIT_NOTCH_STYLE_BASE + i as i32;
+                let hot = on_notch && (self.hover == hit || self.pressed == hit);
+                moving |= crate::spring_to(
+                    &mut self.notch_style_hover[i],
+                    &mut self.notch_style_hover_v[i],
+                    if hot { 1. } else { 0. },
+                    26.,
+                    0.86,
+                    reduced_motion,
+                    dt,
+                );
+            }
             let on_app = self.section == SettingsSection::Appearance;
-            for i in 0..5 {
+            for i in 0..BG_STYLE_COUNT {
                 let hit = HIT_BG_STYLE_BASE + i as i32;
                 let hot = on_app && (self.hover == hit || self.pressed == hit);
                 moving |= crate::spring_to(
@@ -679,6 +745,7 @@ impl SettingsWindow {
             state.settings_win.open_v = 0.;
             state.settings_win.snap_auto_switch(state.updater.auto);
             state.settings_win.snap_visuals(
+                state.settings.notch_style,
                 state.settings.bg_style,
                 state.settings.bg_opacity,
                 state.settings.bg_pos,
@@ -690,6 +757,7 @@ impl SettingsWindow {
         state.snap_switches();
         state.settings_win.snap_auto_switch(state.updater.auto);
         state.settings_win.snap_visuals(
+            state.settings.notch_style,
             state.settings.bg_style,
             state.settings.bg_opacity,
             state.settings.bg_pos,
@@ -862,7 +930,21 @@ impl SettingsWindow {
                 let item = SETTING_ROWS[(h - HIT_SWITCH_BASE) as usize].1;
                 state.change_setting(main_hwnd, item);
             }
-            h if (HIT_BG_STYLE_BASE..HIT_BG_STYLE_BASE + 5).contains(&h) => {
+            h if (HIT_NOTCH_STYLE_BASE..HIT_NOTCH_STYLE_BASE + 2).contains(&h) => {
+                let next = (h - HIT_NOTCH_STYLE_BASE) as u32;
+                if state.settings.notch_style != next {
+                    state.settings.notch_style = next;
+                    state.apply_settings();
+                    if !state.smoke {
+                        state.settings.save();
+                    }
+                    state.wake_motion();
+                    if !main_hwnd.is_null() {
+                        InvalidateRect(main_hwnd, std::ptr::null(), 0);
+                    }
+                }
+            }
+            h if (HIT_BG_STYLE_BASE..HIT_BG_STYLE_BASE + BG_STYLE_COUNT as i32).contains(&h) => {
                 let style = (h - HIT_BG_STYLE_BASE) as u32;
                 if style == 4 && !state.has_custom_image() {
                     if !state.smoke && !main_hwnd.is_null() {
@@ -870,6 +952,8 @@ impl SettingsWindow {
                     }
                 } else {
                     state.settings.bg_style = style;
+                    state.settings.bg_blur =
+                        crate::settings::effective_bg_blur(style, state.settings.bg_blur);
                     if style == 4 {
                         if state.bg_custom_pixels.is_none() && state.bg_custom_exists {
                             state.reload_custom_bg();
@@ -1167,7 +1251,7 @@ impl SettingsWindow {
                 draw_c_text(0, "Notch", WHITE, CONTENT_X, 56., CONTENT_W, 22., false);
                 draw_c_text(
                     3,
-                    "How the dynamic notch expands, hides, and shows live info.",
+                    "How the dynamic notch looks, expands, hides, and shows live info.",
                     SECONDARY,
                     CONTENT_X,
                     79.,
@@ -1175,21 +1259,69 @@ impl SettingsWindow {
                     16.,
                     false,
                 );
+                draw_c_text(3, "STYLE", SECONDARY, CONTENT_X + 4., 98., 160., 14., false);
+                r.round(
+                    CONTENT_X,
+                    cy_off(NOTCH_STYLE_CARD_Y),
+                    CONTENT_W,
+                    OPT_ROW_H,
+                    12.,
+                    cf(CARD_BG),
+                );
+                draw_c_text(
+                    7,
+                    "Notch shape",
+                    WHITE,
+                    CONTENT_X + 14.,
+                    NOTCH_STYLE_CARD_Y + 12.,
+                    140.,
+                    20.,
+                    false,
+                );
+                const SHAPES: [(&str, u32); 2] = [("Notch", 0), ("Island", 1)];
+                for i in 0..SHAPES.len() {
+                    let pr = notch_style_pill_rect(i);
+                    let bg = blend_color(
+                        WIN_BG,
+                        rgb(46, 46, 52),
+                        sw.notch_style_hover[i].clamp(0., 1.),
+                    );
+                    r.round(pr.0, cy_off(pr.1), pr.2, pr.3, 12., cf(bg));
+                }
+                let sp0 = notch_style_pill_rect(0);
+                let sp1 = notch_style_pill_rect(1);
+                let sx = sp0.0 + sw.notch_style_t.clamp(0., 1.) * (sp1.0 - sp0.0);
+                r.round(sx, cy_off(sp0.1), sp0.2, sp0.3, 12., cf(rgb(62, 62, 68)));
+                for (i, &(lbl, val)) in SHAPES.iter().enumerate() {
+                    let pr = notch_style_pill_rect(i);
+                    let active = state.settings.notch_style == val;
+                    let h = sw.notch_style_hover[i].clamp(0., 1.);
+                    draw_c_text(
+                        3,
+                        lbl,
+                        blend_color(SECONDARY, WHITE, if active { 1. } else { h }),
+                        pr.0,
+                        pr.1,
+                        pr.2,
+                        pr.3,
+                        true,
+                    );
+                }
                 draw_c_text(
                     3,
                     "BEHAVIOR",
                     SECONDARY,
                     CONTENT_X + 4.,
-                    102.,
+                    166.,
                     160.,
                     14.,
                     false,
                 );
                 r.round(
                     CONTENT_X,
-                    cy_off(SWITCH_CARD_Y),
+                    cy_off(NOTCH_SWITCH_CARD_Y),
                     CONTENT_W,
-                    4. * SWITCH_ROW_H,
+                    4. * NOTCH_SWITCH_ROW_H,
                     12.,
                     cf(CARD_BG),
                 );
@@ -1209,13 +1341,13 @@ impl SettingsWindow {
                     );
                 }
                 for (k, &(title, sub)) in NOTCH_ROWS.iter().enumerate() {
-                    let ry = SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H;
+                    let ry = NOTCH_SWITCH_CARD_Y + k as f64 * NOTCH_SWITCH_ROW_H;
                     draw_c_text(
                         7,
                         title,
                         WHITE,
                         CONTENT_X + 14.,
-                        ry + 9.,
+                        ry + 7.,
                         CONTENT_W - 74.,
                         18.,
                         false,
@@ -1225,20 +1357,20 @@ impl SettingsWindow {
                         sub,
                         SECONDARY,
                         CONTENT_X + 14.,
-                        ry + 29.,
+                        ry + 26.,
                         CONTENT_W - 74.,
                         16.,
                         false,
                     );
                     draw_c_switch(
                         CONTENT_X + CONTENT_W - 50.,
-                        ry + (SWITCH_ROW_H - 20.) / 2.,
+                        ry + (NOTCH_SWITCH_ROW_H - 20.) / 2.,
                         state.switch_t[k],
                     );
                     if k < 3 {
                         r.round(
                             CONTENT_X + 14.,
-                            cy_off(ry + SWITCH_ROW_H - 1.),
+                            cy_off(ry + NOTCH_SWITCH_ROW_H - 1.),
                             CONTENT_W - 14.,
                             1.,
                             0.,
@@ -1251,7 +1383,7 @@ impl SettingsWindow {
                     "Changes save automatically.",
                     TERTIARY,
                     CONTENT_X + 4.,
-                    SWITCH_CARD_Y + 4. * SWITCH_ROW_H + 10.,
+                    NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 10.,
                     CONTENT_W,
                     16.,
                     false,
@@ -1354,9 +1486,16 @@ impl SettingsWindow {
                     22.,
                     false,
                 );
+                let appearance_sub = if state.settings.bg_style
+                    == crate::settings::BG_STYLE_LIQUID_GLASS
+                {
+                    "Panel backdrop theme, frost blur, and opacity. Liquid Glass also styles the closed pill."
+                } else {
+                    "Panel backdrop theme, frost blur, and opacity. Closed notch stays pure black."
+                };
                 draw_c_text(
                     3,
-                    "Panel backdrop theme, frost blur, and opacity. Closed notch stays pure black.",
+                    appearance_sub,
                     SECONDARY,
                     CONTENT_X,
                     79.,
@@ -1383,7 +1522,7 @@ impl SettingsWindow {
                     cf(CARD_BG),
                 );
                 // Smooth hover fills behind the gliding active style tile highlight
-                for i in 0..BG_STYLE_NAMES.len() {
+                for i in 0..BG_STYLE_COUNT {
                     let tr = style_tile_rect(i);
                     let h = sw.style_hover[i].clamp(0., 1.);
                     if h > 0.005 {
@@ -1399,11 +1538,15 @@ impl SettingsWindow {
                     }
                 }
                 let tr0 = style_tile_rect(0);
-                let tr1 = style_tile_rect(1);
-                let style_x = tr0.0 + sw.style_t.clamp(0., 4.) * (tr1.0 - tr0.0);
+                let tr_col1 = style_tile_rect(1);
+                let tr_row1 = style_tile_rect(BG_STYLE_COLS);
+                let style_x = tr0.0
+                    + sw.style_col_t.clamp(0., (BG_STYLE_COLS - 1) as f64) * (tr_col1.0 - tr0.0);
+                let style_y = tr0.1
+                    + sw.style_row_t.clamp(0., (BG_STYLE_ROWS - 1) as f64) * (tr_row1.1 - tr0.1);
                 r.round(
                     style_x,
-                    cy_off(tr0.1),
+                    cy_off(style_y),
                     tr0.2,
                     tr0.3,
                     8.,
@@ -1411,7 +1554,7 @@ impl SettingsWindow {
                 );
                 r.stroke_round(
                     style_x + 0.5,
-                    cy_off(tr0.1) + 0.5,
+                    cy_off(style_y) + 0.5,
                     tr0.2 - 1.,
                     tr0.3 - 1.,
                     8.,
@@ -1422,23 +1565,29 @@ impl SettingsWindow {
                     let tr = style_tile_rect(i);
                     let active = state.settings.bg_style == i as u32;
                     let h = sw.style_hover[i].clamp(0., 1.);
-                    r.round(
-                        tr.0 + 6.,
-                        cy_off(tr.1 + 5.),
-                        tr.2 - 12.,
-                        24.,
-                        5.,
-                        cf(BG_SWATCH_COLORS[i]),
-                    );
+                    let sw_x = tr.0 + 7.;
+                    let sw_y = cy_off(tr.1 + 7.);
+                    r.round(sw_x, sw_y, 26., 22., 5., cf(BG_SWATCH_COLORS[i]));
+                    if i as u32 == crate::settings::BG_STYLE_LIQUID_GLASS {
+                        r.stroke_round(
+                            sw_x + 0.5,
+                            sw_y + 0.5,
+                            25.,
+                            21.,
+                            5.,
+                            1.1,
+                            cf(rgb(170, 178, 192)),
+                        );
+                    }
                     draw_c_text(
                         3,
                         name,
                         blend_color(SECONDARY, WHITE, if active { 1. } else { h }),
-                        tr.0,
-                        tr.1 + 32.,
-                        tr.2,
+                        tr.0 + 39.,
+                        tr.1 + 10.,
+                        tr.2 - 44.,
                         16.,
-                        true,
+                        false,
                     );
                 }
 
@@ -1578,10 +1727,15 @@ impl SettingsWindow {
                         18.,
                         false,
                     );
-                    let readout = if state.settings.bg_blur == 0 {
+                    let min_blur = crate::settings::min_blur_for_style(state.settings.bg_style);
+                    let blur_val = crate::settings::effective_bg_blur(
+                        state.settings.bg_style,
+                        state.settings.bg_blur,
+                    );
+                    let readout = if blur_val == 0 {
                         "None".to_string()
                     } else {
-                        format!("{} px", state.settings.bg_blur)
+                        format!("{} px", blur_val)
                     };
                     draw_c_text(
                         3,
@@ -1596,7 +1750,8 @@ impl SettingsWindow {
                     let bt = sw.blur_th_t.clamp(0., 1.);
                     let th = 4. + 2. * bt;
                     let track_y = cy_off(ry + 36.);
-                    let frac = (state.settings.bg_blur as f64 / 30.).clamp(0., 1.);
+                    let frac =
+                        ((blur_val - min_blur) as f64 / (30 - min_blur) as f64).clamp(0., 1.);
                     let thumb_x = BLUR_TRACK_X0 + frac * (BLUR_TRACK_X1 - BLUR_TRACK_X0);
                     r.round(
                         BLUR_TRACK_X0,
@@ -1794,8 +1949,8 @@ impl SettingsWindow {
                     updater::Phase::Checking => "Checking...",
                     updater::Phase::Downloading => "Downloading...",
                     updater::Phase::Ready => "Restart & update",
-                    updater::Phase::Available => "Download update",
-                    updater::Phase::Error if u.release.is_some() => "Retry download",
+                    updater::Phase::Available => "Update now",
+                    updater::Phase::Error if u.release.is_some() => "Retry update",
                     _ => "Check for updates",
                 };
                 let enabled = u.action_enabled();
@@ -2159,7 +2314,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             let x = (l as i16) as f64 / s.scale;
             let y = ((l >> 16) as i16) as f64 / s.scale;
             if s.settings_win.blur_drag {
-                let next = blur_from_x(x);
+                let next = blur_from_x(x, s.settings.bg_style);
                 if s.settings.bg_blur != next {
                     s.settings.bg_blur = next;
                     s.apply_settings();
@@ -2211,7 +2366,7 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 s.settings_win.blur_drag = true;
                 s.settings_win.pressed = HIT_BG_BLUR;
                 SetCapture(hwnd);
-                s.settings.bg_blur = blur_from_x(x);
+                s.settings.bg_blur = blur_from_x(x, s.settings.bg_style);
                 s.apply_settings();
                 s.wake_motion();
                 if !s.main_hwnd.is_null() {
@@ -2338,13 +2493,19 @@ pub const QUIT_H: f64 = 30.;
 
 pub const SWITCH_CARD_Y: f64 = 120.;
 pub const SWITCH_ROW_H: f64 = 54.;
+pub const NOTCH_STYLE_CARD_Y: f64 = 114.;
+pub const NOTCH_SWITCH_CARD_Y: f64 = 182.;
+pub const NOTCH_SWITCH_ROW_H: f64 = 50.;
 
 pub const STYLE_CARD_Y: f64 = 114.;
-pub const STYLE_CARD_H: f64 = 68.;
 pub const STYLE_TILE_PAD: f64 = 8.;
 pub const STYLE_TILE_GAP: f64 = 6.;
+pub const STYLE_TILE_H: f64 = 36.;
+pub const STYLE_CARD_H: f64 = 2. * STYLE_TILE_PAD
+    + BG_STYLE_ROWS as f64 * STYLE_TILE_H
+    + (BG_STYLE_ROWS - 1) as f64 * STYLE_TILE_GAP;
 
-pub const OPT_CARD_Y: f64 = 194.;
+pub const OPT_CARD_Y: f64 = STYLE_CARD_Y + STYLE_CARD_H + 10.;
 pub const OPT_ROW_H: f64 = 44.;
 pub const BLUR_ROW_H: f64 = 54.;
 pub const BLUR_TRACK_X0: f64 = CONTENT_X + 14.;
@@ -2383,6 +2544,7 @@ pub const HIT_NONE: i32 = -1;
 pub const HIT_TITLEBAR: i32 = 1;
 pub const HIT_CLOSE: i32 = 2;
 pub const HIT_SWITCH_BASE: i32 = 5000;
+pub const HIT_NOTCH_STYLE_BASE: i32 = 5050;
 pub const HIT_NAV_BASE: i32 = 5100;
 pub const HIT_QUIT: i32 = 5200;
 pub const HIT_BG_STYLE_BASE: i32 = 5300;
@@ -2467,14 +2629,23 @@ pub fn appearance_layout(has_custom_image: bool, bg_style: u32) -> AppearanceLay
 }
 
 pub fn style_tile_rect(i: usize) -> (f64, f64, f64, f64) {
-    let tile_w = (CONTENT_W - 2. * STYLE_TILE_PAD - 4. * STYLE_TILE_GAP) / 5.;
-    let x = CONTENT_X + STYLE_TILE_PAD + i as f64 * (tile_w + STYLE_TILE_GAP);
-    (x, STYLE_CARD_Y + 8., tile_w, STYLE_CARD_H - 16.)
+    let col = i % BG_STYLE_COLS;
+    let row = i / BG_STYLE_COLS;
+    let tile_w = (CONTENT_W - 2. * STYLE_TILE_PAD - (BG_STYLE_COLS - 1) as f64 * STYLE_TILE_GAP)
+        / BG_STYLE_COLS as f64;
+    let x = CONTENT_X + STYLE_TILE_PAD + col as f64 * (tile_w + STYLE_TILE_GAP);
+    let y = STYLE_CARD_Y + STYLE_TILE_PAD + row as f64 * (STYLE_TILE_H + STYLE_TILE_GAP);
+    (x, y, tile_w, STYLE_TILE_H)
 }
 
 pub fn opacity_pill_rect(row_y: f64, i: usize) -> (f64, f64, f64, f64) {
     let start_x = CONTENT_X + CONTENT_W - 14. - 4. * 52. - 3. * 4.;
     (start_x + i as f64 * 56., row_y + 10., 52., 24.)
+}
+
+pub fn notch_style_pill_rect(i: usize) -> (f64, f64, f64, f64) {
+    let start_x = CONTENT_X + CONTENT_W - 14. - 2. * 66. - 4.;
+    (start_x + i as f64 * 70., NOTCH_STYLE_CARD_Y + 10., 66., 24.)
 }
 
 pub fn framing_pill_rect(row_y: f64, i: usize) -> (f64, f64, f64, f64) {
@@ -2528,9 +2699,14 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
     // Right content pane
     match ctx.section {
         SettingsSection::Notch => {
+            for i in 0..2 {
+                if in_rect(x, y, notch_style_pill_rect(i)) {
+                    return HIT_NOTCH_STYLE_BASE + i as i32;
+                }
+            }
             for k in 0..4 {
-                let ry = SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H;
-                if in_rect(x, y, (CONTENT_X, ry, CONTENT_W, SWITCH_ROW_H)) {
+                let ry = NOTCH_SWITCH_CARD_Y + k as f64 * NOTCH_SWITCH_ROW_H;
+                if in_rect(x, y, (CONTENT_X, ry, CONTENT_W, NOTCH_SWITCH_ROW_H)) {
                     return HIT_SWITCH_BASE + k as i32;
                 }
             }
@@ -2546,7 +2722,7 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
             HIT_NONE
         }
         SettingsSection::Appearance => {
-            for i in 0..5 {
+            for i in 0..BG_STYLE_COUNT {
                 if in_rect(x, y, style_tile_rect(i)) {
                     return HIT_BG_STYLE_BASE + i as i32;
                 }
@@ -2613,9 +2789,10 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
     }
 }
 
-pub fn blur_from_x(x: f64) -> u32 {
+pub fn blur_from_x(x: f64, bg_style: u32) -> u32 {
+    let min = crate::settings::min_blur_for_style(bg_style);
     let frac = ((x - BLUR_TRACK_X0) / (BLUR_TRACK_X1 - BLUR_TRACK_X0)).clamp(0., 1.);
-    (frac * 30.).round() as u32
+    min + (frac * (30 - min) as f64).round() as u32
 }
 
 pub fn window_anchor_point(pos: (i32, i32), w_px: i32, h_px: i32) -> (i32, i32) {
@@ -2635,8 +2812,9 @@ pub fn clamp_window_pos(
     (x.clamp(left, max_x), y.clamp(top, max_y))
 }
 
-fn style_index(bg_style: u32) -> f64 {
-    bg_style.min(4) as f64
+fn style_grid_pos(bg_style: u32) -> (f64, f64) {
+    let idx = bg_style.min((BG_STYLE_COUNT - 1) as u32) as usize;
+    ((idx % BG_STYLE_COLS) as f64, (idx / BG_STYLE_COLS) as f64)
 }
 
 fn opacity_index(bg_opacity: u32) -> f64 {
@@ -2708,16 +2886,32 @@ mod tests {
     #[test]
     fn notch_and_general_switch_hit_targets() {
         let notch = ctx(SettingsSection::Notch);
+        for i in 0..2 {
+            let pr = notch_style_pill_rect(i);
+            assert_eq!(
+                hit_test(notch, pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5),
+                HIT_NOTCH_STYLE_BASE + i as i32
+            );
+        }
         for k in 0..4 {
             assert_eq!(
-                hit_test(notch, 350., SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H + 20.),
+                hit_test(
+                    notch,
+                    350.,
+                    NOTCH_SWITCH_CARD_Y + k as f64 * NOTCH_SWITCH_ROW_H + 20.
+                ),
                 HIT_SWITCH_BASE + k as i32
             );
         }
         assert_eq!(
-            hit_test(notch, 350., SWITCH_CARD_Y + 4. * SWITCH_ROW_H + 20.),
+            hit_test(
+                notch,
+                350.,
+                NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 20.
+            ),
             HIT_NONE
         );
+        assert!(NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 26. <= SET_WIN_H);
 
         let general = ctx(SettingsSection::General);
         for k in 0..3 {
@@ -2730,6 +2924,40 @@ mod tests {
             hit_test(general, 350., SWITCH_CARD_Y + 3. * SWITCH_ROW_H + 20.),
             HIT_NONE
         );
+    }
+
+    #[test]
+    fn liquid_glass_tile_is_clickable() {
+        let ctx = HitContext {
+            section: SettingsSection::Appearance,
+            has_custom_image: false,
+            bg_style: 5,
+            update_action_enabled: false,
+            update_downloading: false,
+        };
+        let rects: Vec<_> = (0..BG_STYLE_COUNT).map(style_tile_rect).collect();
+        for (i, &(x, y, w, h)) in rects.iter().enumerate() {
+            assert_eq!(
+                hit_test(ctx, x + w / 2., y + h / 2.),
+                HIT_BG_STYLE_BASE + i as i32
+            );
+            assert!(x >= CONTENT_X && x + w <= CONTENT_X + CONTENT_W);
+            assert!(y >= STYLE_CARD_Y && y + h <= STYLE_CARD_Y + STYLE_CARD_H);
+            // Wide horizontal chip leaves ample room for "Liquid Glass" at 100%–150% DPI.
+            assert!(w >= 120.);
+            for (j, &(ox, oy, ow, oh)) in rects.iter().enumerate() {
+                if i != j {
+                    let separated = x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y;
+                    assert!(separated, "tiles {i} and {j} must not overlap");
+                }
+            }
+        }
+        // Tallest Appearance state (Image + Framing + Blur + Opacity) stays inside SET_WIN_H.
+        let image_layout = appearance_layout(true, 4);
+        assert!(OPT_CARD_Y + image_layout.total_h <= SET_WIN_H - 12.);
+        let layout = appearance_layout(false, 5);
+        assert!(layout.blur_row_y.is_some());
+        assert!(layout.framing_row_y.is_none());
     }
 
     #[test]
@@ -2746,15 +2974,6 @@ mod tests {
         assert!(oled_layout.blur_row_y.is_none());
         assert!(oled_layout.image_row_y.is_none());
         assert!(oled_layout.framing_row_y.is_none());
-        for i in 0..5 {
-            let tile_w = (CONTENT_W - 2. * STYLE_TILE_PAD - 4. * STYLE_TILE_GAP) / 5.;
-            let tx =
-                CONTENT_X + STYLE_TILE_PAD + i as f64 * (tile_w + STYLE_TILE_GAP) + tile_w * 0.5;
-            assert_eq!(
-                hit_test(oled, tx, STYLE_CARD_Y + 34.),
-                HIT_BG_STYLE_BASE + i as i32
-            );
-        }
         // Opacity pills (70, 80, 90, 100) right-aligned in opacity row
         for i in 0..4 {
             let ox = CONTENT_X + CONTENT_W - 14. - 4. * 52. - 3. * 4. + i as f64 * 56. + 26.;
@@ -2837,12 +3056,18 @@ mod tests {
             HIT_BG_RESET
         );
 
-        // Blur mapping bounds
-        assert_eq!(blur_from_x(BLUR_TRACK_X0 - 20.), 0);
-        assert_eq!(blur_from_x(BLUR_TRACK_X0), 0);
-        assert_eq!(blur_from_x((BLUR_TRACK_X0 + BLUR_TRACK_X1) * 0.5), 15);
-        assert_eq!(blur_from_x(BLUR_TRACK_X1), 30);
-        assert_eq!(blur_from_x(BLUR_TRACK_X1 + 20.), 30);
+        // Blur mapping bounds: Image allows 0..=30 ("None" to "30 px"), Frost/Aura/Slate enforce 1..=30.
+        assert_eq!(blur_from_x(BLUR_TRACK_X0 - 20., 4), 0);
+        assert_eq!(blur_from_x(BLUR_TRACK_X0, 4), 0);
+        assert_eq!(blur_from_x((BLUR_TRACK_X0 + BLUR_TRACK_X1) * 0.5, 4), 15);
+        assert_eq!(blur_from_x(BLUR_TRACK_X1, 4), 30);
+        assert_eq!(blur_from_x(BLUR_TRACK_X1 + 20., 4), 30);
+        for glass_style in 0..=2 {
+            assert_eq!(blur_from_x(BLUR_TRACK_X0 - 20., glass_style), 1);
+            assert_eq!(blur_from_x(BLUR_TRACK_X0, glass_style), 1);
+            assert_eq!(blur_from_x(BLUR_TRACK_X1, glass_style), 30);
+            assert_eq!(blur_from_x(BLUR_TRACK_X1 + 20., glass_style), 30);
+        }
     }
 
     #[test]
@@ -3061,17 +3286,29 @@ mod tests {
             assert_eq!(s.settings_win.pressed, HIT_NONE);
             assert_eq!(s.settings_win.hover, HIT_NONE);
 
-            // Blur slider drag release outside clears blur_drag, pressed, and hover
+            // Switching from a sharp Image to a desktop glass style enables at least 1 px of blur.
+            s.settings.bg_style = 4;
+            s.settings.bg_blur = 0;
+            for glass_style in [0, 1, 2, crate::settings::BG_STYLE_LIQUID_GLASS] {
+                s.settings.bg_blur = 0;
+                SettingsWindow::handle_click(&mut s, HIT_BG_STYLE_BASE + glass_style as i32);
+                assert_eq!(s.settings.bg_style, glass_style);
+                assert_eq!(s.settings.bg_blur, 1);
+            }
+
+            // Blur slider drag release outside clears blur_drag, pressed, and hover, keeping blur >= 1 on Frost.
             s.settings_win.set_section(SettingsSection::Appearance);
             s.settings.bg_style = 0;
             let blur_y = appearance_layout(false, 0).blur_row_y.unwrap() + 34.;
             settings_proc(hwnd, 0x0201, 0, pack(300, blur_y as i16));
             assert!(s.settings_win.blur_drag);
+            settings_proc(hwnd, 0x0200, 0, pack(-50, blur_y as i16));
+            assert_eq!(s.settings.bg_blur, 1);
             settings_proc(hwnd, 0x0202, 0, pack(-50, blur_y as i16));
             assert!(!s.settings_win.blur_drag);
             assert_eq!(s.settings_win.pressed, HIT_NONE);
             assert_eq!(s.settings_win.hover, HIT_NONE);
-            assert!(s.settings.bg_blur <= 30);
+            assert!((1..=30).contains(&s.settings.bg_blur));
 
             // WM_CAPTURECHANGED during blur_drag clears blur_drag, pressed, and hover
             settings_proc(hwnd, 0x0201, 0, pack(300, blur_y as i16));
@@ -3095,21 +3332,25 @@ mod tests {
         assert_eq!(w.section_t, 0.);
         assert_eq!(w.section_dir, 1.);
 
-        // Springs advance smoothly toward targets when reduced_motion is false
-        assert!(w.advance(true, 0, 80, 2, false, 0.016));
+        // Springs advance smoothly toward targets when reduced_motion is false (OLED (0,1) -> Slate (2,0))
+        assert!(w.advance(true, 1, 2, 80, 2, false, 0.016));
         assert!(w.open_t > 0.01 && w.open_t < 1.);
         assert!(w.nav_y > NAV_Y0 && w.nav_y < NAV_Y0 + 2. * NAV_STEP);
         assert!(w.section_t > 0. && w.section_t < 1.);
-        assert!(w.style_t < 3. && w.style_t > 0.);
+        assert!(w.notch_style_t > 0. && w.notch_style_t < 1.);
+        assert!(w.style_col_t > 0. && w.style_col_t < 2.);
+        assert!(w.style_row_t < 1. && w.style_row_t > 0.);
         assert!(w.opacity_t < 3. && w.opacity_t > 1.);
         assert!(w.framing_t > 1. && w.framing_t < 2.);
 
         // Reduced motion snaps every spring immediately
-        assert!(w.advance(true, 0, 80, 2, true, 0.016));
+        assert!(w.advance(true, 1, 2, 80, 2, true, 0.016));
         assert_eq!(w.open_t, 1.);
         assert_eq!(w.nav_y, NAV_Y0 + 2. * NAV_STEP);
         assert_eq!(w.section_t, 1.);
-        assert_eq!(w.style_t, 0.);
+        assert_eq!(w.notch_style_t, 1.);
+        assert_eq!(w.style_col_t, 2.);
+        assert_eq!(w.style_row_t, 0.);
         assert_eq!(w.opacity_t, 1.);
         assert_eq!(w.framing_t, 2.);
 
@@ -3117,7 +3358,7 @@ mod tests {
         w.open = false;
         assert!(w.is_visible());
         for _ in 0..80 {
-            w.advance(true, 0, 80, 2, false, 0.016);
+            w.advance(true, 1, 0, 80, 2, false, 0.016);
         }
         assert!(!w.is_visible());
         assert_eq!(w.open_t, 0.);
@@ -3132,43 +3373,43 @@ mod tests {
 
         // Sidebar hover glides from General (1) to Updates (3) and switch_hover glides across rows.
         w.hover = HIT_NAV_BASE + 1;
-        assert!(w.advance(false, 3, 100, 0, false, 0.016));
+        assert!(w.advance(false, 0, 3, 100, 0, false, 0.016));
         assert_eq!(w.nav_hover.last, 1);
         assert!(w.nav_hover.a > 0.);
         let nav_y1 = w.nav_hover.y;
         for _ in 0..35 {
-            w.advance(false, 3, 100, 0, false, 0.016);
+            w.advance(false, 0, 3, 100, 0, false, 0.016);
         }
         w.hover = HIT_NAV_BASE + 3;
-        w.advance(false, 3, 100, 0, false, 0.016);
+        w.advance(false, 0, 3, 100, 0, false, 0.016);
         assert!(w.nav_hover.y > nav_y1);
 
         w.hover = HIT_SWITCH_BASE;
-        w.advance(false, 3, 100, 0, false, 0.016);
+        w.advance(false, 0, 3, 100, 0, false, 0.016);
         assert!(w.switch_hover.a > 0.);
 
         // Switching section resets switch_hover; hovering Blur expands blur_th_t.
         w.set_section(SettingsSection::Appearance);
         assert_eq!(w.switch_hover.a, 0.);
         w.hover = HIT_BG_BLUR;
-        w.advance(false, 0, 100, 0, false, 0.016);
+        w.advance(false, 0, 0, 100, 0, false, 0.016);
         assert!(w.blur_th_t > 0. && w.blur_th_t < 1.);
 
         // Reduced motion snaps hover and blur springs immediately.
-        w.advance(false, 0, 100, 0, true, 0.016);
+        w.advance(false, 0, 0, 100, 0, true, 0.016);
         assert_eq!(w.blur_th_t, 1.);
 
         // Closing fully resets hover springs cleanly (both via advance fade-out and direct hide()).
         w.open = false;
         w.open_t = 0.001;
-        w.advance(false, 0, 100, 0, false, 0.016);
+        w.advance(false, 0, 0, 100, 0, false, 0.016);
         assert_eq!(w.blur_th_t, 0.);
         assert_eq!(w.nav_hover.a, 0.);
 
         w.open = true;
         w.open_t = 1.;
         w.hover = HIT_BG_BLUR;
-        w.advance(false, 0, 100, 0, true, 0.016);
+        w.advance(false, 0, 0, 100, 0, true, 0.016);
         assert_eq!(w.blur_th_t, 1.);
         unsafe {
             w.hide();

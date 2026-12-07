@@ -157,7 +157,7 @@ impl Renderer {
                 width as i32,
                 height,
                 width as i32 * 4,
-                0x22009,
+                0xE200B,
                 pixels.cast(),
                 &mut r.image
             ),
@@ -203,9 +203,9 @@ impl Renderer {
         GdipSetSolidFillColor(self.brush, argb(color));
         GdipFillPath(self.graphics, self.brush, self.path);
     }
-    /// Flushes any queued GDI+ commands on this renderer's surface once at frame boundaries.
+    /// Synchronizes any queued GDI+ commands on this renderer's surface once at frame boundaries.
     pub unsafe fn flush(&self) {
-        GdipFlush(self.graphics, 0);
+        GdipFlush(self.graphics, 1);
     }
     /// Clips subsequent GDI+ draws to a logical-pixel rectangle; pair with `reset_clip()`.
     pub unsafe fn set_clip(&self, x: f64, y: f64, w: f64, h: f64) {
@@ -232,40 +232,6 @@ impl Renderer {
         GdipResetClip(self.graphics);
         self.clip.set(None);
     }
-    unsafe fn ensure_opaque_rect(&self, x: f64, y: f64, w: f64, h: f64) {
-        if self.target.is_null() || self.target_w == 0 || self.target_h == 0 {
-            return;
-        }
-        let sc = self.scale as f64;
-        let mut x0 = ((x * sc).floor() as isize)
-            .saturating_sub(1)
-            .clamp(0, self.target_w as isize) as usize;
-        let mut y0 = ((y * sc).floor() as isize)
-            .saturating_sub(1)
-            .clamp(0, self.target_h as isize) as usize;
-        let mut x1 = (((x + w) * sc).ceil() as isize)
-            .saturating_add(1)
-            .clamp(0, self.target_w as isize) as usize;
-        let mut y1 = (((y + h) * sc).ceil() as isize)
-            .saturating_add(1)
-            .clamp(0, self.target_h as isize) as usize;
-        if let Some((cx0, cy0, cx1, cy1)) = self.clip.get() {
-            x0 = x0.max(cx0);
-            y0 = y0.max(cy0);
-            x1 = x1.min(cx1);
-            y1 = y1.min(cy1);
-        }
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        for py in y0..y1 {
-            let row =
-                std::slice::from_raw_parts_mut(self.target.add(py * self.target_w), self.target_w);
-            for px in &mut row[x0..x1] {
-                *px |= 0xff00_0000;
-            }
-        }
-    }
     pub unsafe fn round(&self, x: f64, y: f64, w: f64, h: f64, r: f64, color: u32) {
         if w <= 0. || h <= 0. {
             return;
@@ -273,7 +239,7 @@ impl Renderer {
         self.rounded(x, y, w, h, r);
         self.fill(color);
     }
-    /// Alpha-blended rounded fill that keeps touched destination pixels opaque (`0xff` alpha).
+    /// Alpha-blended rounded fill using premultiplied PARGB Porter-Duff source-over compositing.
     pub unsafe fn round_alpha(
         &self,
         x: f64,
@@ -301,9 +267,8 @@ impl Renderer {
         self.rounded(x, y, w, h, r);
         GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
         GdipFillPath(self.graphics, self.brush, self.path);
-        self.ensure_opaque_rect(x, y, w, h);
     }
-    /// Alpha-blended annulus segment keeping touched destination pixels opaque (`0xff` alpha).
+    /// Alpha-blended annulus segment using premultiplied PARGB source-over compositing.
     pub unsafe fn ring_alpha(
         &self,
         cx: f64,
@@ -361,7 +326,6 @@ impl Renderer {
         GdipClosePathFigure(self.path);
         GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
         GdipFillPath(self.graphics, self.brush, self.path);
-        self.ensure_opaque_rect(cx - r, cy - r, 2. * r, 2. * r);
     }
     /// Filled annulus segment: `sweep` degrees clockwise from `start` (0 = +x, -90 = top).
     pub unsafe fn ring(
@@ -471,7 +435,7 @@ impl Renderer {
         self.rounded(x, y, w, h, radius);
         self.draw(width, color);
     }
-    /// Alpha-blended rounded rectangle outline keeping touched destination pixels opaque (`0xff` alpha).
+    /// Alpha-blended rounded rectangle outline using premultiplied PARGB source-over compositing.
     pub unsafe fn stroke_round_alpha(
         &self,
         x: f64,
@@ -504,8 +468,6 @@ impl Renderer {
         GdipSetPenColor(self.pen, argb_alpha(color, alpha));
         GdipSetPenWidth(self.pen, width as f32 * self.scale);
         GdipDrawPath(self.graphics, self.pen, self.path);
-        let pad = width * 0.5 + 1.;
-        self.ensure_opaque_rect(x - pad, y - pad, w + 2. * pad, h + 2. * pad);
     }
     pub unsafe fn stroke_ellipse(
         &self,
@@ -548,7 +510,7 @@ impl Renderer {
         GdipAddPathPolygon(self.path, points.as_ptr(), N as i32);
         self.fill(color);
     }
-    /// Alpha-blended polygon fill keeping touched destination pixels opaque (`0xff` alpha).
+    /// Alpha-blended polygon fill using premultiplied PARGB source-over compositing.
     pub unsafe fn polygon_alpha<const N: usize>(
         &self,
         points: [(f64, f64); N],
@@ -562,20 +524,10 @@ impl Renderer {
         if alpha <= 0.001 {
             return;
         }
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        );
         for (x, y) in points {
             if !x.is_finite() || !y.is_finite() {
                 return;
             }
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
         }
         let pts = points.map(|(x, y)| Point {
             x: x as f32 * self.scale,
@@ -585,7 +537,6 @@ impl Renderer {
         GdipAddPathPolygon(self.path, pts.as_ptr(), N as i32);
         GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
         GdipFillPath(self.graphics, self.brush, self.path);
-        self.ensure_opaque_rect(min_x, min_y, max_x - min_x, max_y - min_y);
     }
     pub unsafe fn set_artwork(&mut self, pixels: Option<&[u32]>) {
         self.clear_art();
@@ -724,7 +675,6 @@ impl Renderer {
                 null_mut(),
             );
             GdipResetClip(self.graphics);
-            self.ensure_opaque_rect(x, y, size, size);
             return true;
         }
         true
@@ -811,7 +761,6 @@ impl Renderer {
         if radius > 0. {
             GdipResetClip(self.graphics);
         }
-        self.ensure_opaque_rect(x, y, size, size);
         true
     }
     /// Draws a shared notification icon using a cached pre-scaled, pre-rounded premultiplied bitmap,
@@ -962,7 +911,6 @@ impl Renderer {
             GdipResetClip(self.graphics);
         }
         GdipDisposeImage(bitmap);
-        self.ensure_opaque_rect(x, y, size, size);
         true
     }
     /// Renders a scaled, optionally rounded notification icon once into its own premultiplied bitmap.
@@ -1144,10 +1092,11 @@ impl Renderer {
                         continue;
                     }
                     let k = 255 - a;
-                    let r = (((p >> 16) & 255) + (((*d >> 16) & 255) * k + 127) / 255).min(255);
-                    let g = (((p >> 8) & 255) + (((*d >> 8) & 255) * k + 127) / 255).min(255);
-                    let b = ((p & 255) + ((*d & 255) * k + 127) / 255).min(255);
-                    *d = 0xff00_0000 | (r << 16) | (g << 8) | b;
+                    let out_a = (a + (((*d >> 24) & 255) * k + 127) / 255).min(255);
+                    let r = (((p >> 16) & 255) + (((*d >> 16) & 255) * k + 127) / 255).min(out_a);
+                    let g = (((p >> 8) & 255) + (((*d >> 8) & 255) * k + 127) / 255).min(out_a);
+                    let b = ((p & 255) + ((*d & 255) * k + 127) / 255).min(out_a);
+                    *d = (out_a << 24) | (r << 16) | (g << 8) | b;
                 }
             }
         } else {
@@ -1169,10 +1118,11 @@ impl Renderer {
                     let sr = (((p >> 16) & 255) * op + 127) / 255;
                     let sg = (((p >> 8) & 255) * op + 127) / 255;
                     let sb = ((p & 255) * op + 127) / 255;
-                    let r = (sr + (((*d >> 16) & 255) * k + 127) / 255).min(255);
-                    let g = (sg + (((*d >> 8) & 255) * k + 127) / 255).min(255);
-                    let b = (sb + ((*d & 255) * k + 127) / 255).min(255);
-                    *d = 0xff00_0000 | (r << 16) | (g << 8) | b;
+                    let out_a = (alpha + (((*d >> 24) & 255) * k + 127) / 255).min(255);
+                    let r = (sr + (((*d >> 16) & 255) * k + 127) / 255).min(out_a);
+                    let g = (sg + (((*d >> 8) & 255) * k + 127) / 255).min(out_a);
+                    let b = (sb + ((*d & 255) * k + 127) / 255).min(out_a);
+                    *d = (out_a << 24) | (r << 16) | (g << 8) | b;
                 }
             }
         }
@@ -1330,6 +1280,39 @@ mod tests {
             assert_eq!(pixels[32 * 64 + 40], bg);
             assert_ne!(pixels[32 * 64 + 20], bg);
             assert!(pixels.iter().all(|&px| (px >> 24) == 0xff));
+        }
+    }
+
+    #[test]
+    fn translucent_pargb_blends_without_opaque_boxes_or_alpha_overflow() {
+        // Premultiplied ~80% translucent dark tint (alpha = 0xcc, R=0x0b, G=0x0c, B=0x0e <= 0xcc).
+        let bg = 0xcc0b_0c0eu32;
+        let mut pixels = vec![bg; 64 * 64];
+        let src_n = crate::notify::ICON_PX;
+        let icon: std::sync::Arc<[u32]> = vec![0xffff_4020u32; src_n * src_n].into();
+        unsafe {
+            let r = Renderer::new(pixels.as_mut_ptr(), 64, 64, 1.0);
+            r.round_alpha(12., 12., 40., 24., 12., 0x00ff_ffff, 0.25);
+            r.stroke_round_alpha(12., 40., 40., 16., 8., 1.5, 0x00ff_ffff, 0.5);
+            assert!(r.draw_icon_arc(&icon, 20., 16., 16., 4., 0.5));
+            r.flush();
+
+            // Untouched corner of the rounded rect's bounding box must keep translucent alpha 0xcc
+            // (no opaque 0xff bounding box stamped around rounded shapes).
+            assert_eq!(pixels[12 * 64 + 12], bg);
+            assert_eq!(pixels[2 * 64 + 2], bg);
+            // Drawn semi-transparent fill smoothly increases alpha above 0xcc without jumping to 0xff.
+            let fill_px = pixels[24 * 64 + 44];
+            let fill_a = fill_px >> 24;
+            assert!(fill_a > 0xcc && fill_a < 0xff);
+            // Every pixel must satisfy the UpdateLayeredWindow premultiplied invariant (R,G,B <= A).
+            for &px in &pixels {
+                let a = (px >> 24) & 0xff;
+                let red = (px >> 16) & 0xff;
+                let grn = (px >> 8) & 0xff;
+                let blu = px & 0xff;
+                assert!(red <= a && grn <= a && blu <= a);
+            }
         }
     }
 }
