@@ -79,7 +79,7 @@ impl State {
             self.notices.clear();
             self.notice_until = None;
             self.notif_history.clear();
-        } else if !self.smoke && self.notify_rx.is_none() {
+        } else if !self.smoke && !cfg!(test) && self.notify_rx.is_none() {
             let (rx, stop) = notify::start(None);
             self.notify_rx = Some(rx);
             self.notify_stop = Some(stop);
@@ -173,7 +173,11 @@ impl State {
 
     /// Handles a `WM_HOTKEY` trigger for Minimal mode.
     pub(crate) unsafe fn handle_minimal_hotkey(&mut self, hwnd: Hwnd) -> bool {
-        if self.smoke || self.settings_win.is_recording_hotkey() {
+        if self.smoke
+            || self.menu_active
+            || self.modal_dialog_open
+            || self.settings_win.is_recording_hotkey()
+        {
             return false;
         }
         self.change_setting(hwnd, tray::item::MINIMAL);

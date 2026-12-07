@@ -3915,12 +3915,23 @@ fn minimal_hotkey_conflict_preserves_previous_registration_state() {
     assert!(!unsafe { s.handle_minimal_hotkey(null_mut()) });
     assert_eq!(s.settings.minimal_when_covering, before);
 
-    // Non-smoke toggle flips minimal_when_covering without touching disk when using test helper flag?
-    // Verify flip works when smoke=false on an isolated state without saving (handled cleanly by data_path or test).
+    // Non-smoke toggle flips minimal_when_covering, repaints open Settings, ignores modal/menu,
+    // and never spawns a live notification reader during unit tests.
     s.smoke = false;
     s.settings.minimal_when_covering = true;
-    s.settings_win.request_paint();
+    s.settings_win.set_open_for_test(true);
     let _ = s.settings_win.take_dirty();
+    s.menu_active = true;
+    assert!(!unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert!(s.settings.minimal_when_covering);
+    s.menu_active = false;
+    s.modal_dialog_open = true;
+    assert!(!unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert!(s.settings.minimal_when_covering);
+    s.modal_dialog_open = false;
+
     assert!(unsafe { s.handle_minimal_hotkey(null_mut()) });
     assert!(!s.settings.minimal_when_covering);
+    assert!(s.settings_win.take_dirty());
+    assert!(s.notify_rx.is_none());
 }

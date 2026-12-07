@@ -234,6 +234,11 @@ impl SettingsWindow {
         self.hwnd
     }
 
+    #[cfg(test)]
+    pub fn set_open_for_test(&mut self, open: bool) {
+        self.open = open;
+    }
+
     pub fn is_recording_hotkey(&self) -> bool {
         self.recording_hotkey
     }
@@ -829,7 +834,48 @@ impl SettingsWindow {
             state.settings_win.recording_hotkey = false;
             state.settings_win.hotkey_error = None;
             state.sync_minimal_hotkey(state.main_hwnd);
+            state.wake_motion();
             state.settings_win.request_paint();
+        }
+    }
+
+    pub unsafe fn handle_record_key(state: &mut State, mods: u32, vk: u32) {
+        match settings::classify_record_key(mods, vk) {
+            settings::RecordKeyResult::IgnoreModifierOnly => {}
+            settings::RecordKeyResult::Cancel => {
+                Self::cancel_hotkey_recording(state);
+            }
+            settings::RecordKeyResult::Clear => {
+                state.settings_win.recording_hotkey = false;
+                state.settings_win.hotkey_error = None;
+                state.try_set_minimal_hotkey(state.main_hwnd, None);
+                state.wake_motion();
+                state.settings_win.request_paint();
+            }
+            settings::RecordKeyResult::Invalid => {
+                if (mods & settings::MOD_ALT) != 0
+                    && (mods & (settings::MOD_CONTROL | settings::MOD_WIN)) == 0
+                    && vk == 0x73
+                {
+                    Self::cancel_hotkey_recording(state);
+                } else {
+                    state.settings_win.hotkey_error =
+                        Some("Use Ctrl or Alt with a letter, number, or F-key.");
+                    state.wake_motion();
+                    state.settings_win.request_paint();
+                }
+            }
+            settings::RecordKeyResult::Accept(hk) => {
+                state.settings_win.recording_hotkey = false;
+                if state.try_set_minimal_hotkey(state.main_hwnd, Some(hk)) {
+                    state.settings_win.hotkey_error = None;
+                } else {
+                    state.settings_win.hotkey_error =
+                        Some("Shortcut is already in use by another app.");
+                }
+                state.wake_motion();
+                state.settings_win.request_paint();
+            }
         }
     }
 
@@ -858,6 +904,7 @@ impl SettingsWindow {
             }
         }
         self.open = false;
+        self.hotkey_error = None;
         self.hover = HIT_NONE;
         self.pressed = HIT_NONE;
         if self.hwnd.is_null() {
@@ -883,6 +930,7 @@ impl SettingsWindow {
             ShowWindow(self.hwnd, 0);
         }
         self.open = false;
+        self.hotkey_error = None;
         self.open_t = 0.;
         self.open_v = 0.;
         self.hover = HIT_NONE;
@@ -2462,6 +2510,19 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
             }
             DefWindowProcW(hwnd, msg, w, l)
         }
+        0x0106 => {
+            // WM_SYSCHAR: custom borderless popup has no Win32 menu bar; suppress default beep
+            // and Alt+Space SC_KEYMENU (Alt+F4 uses WM_SYSKEYDOWN, not WM_SYSCHAR).
+            0
+        }
+        0x0105 => {
+            // WM_SYSKEYUP: while recording, prevent bare Alt release from entering menu mode.
+            if s.settings_win.recording_hotkey {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
         0x0100 | 0x0104 => {
             // WM_KEYDOWN / WM_SYSKEYDOWN: capture shortcut while recording, otherwise Esc hides Settings
             if s.settings_win.recording_hotkey {
@@ -2478,41 +2539,10 @@ unsafe extern "system" fn settings_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize
                 if GetKeyState(0x10) < 0 {
                     mods |= settings::MOD_SHIFT;
                 }
-                match settings::classify_record_key(mods, w as u32) {
-                    settings::RecordKeyResult::IgnoreModifierOnly => {}
-                    settings::RecordKeyResult::Cancel => {
-                        SettingsWindow::cancel_hotkey_recording(s);
-                    }
-                    settings::RecordKeyResult::Clear => {
-                        s.settings_win.recording_hotkey = false;
-                        s.settings_win.hotkey_error = None;
-                        s.try_set_minimal_hotkey(s.main_hwnd, None);
-                        s.wake_motion();
-                        s.settings_win.request_paint();
-                    }
-                    settings::RecordKeyResult::Invalid => {
-                        if (mods & settings::MOD_ALT) != 0
-                            && (mods & settings::MOD_CONTROL) == 0
-                            && (w as u32) == 0x73
-                        {
-                            SettingsWindow::cancel_hotkey_recording(s);
-                        }
-                        s.settings_win.hotkey_error =
-                            Some("Use Ctrl or Alt with a letter, number, or F-key.");
-                        s.settings_win.request_paint();
-                    }
-                    settings::RecordKeyResult::Accept(hk) => {
-                        s.settings_win.recording_hotkey = false;
-                        if s.try_set_minimal_hotkey(s.main_hwnd, Some(hk)) {
-                            s.settings_win.hotkey_error = None;
-                        } else {
-                            s.settings_win.hotkey_error =
-                                Some("Shortcut is already in use by another app.");
-                        }
-                        s.wake_motion();
-                        s.settings_win.request_paint();
-                    }
+                if GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0 {
+                    mods |= settings::MOD_WIN;
                 }
+                SettingsWindow::handle_record_key(s, mods, w as u32);
                 return 0;
             }
             if msg == 0x0100 && w == 0x1B {
@@ -3799,15 +3829,71 @@ mod tests {
             SettingsWindow::handle_click(&mut s, HIT_NAV_BASE);
             assert!(!s.settings_win.is_recording_hotkey());
 
-            // Clicking outside the pill while recording cancels recording cleanly.
+            // Clicking outside the pill while recording cancels recording cleanly and wakes motion.
             s.settings_win.set_section(SettingsSection::General);
             SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            s.pace
+                .store(crate::PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
             assert!(s.settings_win.is_recording_hotkey());
             let pack =
                 |x: i16, y: i16| -> isize { ((y as u16 as isize) << 16) | (x as u16 as isize) };
             let outside_l = pack(240, 290);
             settings_proc(hwnd, 0x0201, 0, outside_l);
             assert!(!s.settings_win.is_recording_hotkey());
+            assert_eq!(
+                s.pace.load(std::sync::atomic::Ordering::Relaxed),
+                crate::PACE_MOTION
+            );
+
+            // Recording Alt+M accepts cleanly, and WM_SYSCHAR / WM_SYSKEYUP return 0 (no beep).
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            assert_eq!(settings_proc(hwnd, 0x0105, 0x12, 0), 0);
+            SettingsWindow::handle_record_key(&mut s, settings::MOD_ALT, b'M' as u32);
+            assert!(!s.settings_win.is_recording_hotkey());
+            assert!(s.settings_win.hotkey_error.is_none());
+            assert_eq!(
+                s.settings.minimal_hotkey,
+                Some(settings::Hotkey {
+                    mods: settings::MOD_ALT,
+                    vk: b'M' as u32,
+                })
+            );
+            assert_eq!(settings_proc(hwnd, 0x0106, b'm' as usize, 0), 0);
+
+            // Alt+F4 cancels recording cleanly without pinning a stale error message.
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            SettingsWindow::handle_record_key(&mut s, settings::MOD_ALT, 0x73);
+            assert!(!s.settings_win.is_recording_hotkey());
+            assert!(s.settings_win.hotkey_error.is_none());
+            assert_eq!(
+                s.settings.minimal_hotkey,
+                Some(settings::Hotkey {
+                    mods: settings::MOD_ALT,
+                    vk: b'M' as u32,
+                })
+            );
+
+            // Win+Ctrl+M is rejected (keeps recording active, sets hint, wakes motion, keeps chord).
+            SettingsWindow::handle_click(&mut s, HIT_HOTKEY_MINIMAL);
+            s.pace
+                .store(crate::PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+            SettingsWindow::handle_record_key(
+                &mut s,
+                settings::MOD_WIN | settings::MOD_CONTROL,
+                b'M' as u32,
+            );
+            assert!(s.settings_win.is_recording_hotkey());
+            assert!(s.settings_win.hotkey_error.is_some());
+            assert_eq!(
+                s.pace.load(std::sync::atomic::Ordering::Relaxed),
+                crate::PACE_MOTION
+            );
+
+            // Hiding Settings clears stale hotkey_error.
+            s.settings_win.recording_hotkey = false;
+            s.settings_win.hotkey_error = Some("Shortcut is already in use by another app.");
+            s.settings_win.begin_hide();
+            assert!(s.settings_win.hotkey_error.is_none());
 
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);

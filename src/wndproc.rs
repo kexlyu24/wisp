@@ -9,7 +9,8 @@ pub(crate) const WM_HOTKEY: u32 = 0x0312;
 pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     let ptr = GetWindowLongPtrW(hwnd, -21) as *mut State;
     if msg == WM_HOTKEY && !ptr.is_null() {
-        if w as i32 == HOTKEY_ID_MINIMAL {
+        // Avoid aliasing `&mut State` while `TrackPopupMenu` or a modal dialog holds the UI loop.
+        if w as i32 == HOTKEY_ID_MINIMAL && !(*ptr).menu_active && !(*ptr).modal_dialog_open {
             let s = &mut *ptr;
             s.handle_minimal_hotkey(hwnd);
         }

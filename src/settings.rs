@@ -9,6 +9,7 @@ type Handle = *mut c_void;
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
 pub const MOD_NOREPEAT: u32 = 0x4000;
 const ALLOWED_MODS: u32 = MOD_ALT | MOD_CONTROL | MOD_SHIFT;
 
@@ -93,6 +94,9 @@ fn parse_key_token(tok: &str) -> Option<u32> {
 
 impl Hotkey {
     pub fn validate(mods: u32, vk: u32) -> Option<Self> {
+        if (mods & MOD_WIN) != 0 {
+            return None;
+        }
         let mods = mods & ALLOWED_MODS;
         if (mods & (MOD_CONTROL | MOD_ALT)) == 0 {
             return None;
@@ -175,6 +179,9 @@ impl Hotkey {
 pub fn classify_record_key(mods: u32, vk: u32) -> RecordKeyResult {
     if matches!(vk, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5) {
         return RecordKeyResult::IgnoreModifierOnly;
+    }
+    if (mods & MOD_WIN) != 0 {
+        return RecordKeyResult::Invalid;
     }
     let mods = mods & ALLOWED_MODS;
     if vk == 0x1B && (mods & (MOD_CONTROL | MOD_ALT)) == 0 {
@@ -663,6 +670,11 @@ mod tests {
             classify_record_key(MOD_SHIFT, b'M' as u32),
             RecordKeyResult::Invalid
         );
+        assert_eq!(
+            classify_record_key(MOD_WIN | MOD_CONTROL, b'M' as u32),
+            RecordKeyResult::Invalid
+        );
+        assert_eq!(Hotkey::validate(MOD_WIN | MOD_CONTROL, b'M' as u32), None);
 
         let valid_cases = [
             (
