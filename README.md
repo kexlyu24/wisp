@@ -2,9 +2,9 @@
 
 <img src="assets/icons/wisp-logo.png" alt="Wisp" width="180">
 
-**A Dynamic Island–style notch for Windows, inspired by Apple's design.**
+**A Dynamic Island-style notch for Windows.**
 
-What's playing, synced lyrics, notifications, a calendar, to-dos, a Pomodoro timer and a file shelf, all in a small notch at the top of your screen.
+Now Playing, synced lyrics, notifications, calendar, to-dos, Pomodoro, Quick Access, and a file shelf at the top of your screen.
 
 ![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust)
@@ -12,22 +12,22 @@ What's playing, synced lyrics, notifications, a calendar, to-dos, a Pomodoro tim
 
 <img src="assets/previews/now-playing.gif" alt="The notch turns from a clock into Now Playing, then opens on hover" width="640">
 
-**[⬇ Download the latest release](https://github.com/kexlyu24/wisp/releases/latest)**
+**[Download the latest release](https://github.com/kexlyu24/wisp/releases/latest)**
 
 </div>
 
 ## Features
 
-- 🎵 **Now Playing** for Spotify, Apple Music, Spotifast, the SoundCloud app, and Chrome or Edge, with artwork, seeking, controls and a volume slider for that app only
-- 🎤 **Synced & plain lyrics** in the panel (scrollable with a **Follow** button to jump back; unsynced lyrics auto-scroll by track progress) and synced lyrics in the closed notch, from LRCLIB with NetEase as a fallback, cached for offline use (desktop players, YouTube, and web music platforms; skips social video sites)
-- 🔔 **Notifications** from any app pop up in the notch, and a Notification Center tab keeps the recent ones
-- 📅 **Calendar** with your own events, ✅ **to-dos**, and a ⏱️ **Pomodoro** timer with adjustable lengths
-- 📥 **File shelf**: drop local files or browser images onto the notch, drag them back out, and group them into folders
-- 🪶 **Minimal mode**: shrinks to a sliver when it would hide something, like browser tabs
-- 🎮 **Game-aware fullscreen**: hides completely during exclusive fullscreen games and turns click-through in windowed/borderless fullscreen without stealing focus or alt-tabbing games
-- 🚀 **Quick Access**: search and launch apps with high-res icons, smooth scrolling, drag-to-reorder, or custom shortcuts (typed or browsed)
-- ⬆️ **In-app updates**: check for official GitHub Releases and update cleanly from Settings → Updates
-- ⚙️ **Settings** in a standalone dark-mode popup window (Notch shape: Classic Notch or Floating Island pill with adaptive split side bubbles, General, Appearance background themes including optional Liquid Glass, and Updates), opened from the notch gear button or tray icon, with spring-driven motion throughout
+- **Notch & Floating Island:** stays flush to the top edge or floats as a pill with circular side bubbles for active tasks and unread notifications.
+- **Now Playing:** works with Spotify, Apple Music, Spotifast, SoundCloud, Chrome, and Edge, with artwork, seeking, playback controls, and per-app volume.
+- **Synced & plain lyrics:** scrollable lyrics in the panel and live lines in the closed notch via LRCLIB (with NetEase as fallback), cached locally for offline playback.
+- **Notifications:** live toast popups from any Windows app plus a Notification Center tab for recent history.
+- **Calendar, to-dos & Pomodoro:** local schedule, quick checklist, and a configurable focus timer.
+- **File shelf:** drop local files or browser images onto the notch, group them into folders, and drag them back out into any app.
+- **Quick Access:** search and launch apps or custom shortcuts with drag-to-reorder.
+- **Appearance & Liquid Glass:** Frost, Aura, Slate, OLED, custom image, or optical Liquid Glass with live desktop refraction.
+- **Minimal & game-aware fullscreen:** shrinks to a sliver when covering browser tabs, hides during exclusive fullscreen games, and turns click-through in borderless fullscreen without stealing focus.
+- **Standalone Settings & updates:** dark-mode Settings popup window and in-app updates from official GitHub Releases.
 
 <table>
   <tr>
@@ -42,27 +42,24 @@ What's playing, synced lyrics, notifications, a calendar, to-dos, a Pomodoro tim
 
 ## Install
 
-1. Download the zip from **[Releases](https://github.com/kexlyu24/wisp/releases/latest)** and unzip it.
-2. Run `wisp.exe`. There's no installer. If Windows warns you, click **More info → Run anyway**, since the app isn't signed.
-3. Hover the notch at the top of your screen. Settings and Quit are in the notch's gear button (standalone Settings popup) and in the tray icon.
+1. Download the zip from [Releases](https://github.com/kexlyu24/wisp/releases/latest) and extract it.
+2. Run `wisp.exe` (portable, no installer). Because builds are currently unsigned, click **More info → Run anyway** if SmartScreen prompts.
+3. Hover the notch at the top of your screen. Settings and Quit live under the gear button and the system tray icon.
 
-Wisp uses Apple's **SF Pro Display** if you've [installed it](https://developer.apple.com/fonts/), and otherwise the built-in Inter font.
+Wisp uses **SF Pro Display** if you have [installed it](https://developer.apple.com/fonts/), and falls back to the bundled Inter font otherwise.
 
-**Privacy:** application data and local diagnostic logs stay in `%APPDATA%\Wisp`. Network requests include lyrics lookups (song title and artist), optional GitHub release checks/downloads, and dropped browser image fetches (without cookies). Automatic update checks can be disabled in Settings → Updates. Notifications are read locally and never stored or sent.
+**Privacy:** settings, schedules, shelf items, and local logs stay in `%APPDATA%\Wisp`. Network requests are limited to lyrics lookups (track title and artist), optional GitHub Release checks and downloads, and browser images dropped onto the shelf (fetched without cookies). Automatic update checks can be disabled in Settings → Updates. Notifications are read locally and never stored or sent.
 
 ## Build
 
-Needs [Rust](https://rustup.rs) with the `stable-x86_64-pc-windows-gnu` toolchain and MinGW-w64 `windres` (from binutils) on `PATH`.
+Requires [Rust](https://rustup.rs) with the `stable-x86_64-pc-windows-gnu` toolchain and MinGW-w64 `windres` (from binutils) on `PATH`.
 
 ```bash
 cargo build --release
-```
-
-```bash
 cargo test
 ```
 
-Every behavior, size and timing is documented in **[docs/BEHAVIOR.md](docs/BEHAVIOR.md)** (and in-app update packaging in **[docs/UPDATES.md](docs/UPDATES.md)**). Pull requests go into `dev`.
+Behavior, layout dimensions, and timings are documented in [docs/BEHAVIOR.md](docs/BEHAVIOR.md), and update packaging in [docs/UPDATES.md](docs/UPDATES.md). Pull requests target `dev`.
 
 ## Contributors
 
@@ -71,31 +68,31 @@ Every behavior, size and timing is documented in **[docs/BEHAVIOR.md](docs/BEHAV
     <td align="center" width="230">
       <a href="https://github.com/kexlyu24"><img src="https://avatars.githubusercontent.com/u/201588681?v=4&s=200" width="88" height="88" alt="kexlyu24"></a><br>
       <a href="https://github.com/kexlyu24"><b>kexlyu24</b></a><br>
-      <sub>🛠️ Creator &amp; maintainer</sub>
+      <sub>Creator &amp; maintainer</sub>
     </td>
     <td align="center" width="230">
       <a href="https://github.com/overhaulpxl"><img src="https://avatars.githubusercontent.com/u/179252797?v=4&s=200" width="88" height="88" alt="overhaulpxl"></a><br>
       <a href="https://github.com/overhaulpxl"><b>overhaulpxl</b></a><br>
-      <sub>🔊 Volume · 📅 Calendar · ⚡ Performance</sub>
+      <sub>Volume · Calendar · Performance</sub>
     </td>
     <td align="center" width="230">
       <a href="https://github.com/aoisaki01"><img src="https://avatars.githubusercontent.com/u/198209758?v=4&s=200" width="88" height="88" alt="aoisaki01"></a><br>
       <a href="https://github.com/aoisaki01"><b>aoisaki01</b></a><br>
-      <sub>🧩 Quick Access · 🎨 Background themes</sub>
+      <sub>Quick Access · Background themes</sub>
     </td>
     <td align="center" width="230">
       <a href="https://github.com/levialavender"><img src="https://avatars.githubusercontent.com/u/124757715?v=4&s=200" width="88" height="88" alt="levialavender"></a><br>
       <a href="https://github.com/levialavender"><b>levialavender</b></a><br>
-      <sub>✏️ Text editing · ⬆️ Updater · 🖼️ Image drops</sub>
+      <sub>Text editing · Updater · Image drops</sub>
     </td>
   </tr>
 </table>
 
-Thanks for helping make Wisp better! Want to join? Open an issue, or a pull request into `dev`.
+Contributions are welcome. Open an issue or send a pull request to `dev`.
 
 ## Credits
 
-Lyrics from [LRCLIB](https://lrclib.net) and NetEase Cloud Music. [Inter](https://rsms.me/inter/) font, SIL Open Font License 1.1. Inspired by Apple's Dynamic Island; not affiliated with Apple.
+Lyrics from [LRCLIB](https://lrclib.net) and NetEase Cloud Music. [Inter](https://rsms.me/inter/) font under SIL Open Font License 1.1. Inspired by Apple's Dynamic Island; not affiliated with Apple.
 
 ## License
 
