@@ -845,6 +845,27 @@ impl State {
             rm,
             dt,
         );
+        if self.vol_level >= 0. {
+            self.music_anim.vol_display_level = self.vol_level;
+            self.music_anim.vol_display_muted = self.vol_muted;
+        }
+        let vol_vis_target = if self.vol_level >= 0. { 1. } else { 0. };
+        if self.reveal() < 0.05 {
+            // Snap before the Music page starts revealing so cached volume opens in lockstep
+            // with transport controls instead of lagging behind them.
+            self.music_anim.vol_vis_t = vol_vis_target;
+            self.music_anim.vol_vis_v = 0.;
+        } else {
+            m |= spring_to(
+                &mut self.music_anim.vol_vis_t,
+                &mut self.music_anim.vol_vis_v,
+                vol_vis_target,
+                22.,
+                0.88,
+                rm,
+                dt,
+            );
+        }
         m |= spring_to(
             &mut self.music_anim.vol_th_t,
             &mut self.music_anim.vol_th_v,

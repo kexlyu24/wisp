@@ -2260,6 +2260,49 @@ fn animation_jitter_guards_lock_page_origin_symmetry_and_wake_dt() {
 }
 
 #[test]
+fn volume_control_snaps_when_hidden_and_fades_smoothly_when_visible() {
+    let mut s = create_test_state();
+    s.active_tab = TAB_MUSIC;
+
+    // When cached volume is ready before the panel starts revealing, vol_vis_t snaps to 1.0
+    // so the slider opens in lockstep with transport controls rather than lagging behind.
+    s.expanded = true;
+    s.progress = 0.0;
+    s.vol_level = 0.7;
+    s.advance(0.016);
+    assert_eq!(s.music_anim.vol_vis_t, 1.0);
+    assert!((s.music_anim.vol_display_level - 0.7).abs() < 1e-6);
+
+    // Cold start while already open: volume arriving mid-open springs smoothly from 0 -> 1.
+    let mut s2 = create_test_state();
+    s2.active_tab = TAB_MUSIC;
+    s2.expanded = true;
+    s2.progress = 1.0;
+    s2.vol_level = -1.0;
+    s2.advance(0.016);
+    assert_eq!(s2.music_anim.vol_vis_t, 0.0);
+
+    s2.vol_level = 0.65;
+    s2.vol_muted = false;
+    s2.advance(0.016);
+    assert!(
+        s2.music_anim.vol_vis_t > 0.0 && s2.music_anim.vol_vis_t < 1.0,
+        "volume should fade in smoothly instead of popping, got {}",
+        s2.music_anim.vol_vis_t
+    );
+    for _ in 0..40 {
+        s2.advance(0.016);
+    }
+    assert!(s2.music_anim.vol_vis_t > 0.99);
+
+    // Losing the audio session while open fades out smoothly while preserving display level.
+    s2.vol_level = -1.0;
+    s2.advance(0.016);
+    assert!(s2.music_anim.vol_vis_t > 0.0 && s2.music_anim.vol_vis_t < 1.0);
+    assert!((s2.music_anim.vol_display_level - 0.65).abs() < 1e-6);
+}
+
+#[test]
 fn blend_mask_alpha_into_fades_over_non_black_without_darkening() {
     // Non-black custom theme backdrop (BGR in memory: R=0x40, G=0x70, B=0xa0).
     let bg = 0xff40_70a0u32;
