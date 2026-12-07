@@ -4,9 +4,15 @@ use crate::*;
 
 pub(crate) const WM_SETTINGS_IMPORT_BG: u32 = 0x8009;
 pub(crate) const WM_QUICK_BROWSE: u32 = 0x800A;
+pub(crate) const WM_WISP_ACTIVATE: u32 = 0x800B;
 
 pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     let ptr = GetWindowLongPtrW(hwnd, -21) as *mut State;
+    if msg == WM_WISP_ACTIVATE && !ptr.is_null() {
+        let s = &mut *ptr;
+        s.handle_second_instance_activate(hwnd, std::time::Instant::now());
+        return 0;
+    }
     if msg == WM_SETTINGS_IMPORT_BG && !ptr.is_null() {
         let owner = {
             let s = &mut *ptr;
