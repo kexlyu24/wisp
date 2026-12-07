@@ -355,6 +355,9 @@ fn main() {
             ensure_topmost(hwnd);
         }
         updater::health_ready();
+        if !smoke {
+            settings::sync_installed_version();
+        }
         diagnostics::info("app", "Native window initialized successfully");
         let running = state.running.clone();
         let pace = state.pace.clone();
