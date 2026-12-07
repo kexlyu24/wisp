@@ -1,4 +1,4 @@
-WISP 0.2.4 FOR WINDOWS
+WISP 0.3.0 FOR WINDOWS
 ======================
 
 Wisp is a Dynamic Island-style notch for Windows 10/11. It sits at the top
@@ -66,8 +66,11 @@ Want the exact original look? SF Pro is a free download from Apple:
   - Settings: click the gear at the right end of the notch's header, or click
     the Wisp icon in the system tray (near the clock, maybe behind the ^
     arrow) and choose "Settings...". "Quit Wisp" is in both places.
-  - Updates: Settings > Updates checks for a new version, downloads it
-    and installs it when you click Restart & update.
+  - Appearance & shape: switch between Classic Notch and Floating Island
+    in Settings > Notch, or try OLED, Frost, Aura, Slate, Liquid Glass
+    and custom image themes in Settings > Appearance.
+  - Updates: Settings > Updates checks for a new version; click Update now
+    to download, verify and restart into it automatically.
 
 
 4. GOOD TO KNOW
