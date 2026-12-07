@@ -3872,6 +3872,20 @@ fn second_instance_activate_respects_fullscreen_and_existing_expansion() {
         assert!(s.alert_until.is_none());
     }
 
+    // Modal file dialogs and open tray menus must not be covered by a second-launch activation.
+    s.fullscreen_mode = FullscreenMode::None;
+    for (modal, menu) in [(true, false), (false, true)] {
+        s.modal_dialog_open = modal;
+        s.menu_active = menu;
+        s.expanded = false;
+        s.alert_until = None;
+        assert!(!unsafe { s.handle_second_instance_activate(null_mut(), now) });
+        assert!(!s.expanded);
+        assert!(s.alert_until.is_none());
+    }
+    s.modal_dialog_open = false;
+    s.menu_active = false;
+
     // Collapsed on normal desktop (even while covered/minimal): opens and sets 3 s auto-close.
     s.fullscreen_mode = FullscreenMode::None;
     s.expanded = false;

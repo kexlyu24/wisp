@@ -192,7 +192,10 @@ impl State {
         hwnd: Hwnd,
         now: std::time::Instant,
     ) -> bool {
-        if self.fullscreen_mode != FullscreenMode::None {
+        if self.fullscreen_mode != FullscreenMode::None
+            || self.modal_dialog_open
+            || self.menu_active
+        {
             return false;
         }
         if !hwnd.is_null() {

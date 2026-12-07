@@ -96,7 +96,10 @@ jobs:
         $revision = if ($cargo.EndsWith('+hf')) { 1 } else { 0 }
         $numeric = "$(($cargo -split '\+')[0]).$revision"
 
-        $iscc = (& pwsh -NoProfile -File scripts/install-inno.ps1 | Select-Object -Last 1).Trim()
+        $iscc = (& (Join-Path $PWD 'scripts/install-inno.ps1') | Select-Object -Last 1).Trim()
+        if (-not $iscc -or -not (Test-Path $iscc)) {
+          throw "install-inno.ps1 did not return a valid ISCC.exe path: '$iscc'"
+        }
         $exePath = (Resolve-Path target/release/wisp.exe).Path
         $outDir = Join-Path $PWD 'out'
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null

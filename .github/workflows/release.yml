@@ -68,7 +68,10 @@ jobs:
         Copy-Item assets/fonts/Inter-LICENSE.txt "out/$name/Inter-LICENSE.txt"
         Compress-Archive -Path "out/$name" -DestinationPath "out/$name.zip"
 
-        $iscc = (& pwsh -NoProfile -File scripts/install-inno.ps1 | Select-Object -Last 1).Trim()
+        $iscc = (& (Join-Path $PWD 'scripts/install-inno.ps1') | Select-Object -Last 1).Trim()
+        if (-not $iscc -or -not (Test-Path $iscc)) {
+          throw "install-inno.ps1 did not return a valid ISCC.exe path: '$iscc'"
+        }
         $exePath = (Resolve-Path target/release/wisp.exe).Path
         $outDir = (Resolve-Path out).Path
         & $iscc /Q "/DAppVersion=$cargo" "/DOutputVersion=$env:VERSION" "/DAppNumericVersion=$numeric" "/DExePath=$exePath" "/DOutDir=$outDir" installer/wisp.iss
