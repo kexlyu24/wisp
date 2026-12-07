@@ -43,6 +43,49 @@ pub(crate) fn island_click_action(
     }
 }
 
+/// Computes the left and right cover-detection sample strips outside `footprint`, offset by any
+/// visible Island side-bubble widths (`left_extra`, `right_extra`) so DWM `BitBlt` never
+/// self-captures Wisp's own side bubbles.
+pub(crate) fn cover_strip_bounds(
+    footprint: Rect,
+    left_extra: i32,
+    right_extra: i32,
+    gap: i32,
+    strip: i32,
+) -> (Rect, Rect) {
+    let left_edge = footprint.left - left_extra.max(0) - gap;
+    let right_edge = footprint.right + right_extra.max(0) + gap;
+    (
+        Rect {
+            left: left_edge - strip,
+            top: footprint.top,
+            right: left_edge,
+            bottom: footprint.bottom,
+        },
+        Rect {
+            left: right_edge,
+            top: footprint.top,
+            right: right_edge + strip,
+            bottom: footprint.bottom,
+        },
+    )
+}
+
+/// Computes the horizontal footprint checked while shrunk in Auto minimal mode.
+/// Retains the widest footprint only while fluctuating collapsed lyrics are active so pausing
+/// music or turning lyrics off immediately releases a past wide lyric footprint.
+pub(crate) fn effective_cover_width(
+    prev_cover_w: f64,
+    col_base_w: f64,
+    lyrics_active: bool,
+) -> f64 {
+    if lyrics_active {
+        prev_cover_w.max(col_base_w)
+    } else {
+        col_base_w
+    }
+}
+
 /// Applies one completed background cover observation. Normally delegates to `cover_step`'s
 /// anti-flicker hysteresis, except for the single observation immediately following an explicit
 /// user toggle of Minimal mode ON (`immediate == true`).
@@ -303,11 +346,18 @@ impl State {
             self.maintain_topmost(hwnd);
         }
     }
+    /// True when the closed notch should shrink to the Minimal sliver (manual Minimal mode or
+    /// Auto minimal mode detecting content behind the notch; Exclusive fullscreen hides the notch).
+    pub(crate) fn is_minimal_active(&self) -> bool {
+        self.fullscreen_mode != FullscreenMode::Exclusive
+            && (self.settings.minimal_mode || self.covered)
+    }
     /// Checks a few times a second on a persistent worker thread whether the closed notch would
     /// cover another window (say, a maximized browser's tabs). A change must be seen twice in a
     /// row, so windows passing by don't make it flicker.
     pub(crate) unsafe fn update_cover(&mut self, hwnd: Hwnd, now: std::time::Instant) {
         if self.smoke
+            || self.settings.minimal_mode
             || !self.settings.minimal_when_covering
             || self.fullscreen_mode != FullscreenMode::None
         {
@@ -367,10 +417,11 @@ impl State {
             return;
         };
         self.cover_checked = Some(now);
-        // While shrunk, check the widest the notch has been since (lyric lines change its width), so a
-        // shorter line can't make the notch pop back out.
+        // While shrunk during live lyrics, retain the widest footprint so a shorter lyric line
+        // can't make the notch pop back out; when lyrics aren't active, track `col_base_w()` directly.
         if self.covered {
-            self.cover_w = self.cover_w.max(self.col_base_w());
+            self.cover_w =
+                effective_cover_width(self.cover_w, self.col_base_w(), self.clyric_t > 0.05);
         }
         let w = self.px(if self.covered {
             self.cover_w
@@ -391,22 +442,31 @@ impl State {
         };
         // A window behind the notch only counts if something is actually drawn there: an empty title bar
         // or tab strip is one flat color, while tabs, text or icons reaching the notch are not. While the
-        // notch is normal only thin strips just beside it are visible; once it is a sliver, the area under
-        // it shows too, so it grows back only when that whole area is clear again.
+        // notch is normal only thin strips outside the pill (and any visible Island side bubbles) are
+        // sampled; once it is a sliver, the area under it shows too.
         let (gap, strip, bottom) = (self.px(2.), self.px(14.), footprint.bottom);
+        let (left_extra, right_extra) = if !self.covered && self.is_island() {
+            let slot_span = island::BUBBLE_GAP + island::BUBBLE_SIZE + 4.;
+            (
+                if self.bubble_l_t > 0.01 {
+                    self.px(slot_span * self.bubble_l_t.clamp(0., 1.))
+                } else {
+                    0
+                },
+                if self.bubble_r_t > 0.01 {
+                    self.px(slot_span * self.bubble_r_t.clamp(0., 1.))
+                } else {
+                    0
+                },
+            )
+        } else {
+            (0, 0)
+        };
+        let (left_strip, right_strip) =
+            cover_strip_bounds(footprint, left_extra, right_extra, gap, strip);
         let mut areas = Vec::with_capacity(5);
-        areas.push(Rect {
-            left: footprint.left - gap - strip,
-            top: top_off,
-            right: footprint.left - gap,
-            bottom,
-        });
-        areas.push(Rect {
-            left: footprint.right + gap,
-            top: top_off,
-            right: footprint.right + gap + strip,
-            bottom,
-        });
+        areas.push(left_strip);
+        areas.push(right_strip);
         if self.covered && self.mini_t > 0.99 {
             let mini = self.px(MINI_W) / 2 + self.px(8.);
             let sliver_bottom = if self.is_island() {
@@ -436,6 +496,7 @@ impl State {
         self.cover_gen = self.cover_gen.wrapping_add(1);
         let job = CoverJob {
             own: hwnd as usize,
+            settings_hwnd: self.settings_win.hwnd() as usize,
             footprint,
             areas,
             generation: self.cover_gen,
@@ -448,7 +509,7 @@ impl State {
     pub(crate) fn island_slots(&self) -> island::IslandSlots {
         let collapsed_clean = !self.expanded
             && !self.notice_shown()
-            && !self.covered
+            && !self.is_minimal_active()
             && self.mini_t < 0.05
             && self.progress < 0.05;
         island::resolve_island_slots(

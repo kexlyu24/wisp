@@ -39,14 +39,18 @@ const CARD_BG: u32 = 0x1e1c1c; // rgb(28, 28, 30) (#1c1c1e)
 const DIVIDER: u32 = 0x262424; // rgb(36, 36, 38) (#242426)
 const ROW_SEP: u32 = 0x2e2c2c; // rgb(44, 44, 46) (#2c2c2e)
 
-const NOTCH_ROWS: [(&str, &str); 4] = [
+const NOTCH_ROWS: [(&str, &str); 5] = [
     (
         "Open on hover",
         "Expand the panel when the pointer reaches the top edge",
     ),
     (
         "Minimal mode",
-        "Shrink to a thin sliver when covering browser tabs or content",
+        "Keep the closed notch shrunk to a thin sliver",
+    ),
+    (
+        "Auto minimal mode",
+        "Shrink automatically when covering browser tabs or content",
     ),
     (
         "Lyrics when closed",
@@ -57,6 +61,7 @@ const NOTCH_ROWS: [(&str, &str); 4] = [
         "Briefly spring open for incoming Windows notifications",
     ),
 ];
+const NOTCH_SWITCH_COUNT: usize = NOTCH_ROWS.len();
 
 const GENERAL_ROWS: [(&str, &str); 3] = [
     (
@@ -463,7 +468,8 @@ impl SettingsWindow {
             let sw_rect = |hit: i32| -> Option<(f64, f64, f64, f64)> {
                 match self.section {
                     SettingsSection::Notch
-                        if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + 4).contains(&hit) =>
+                        if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32)
+                            .contains(&hit) =>
                     {
                         let k = (hit - HIT_SWITCH_BASE) as f64;
                         Some((
@@ -474,9 +480,11 @@ impl SettingsWindow {
                         ))
                     }
                     SettingsSection::General
-                        if (HIT_SWITCH_BASE + 4..HIT_SWITCH_BASE + 7).contains(&hit) =>
+                        if (HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32
+                            ..HIT_SWITCH_BASE + SETTING_ROWS.len() as i32)
+                            .contains(&hit) =>
                     {
-                        let k = (hit - (HIT_SWITCH_BASE + 4)) as f64;
+                        let k = (hit - (HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32)) as f64;
                         Some((
                             CONTENT_X + 4.,
                             SWITCH_CARD_Y + k * SWITCH_ROW_H + 4.,
@@ -1019,7 +1027,7 @@ impl SettingsWindow {
                     .settings_win
                     .set_section(SettingsSection::from_index((h - HIT_NAV_BASE) as usize));
             }
-            h if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + 7).contains(&h) => {
+            h if (HIT_SWITCH_BASE..HIT_SWITCH_BASE + SETTING_ROWS.len() as i32).contains(&h) => {
                 let item = SETTING_ROWS[(h - HIT_SWITCH_BASE) as usize].1;
                 state.change_setting(main_hwnd, item);
             }
@@ -1405,7 +1413,7 @@ impl SettingsWindow {
                     "BEHAVIOR",
                     SECONDARY,
                     CONTENT_X + 4.,
-                    166.,
+                    165.,
                     160.,
                     14.,
                     false,
@@ -1414,12 +1422,13 @@ impl SettingsWindow {
                     CONTENT_X,
                     cy_off(NOTCH_SWITCH_CARD_Y),
                     CONTENT_W,
-                    4. * NOTCH_SWITCH_ROW_H,
+                    NOTCH_SWITCH_COUNT as f64 * NOTCH_SWITCH_ROW_H,
                     12.,
                     cf(CARD_BG),
                 );
                 if sw.switch_hover.a > 0.001 && sw.switch_hover.w > 0. {
-                    let sw_pressed = (HIT_SWITCH_BASE..HIT_SWITCH_BASE + 4).contains(&sw.pressed);
+                    let sw_pressed = (HIT_SWITCH_BASE..HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32)
+                        .contains(&sw.pressed);
                     let a = if sw_pressed { 0.14 } else { 0.08 }
                         * sw.switch_hover.a.clamp(0., 1.)
                         * content_a;
@@ -1440,9 +1449,9 @@ impl SettingsWindow {
                         title,
                         WHITE,
                         CONTENT_X + 14.,
-                        ry + 7.,
+                        ry + 4.,
                         CONTENT_W - 74.,
-                        18.,
+                        17.,
                         false,
                     );
                     draw_c_text(
@@ -1450,9 +1459,9 @@ impl SettingsWindow {
                         sub,
                         SECONDARY,
                         CONTENT_X + 14.,
-                        ry + 26.,
+                        ry + 22.,
                         CONTENT_W - 74.,
-                        16.,
+                        15.,
                         false,
                     );
                     draw_c_switch(
@@ -1460,7 +1469,7 @@ impl SettingsWindow {
                         ry + (NOTCH_SWITCH_ROW_H - 20.) / 2.,
                         state.switch_t[k],
                     );
-                    if k < 3 {
+                    if k + 1 < NOTCH_SWITCH_COUNT {
                         r.round(
                             CONTENT_X + 14.,
                             cy_off(ry + NOTCH_SWITCH_ROW_H - 1.),
@@ -1476,7 +1485,7 @@ impl SettingsWindow {
                     "Changes save automatically.",
                     TERTIARY,
                     CONTENT_X + 4.,
-                    NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 10.,
+                    NOTCH_SWITCH_CARD_Y + NOTCH_SWITCH_COUNT as f64 * NOTCH_SWITCH_ROW_H + 8.,
                     CONTENT_W,
                     16.,
                     false,
@@ -1513,8 +1522,9 @@ impl SettingsWindow {
                     cf(CARD_BG),
                 );
                 if sw.switch_hover.a > 0.001 && sw.switch_hover.w > 0. {
-                    let sw_pressed =
-                        (HIT_SWITCH_BASE + 4..HIT_SWITCH_BASE + 7).contains(&sw.pressed);
+                    let sw_pressed = (HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32
+                        ..HIT_SWITCH_BASE + SETTING_ROWS.len() as i32)
+                        .contains(&sw.pressed);
                     let a = if sw_pressed { 0.14 } else { 0.08 }
                         * sw.switch_hover.a.clamp(0., 1.)
                         * content_a;
@@ -1529,7 +1539,7 @@ impl SettingsWindow {
                     );
                 }
                 for (k, &(title, sub)) in GENERAL_ROWS.iter().enumerate() {
-                    let idx = 4 + k;
+                    let idx = NOTCH_SWITCH_COUNT + k;
                     let ry = SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H;
                     draw_c_text(
                         7,
@@ -2757,8 +2767,8 @@ pub const SHORTCUT_LABEL_Y: f64 = 298.;
 pub const SHORTCUT_CARD_Y: f64 = 316.;
 pub const SHORTCUT_ROW_H: f64 = 54.;
 pub const NOTCH_STYLE_CARD_Y: f64 = 114.;
-pub const NOTCH_SWITCH_CARD_Y: f64 = 182.;
-pub const NOTCH_SWITCH_ROW_H: f64 = 50.;
+pub const NOTCH_SWITCH_CARD_Y: f64 = 180.;
+pub const NOTCH_SWITCH_ROW_H: f64 = 42.;
 
 pub const STYLE_CARD_Y: f64 = 114.;
 pub const STYLE_TILE_PAD: f64 = 8.;
@@ -2988,7 +2998,7 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
                     return HIT_NOTCH_STYLE_BASE + i as i32;
                 }
             }
-            for k in 0..4 {
+            for k in 0..NOTCH_SWITCH_COUNT {
                 let ry = NOTCH_SWITCH_CARD_Y + k as f64 * NOTCH_SWITCH_ROW_H;
                 if in_rect(x, y, (CONTENT_X, ry, CONTENT_W, NOTCH_SWITCH_ROW_H)) {
                     return HIT_SWITCH_BASE + k as i32;
@@ -2997,10 +3007,10 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
             HIT_NONE
         }
         SettingsSection::General => {
-            for k in 0..3 {
+            for k in 0..GENERAL_ROWS.len() {
                 let ry = SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H;
                 if in_rect(x, y, (CONTENT_X, ry, CONTENT_W, SWITCH_ROW_H)) {
-                    return HIT_SWITCH_BASE + 4 + k as i32;
+                    return HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32 + k as i32;
                 }
             }
             let (pill_r, clear_opt) =
@@ -3189,7 +3199,7 @@ mod tests {
                 HIT_NOTCH_STYLE_BASE + i as i32
             );
         }
-        for k in 0..4 {
+        for k in 0..NOTCH_SWITCH_COUNT {
             assert_eq!(
                 hit_test(
                     notch,
@@ -3203,17 +3213,19 @@ mod tests {
             hit_test(
                 notch,
                 350.,
-                NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 20.
+                NOTCH_SWITCH_CARD_Y + NOTCH_SWITCH_COUNT as f64 * NOTCH_SWITCH_ROW_H + 20.
             ),
             HIT_NONE
         );
-        assert!(NOTCH_SWITCH_CARD_Y + 4. * NOTCH_SWITCH_ROW_H + 26. <= SET_WIN_H);
+        assert!(
+            NOTCH_SWITCH_CARD_Y + NOTCH_SWITCH_COUNT as f64 * NOTCH_SWITCH_ROW_H + 24. <= SET_WIN_H
+        );
 
         let general = ctx(SettingsSection::General);
-        for k in 0..3 {
+        for k in 0..GENERAL_ROWS.len() {
             assert_eq!(
                 hit_test(general, 350., SWITCH_CARD_Y + k as f64 * SWITCH_ROW_H + 20.),
-                HIT_SWITCH_BASE + 4 + k as i32
+                HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32 + k as i32
             );
         }
         assert_eq!(

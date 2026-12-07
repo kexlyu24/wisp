@@ -209,7 +209,9 @@ pub struct Settings {
     /// Skip animations when Windows' "Animation effects" is off. Off by default: many PCs turn that
     /// off for speed, and Wisp's springs are the point.
     pub follow_windows_animations: bool,
-    /// Shrink the closed notch to a sliver while it would cover another window's content.
+    /// Always keep the closed notch shrunk to a thin sliver until turned off.
+    pub minimal_mode: bool,
+    /// Shrink the closed notch to a sliver automatically while it would cover another window's content.
     pub minimal_when_covering: bool,
     /// Pomodoro lengths in minutes: focus, short break, long break.
     pub pomo_minutes: [u32; 3],
@@ -223,7 +225,7 @@ pub struct Settings {
     pub bg_pos: u32,
     /// Notch silhouette mode: 0 = Classic Notch (attached to top edge), 1 = Floating Island pill.
     pub notch_style: u32,
-    /// Global hotkey to toggle `minimal_when_covering` (`None` when explicitly cleared).
+    /// Global hotkey to toggle manual `minimal_mode` (`None` when explicitly cleared).
     pub minimal_hotkey: Option<Hotkey>,
 }
 
@@ -235,6 +237,7 @@ impl Default for Settings {
             collapsed_lyrics: true,
             clock_24h: true,
             follow_windows_animations: false,
+            minimal_mode: false,
             minimal_when_covering: true,
             pomo_minutes: [25, 5, 15],
             bg_style: 3,
@@ -247,12 +250,13 @@ impl Default for Settings {
     }
 }
 
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "notifications",
     "open_on_hover",
     "collapsed_lyrics",
     "clock_24h",
     "follow_windows_animations",
+    "minimal_mode",
     "minimal_when_covering",
 ];
 
@@ -272,13 +276,14 @@ pub(crate) fn effective_bg_blur(bg_style: u32, bg_blur: u32) -> u32 {
 }
 
 impl Settings {
-    fn fields(&mut self) -> [&mut bool; 6] {
+    fn fields(&mut self) -> [&mut bool; 7] {
         [
             &mut self.notifications,
             &mut self.open_on_hover,
             &mut self.collapsed_lyrics,
             &mut self.clock_24h,
             &mut self.follow_windows_animations,
+            &mut self.minimal_mode,
             &mut self.minimal_when_covering,
         ]
     }
@@ -478,6 +483,7 @@ mod tests {
             collapsed_lyrics: false,
             clock_24h: false,
             follow_windows_animations: true,
+            minimal_mode: true,
             minimal_when_covering: false,
             pomo_minutes: [50, 10, 20],
             bg_style: 1,
@@ -529,6 +535,7 @@ mod tests {
         assert!(def.collapsed_lyrics);
         assert!(def.clock_24h);
         assert!(!def.follow_windows_animations);
+        assert!(!def.minimal_mode);
         assert!(def.minimal_when_covering);
 
         for (key, inverted_line) in [
@@ -537,6 +544,7 @@ mod tests {
             ("collapsed_lyrics", "collapsed_lyrics=0\n"),
             ("clock_24h", "clock_24h=0\n"),
             ("follow_windows_animations", "follow_windows_animations=1\n"),
+            ("minimal_mode", "minimal_mode=1\n"),
             ("minimal_when_covering", "minimal_when_covering=0\n"),
         ] {
             let s = Settings::parse(inverted_line);
@@ -546,6 +554,7 @@ mod tests {
                 "collapsed_lyrics" => assert!(!s.collapsed_lyrics),
                 "clock_24h" => assert!(!s.clock_24h),
                 "follow_windows_animations" => assert!(s.follow_windows_animations),
+                "minimal_mode" => assert!(s.minimal_mode),
                 "minimal_when_covering" => assert!(!s.minimal_when_covering),
                 _ => unreachable!(),
             }
@@ -598,6 +607,15 @@ mod tests {
         let formatted_none = cleared.format();
         assert!(formatted_none.contains("minimal_hotkey=none\n"));
         assert_eq!(Settings::parse(&formatted_none).minimal_hotkey, None);
+
+        // Manual minimal_mode defaults to false and persists independently of minimal_when_covering.
+        assert!(!Settings::default().minimal_mode);
+        assert!(Settings::default().minimal_when_covering);
+        let manual_only = Settings::parse("minimal_mode=1\nminimal_when_covering=0\n");
+        assert!(manual_only.minimal_mode);
+        assert!(!manual_only.minimal_when_covering);
+        let manual_rt = Settings::parse(&manual_only.format());
+        assert_eq!(manual_rt, manual_only);
 
         let combo = Hotkey {
             mods: MOD_CONTROL | MOD_ALT | MOD_SHIFT,

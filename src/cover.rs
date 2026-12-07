@@ -260,17 +260,18 @@ pub(crate) fn eq_wide_ascii(wide: &[u16], ascii: &[u8]) -> bool {
     wide.len() == ascii.len() && wide.iter().zip(ascii.iter()).all(|(&w, &a)| w == a as u16)
 }
 /// True when the topmost real window under `footprint` (screen pixels) is an app window rather than
-/// the desktop: something would sit behind the closed notch. Click-through overlays are ignored.
-pub(crate) unsafe fn covers_window(own: Hwnd, footprint: Rect) -> bool {
+/// the desktop: something would sit behind the closed notch. Click-through overlays, Wisp's own
+/// Settings window, invisible DWM shadows, and transient Windows shell host classes are ignored.
+pub(crate) unsafe fn covers_window(own: Hwnd, settings_hwnd: Hwnd, footprint: Rect) -> bool {
     let mut w = GetTopWindow(null_mut());
     while !w.is_null() {
         if w != own
+            && (settings_hwnd.is_null() || w != settings_hwnd)
             && IsWindowVisible(w) != 0
             && IsIconic(w) == 0
             && GetWindowLongPtrW(w, -20) as u32 & 0x20 == 0
         {
-            let mut r = Rect::default();
-            GetWindowRect(w, &mut r);
+            let r = visible_window_rect(w);
             if r.right > r.left
                 && r.bottom > r.top
                 && r.left < footprint.right
@@ -282,7 +283,15 @@ pub(crate) unsafe fn covers_window(own: Hwnd, footprint: Rect) -> bool {
                 let mut name = [0u16; 64];
                 let len = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
                 let class = &name[..len];
-                return !eq_wide_ascii(class, b"Progman") && !eq_wide_ascii(class, b"WorkerW");
+                if eq_wide_ascii(class, b"Progman") || eq_wide_ascii(class, b"WorkerW") {
+                    return false;
+                }
+                let class_str = String::from_utf16_lossy(class);
+                if is_topmost_ignored_class(&class_str) {
+                    w = GetWindow(w, 2);
+                    continue;
+                }
+                return true;
             }
         }
         w = GetWindow(w, 2);
@@ -403,6 +412,7 @@ impl Drop for ScreenGrabber {
 }
 pub(crate) struct CoverJob {
     pub(crate) own: usize,
+    pub(crate) settings_hwnd: usize,
     pub(crate) footprint: Rect,
     pub(crate) areas: Vec<Rect>,
     pub(crate) generation: u64,
@@ -424,8 +434,9 @@ impl CoverWorker {
             .spawn(move || unsafe {
                 let mut grabber = ScreenGrabber::new();
                 while let Ok(job) = job_rx.recv() {
-                    let covers = covers_window(job.own as Hwnd, job.footprint)
-                        && !screen_is_flat_with(&mut grabber, &job.areas);
+                    let covers =
+                        covers_window(job.own as Hwnd, job.settings_hwnd as Hwnd, job.footprint)
+                            && !screen_is_flat_with(&mut grabber, &job.areas);
                     if res_tx
                         .send(CoverResult {
                             generation: job.generation,

@@ -1,8 +1,13 @@
-# Global Keybind for Minimal Mode Toggle
+# Dual Minimal Mode, Auto-Minimal Fixes & Global Keybind
 
 ## Intent and Why
 
-Users want a fast global keyboard shortcut to toggle Wisp's **Minimal mode** setting (`settings.minimal_when_covering`, the exact same toggle shown in **Settings → Notch**) on or off from any application without opening Settings or the system tray. Default shortcut is **`Ctrl+Alt+M`**, customizable or clearable from **Settings → General**. *(An Open Notch global keybind is intentionally deferred for a later request.)*
+Previously Wisp had a single `"Minimal mode"` switch (`settings.minimal_when_covering`) that only shrunk automatically when content reached behind the notch. Users want two distinct, predictable toggles in **Settings → Notch**:
+
+1. **Minimal mode** (`settings.minimal_mode`, default `false`, saved as `minimal_mode=0|1`): manual always-sliver mode that immediately shrinks the closed notch to `120×6` everywhere (even over an empty desktop) while still opening on hover/click and popping notifications. Toggled globally via the customizable hotkey (default **`Ctrl+Alt+M`**) without disturbing Auto minimal mode.
+2. **Auto minimal mode** (`settings.minimal_when_covering`, default `true`, saved as `minimal_when_covering=0|1`): automatically shrinks the closed notch only when another window's content reaches behind it — with three concrete cover-detection bugs fixed (Island side-bubble `BitBlt` self-capture, sticky `cover_w` lyric width after playback stops, and `covers_window` DWM shadow / Settings window / shell host filtering).
+
+*(An Open Notch global keybind remains intentionally deferred for a later request.)*
 
 ## Goals, Non-Goals, and Anti-Goals
 
@@ -72,9 +77,12 @@ Users want a fast global keyboard shortcut to toggle Wisp's **Minimal mode** set
 - `State::suspend_minimal_hotkey(&mut self, hwnd: Hwnd)` called when entering recorder mode so pressing the current chord records cleanly instead of firing `WM_HOTKEY`.
 - On startup (`src/main.rs`, right after `state.apply_settings()`): call `state.sync_minimal_hotkey(hwnd)`.
 - On `WM_DESTROY` (`2` in `src/wndproc.rs`): call `s.suspend_minimal_hotkey(hwnd)` to cleanly unregister.
-- In `State::change_setting(hwnd, tray::item::MINIMAL)`:
-  - When toggled **ON**: resets `self.cover_checked` (`Option<Instant>` -> `None`), clears `cover_pending`/`cover_count`, sets `cover_immediate = true`, and calls `self.wake_motion()`.
-  - When toggled **OFF**: clears `covered`, `cover_pending`, `cover_count`, `cover_immediate`, and calls `self.wake_motion()`.
+- **Auto minimal mode bug fixes (`src/cover.rs`, `src/state/layout.rs`):**
+  - Offset left/right `14 pt` cover sample strips outside visible Island side bubbles (+ `4 pt` margin) via `cover_strip_bounds` so Windows 10/11 DWM `BitBlt` never self-captures Wisp's own side bubbles.
+  - Reset `cover_w` to `col_base_w()` when collapsed lyrics are not active (`effective_cover_width`) so a past long lyric line cannot trap the notch in Minimal mode after music stops/pauses.
+  - Skip Wisp's own `SettingsWindow`, skip `is_topmost_ignored_class` shell windows (continuing Z-order walk behind them), and use `visible_window_rect` (DWM extended frame bounds) in `covers_window`.
+- **Settings → Notch 5-row `BEHAVIOR` card (`src/settings_win.rs`):** splits the card into 5 rows (`NOTCH_SWITCH_CARD_Y = 180.`, `NOTCH_SWITCH_ROW_H = 42.`, `SETTING_ROWS` length 8): `Open on hover`, `Minimal mode`, `Auto minimal mode`, `Lyrics when closed`, `Notification popups` — fitting inside `SET_WIN_H = 420.` with footer at `y = 398.`.
+- **Hotkey target:** `WM_HOTKEY` (`HOTKEY_ID_MINIMAL`) toggles `tray::item::MINIMAL_MANUAL` (`settings.minimal_mode`), instantly shrinking/restoring the notch without altering `settings.minimal_when_covering`; turning manual `Minimal mode` OFF when `Auto minimal mode` is ON arms one-shot `cover_immediate` so Auto minimal takes over smoothly if content is behind the notch.
 - On `WM_HOTKEY` (`0x0312` in `src/wndproc.rs`, when `w as i32 == HOTKEY_ID_MINIMAL`):
   - Ignore if `s.smoke || s.settings_win.is_recording_hotkey()`.
   - Call `s.change_setting(hwnd, tray::item::MINIMAL)` and, if `s.settings_win.is_open()`, call `s.settings_win.request_paint()`.

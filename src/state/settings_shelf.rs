@@ -23,6 +23,7 @@ impl State {
         use tray::item::*;
         match item {
             OPEN_ON_HOVER => self.settings.open_on_hover,
+            MINIMAL_MANUAL => self.settings.minimal_mode,
             MINIMAL => self.settings.minimal_when_covering,
             COLLAPSED_LYRICS => self.settings.collapsed_lyrics,
             NOTIFICATIONS => self.settings.notifications,
@@ -53,10 +54,27 @@ impl State {
             FOLLOW_ANIMATIONS => {
                 self.settings.follow_windows_animations = !self.settings.follow_windows_animations
             }
+            MINIMAL_MANUAL => {
+                self.settings.minimal_mode = !self.settings.minimal_mode;
+                self.cover_pending = false;
+                self.cover_count = 0;
+                self.cover_in_flight = false;
+                self.cover_gen = self.cover_gen.wrapping_add(1);
+                if self.settings.minimal_mode {
+                    self.covered = false;
+                    self.cover_immediate = false;
+                } else if self.settings.minimal_when_covering {
+                    self.cover_checked = None;
+                    self.cover_immediate = true;
+                }
+                self.wake_motion();
+            }
             MINIMAL => {
                 self.settings.minimal_when_covering = !self.settings.minimal_when_covering;
                 self.cover_pending = false;
                 self.cover_count = 0;
+                self.cover_in_flight = false;
+                self.cover_gen = self.cover_gen.wrapping_add(1);
                 if self.settings.minimal_when_covering {
                     self.cover_checked = None;
                     self.cover_immediate = true;
@@ -171,7 +189,7 @@ impl State {
         }
     }
 
-    /// Handles a `WM_HOTKEY` trigger for Minimal mode.
+    /// Handles a `WM_HOTKEY` trigger for manual Minimal mode.
     pub(crate) unsafe fn handle_minimal_hotkey(&mut self, hwnd: Hwnd) -> bool {
         if self.smoke
             || self.menu_active
@@ -180,7 +198,7 @@ impl State {
         {
             return false;
         }
-        self.change_setting(hwnd, tray::item::MINIMAL);
+        self.change_setting(hwnd, tray::item::MINIMAL_MANUAL);
         if self.settings_win.is_open() {
             self.settings_win.request_paint();
         }

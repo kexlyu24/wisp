@@ -639,8 +639,8 @@ pub(crate) fn create_test_state() -> State {
         notif_badge_t: 0.,
         notif_badge_v: 0.,
         autostart: false,
-        switch_t: [0.; 7],
-        switch_v: [0.; 7],
+        switch_t: [0.; 8],
+        switch_v: [0.; 8],
         mini_t: 0.,
         mini_v: 0.,
         covered: false,
@@ -3931,7 +3931,60 @@ fn minimal_hotkey_conflict_preserves_previous_registration_state() {
     s.modal_dialog_open = false;
 
     assert!(unsafe { s.handle_minimal_hotkey(null_mut()) });
-    assert!(!s.settings.minimal_when_covering);
+    assert!(s.settings.minimal_mode);
+    assert!(s.settings.minimal_when_covering);
+    assert!(s.is_minimal_active());
     assert!(s.settings_win.take_dirty());
     assert!(s.notify_rx.is_none());
+
+    // Pressing hotkey again turns manual Minimal mode OFF without modifying Auto minimal mode,
+    // and arms immediate cover re-evaluation so Auto minimal can take over without a 3 s stall.
+    s.cover_checked = Some(std::time::Instant::now());
+    assert!(unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert!(!s.settings.minimal_mode);
+    assert!(s.settings.minimal_when_covering);
+    assert!(s.cover_immediate);
+    assert!(s.cover_checked.is_none());
+}
+
+#[test]
+fn auto_minimal_cover_helpers_avoid_island_bubbles_and_sticky_lyric_width() {
+    // 1. Island side bubbles: left/right 14 px strips must sit strictly outside active bubbles
+    //    so DWM BitBlt never self-captures Wisp's own circular side bubbles.
+    let fp = Rect {
+        left: 840,
+        top: 10,
+        right: 1080,
+        bottom: 46,
+    };
+    let (l_no_b, r_no_b) = cover_strip_bounds(fp, 0, 0, 2, 14);
+    assert_eq!((l_no_b.left, l_no_b.right), (824, 838));
+    assert_eq!((r_no_b.left, r_no_b.right), (1082, 1096));
+
+    // With a 44 px right bubble and 44 px left bubble (+ 4 px halo margin), strips clear bubbles.
+    let (l_with_b, r_with_b) = cover_strip_bounds(fp, 48, 48, 2, 14);
+    assert!(l_with_b.right <= fp.left - 48);
+    assert!(r_with_b.left >= fp.right + 48);
+    assert_eq!(l_with_b.right - l_with_b.left, 14);
+    assert_eq!(r_with_b.right - r_with_b.left, 14);
+
+    // 2. Sticky lyric width: keep widest footprint while active lyrics scroll, but drop back to
+    //    col_base_w as soon as lyrics turn off so pausing music never traps Auto minimal mode.
+    assert_eq!(effective_cover_width(520., 300., true), 520.);
+    assert_eq!(effective_cover_width(232., 480., true), 480.);
+    assert_eq!(effective_cover_width(520., 140., false), 140.);
+    assert_eq!(effective_cover_width(520., 232., false), 232.);
+
+    // 3. Manual minimal mode drives mini_target = 1.0 even when covered == false and hides
+    //    Island side bubbles, while Exclusive fullscreen still yields false.
+    let mut s = create_test_state();
+    s.expanded = false;
+    s.covered = false;
+    s.settings.minimal_mode = true;
+    s.fullscreen_mode = FullscreenMode::None;
+    assert!(s.is_minimal_active());
+    s.fullscreen_mode = FullscreenMode::Borderless;
+    assert!(s.is_minimal_active());
+    s.fullscreen_mode = FullscreenMode::Exclusive;
+    assert!(!s.is_minimal_active());
 }

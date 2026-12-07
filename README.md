@@ -26,7 +26,7 @@ Now Playing, synced lyrics, notifications, calendar, to-dos, Pomodoro, Quick Acc
 - **File shelf:** drop local files or browser images onto the notch, group them into folders, and drag them back out into any app.
 - **Quick Access:** search and launch apps or custom shortcuts with drag-to-reorder.
 - **Appearance & Liquid Glass:** Frost, Aura, Slate, OLED, custom image, or optical Liquid Glass with live desktop refraction.
-- **Minimal & game-aware fullscreen:** shrinks to a sliver when covering browser tabs (toggleable anytime via a customizable global hotkey, default `Ctrl+Alt+M`), hides during exclusive fullscreen games, and turns click-through in borderless fullscreen without stealing focus.
+- **Minimal & game-aware fullscreen:** supports manual Minimal mode (toggleable anytime via a customizable global hotkey, default `Ctrl+Alt+M`) and Auto minimal mode over browser tabs, hides during exclusive fullscreen games, and turns click-through in borderless fullscreen without stealing focus.
 - **Standalone Settings & updates:** dark-mode Settings popup window and in-app updates from official GitHub Releases.
 
 <table>
