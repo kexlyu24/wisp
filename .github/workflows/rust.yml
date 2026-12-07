@@ -87,6 +87,85 @@ jobs:
         Write-Output $result
         if (-not $result.StartsWith('PASS')) { throw "smoke test failed" }
 
+    - name: Build and verify installer
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+        $outVer = $cargo -replace '\+hf$', 'hf'
+        $revision = if ($cargo.EndsWith('+hf')) { 1 } else { 0 }
+        $numeric = "$(($cargo -split '\+')[0]).$revision"
+
+        $iscc = (& pwsh -NoProfile -File scripts/install-inno.ps1 | Select-Object -Last 1).Trim()
+        $exePath = (Resolve-Path target/release/wisp.exe).Path
+        $outDir = Join-Path $PWD 'out'
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+        & $iscc /Q "/DAppVersion=$cargo" "/DOutputVersion=$outVer" "/DAppNumericVersion=$numeric" "/DExePath=$exePath" "/DOutDir=$outDir" installer/wisp.iss
+        if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+        $setupExe = Join-Path $outDir "Wisp-$outVer-windows-x64-setup.exe"
+        if (-not (Test-Path $setupExe) -or (Get-Item $setupExe).Length -lt 65536) {
+          throw "Expected installer executable at $setupExe"
+        }
+
+        $testDir = Join-Path $env:RUNNER_TEMP 'wisp-install-test'
+        $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\kexlyu24.Wisp_is1'
+        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+
+        function Wait-UninstallDone([string]$dir, [string]$key) {
+          for ($i = 0; $i -lt 150; $i++) {
+            if (-not (Test-Path $dir) -and -not (Test-Path $key)) { return }
+            Start-Sleep -Milliseconds 100
+          }
+          throw "Uninstall did not finish cleanly (dir exists: $(Test-Path $dir), key exists: $(Test-Path $key))"
+        }
+
+        try {
+          # Pass 1: silent install -> verify files & Uninstall metadata -> simulate Settings autostart & updater backup -> silent uninstall cleans everything.
+          $p = Start-Process -FilePath $setupExe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$testDir`" /TASKS=`"`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent install (pass 1) failed with exit code $($p.ExitCode)" }
+
+          foreach ($f in @('wisp.exe', 'README.txt', 'LICENSE.txt', 'Inter-LICENSE.txt', 'unins000.exe')) {
+            if (-not (Test-Path (Join-Path $testDir $f))) { throw "Missing installed file: $f" }
+          }
+          $reg = Get-ItemProperty -Path $uninstKey
+          if ($reg.DisplayVersion -cne $cargo) {
+            throw "Unexpected DisplayVersion: '$($reg.DisplayVersion)' (expected '$cargo')"
+          }
+          $normLoc = ($reg.InstallLocation.TrimEnd('\')).ToLowerInvariant()
+          if ($normLoc -ne $testDir.TrimEnd('\').ToLowerInvariant()) {
+            throw "Unexpected InstallLocation: '$($reg.InstallLocation)' (expected '$testDir')"
+          }
+
+          New-Item -Path $runKey -Force | Out-Null
+          Set-ItemProperty -Path $runKey -Name 'Wisp' -Value "`"$testDir\wisp.exe`""
+          Set-Content -Path (Join-Path $testDir 'wisp-backup-1234.exe') -Value 'backup'
+
+          $u = Start-Process -FilePath (Join-Path $testDir 'unins000.exe') -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "Silent uninstall (pass 1) failed with exit code $($u.ExitCode)" }
+          Wait-UninstallDone $testDir $uninstKey
+          if ((Get-ItemProperty -Path $runKey -Name 'Wisp' -ErrorAction SilentlyContinue)) {
+            throw 'Owned HKCU Run\Wisp value was not removed by uninstall'
+          }
+
+          # Pass 2: unrelated portable Run\Wisp entry must NOT be deleted on uninstall.
+          $p2 = Start-Process -FilePath $setupExe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$testDir`" /TASKS=`"`"" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Silent install (pass 2) failed with exit code $($p2.ExitCode)" }
+          $portableCmd = '"C:\Portable\Wisp\wisp.exe"'
+          Set-ItemProperty -Path $runKey -Name 'Wisp' -Value $portableCmd
+
+          $u2 = Start-Process -FilePath (Join-Path $testDir 'unins000.exe') -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($u2.ExitCode -ne 0) { throw "Silent uninstall (pass 2) failed with exit code $($u2.ExitCode)" }
+          Wait-UninstallDone $testDir $uninstKey
+          $kept = (Get-ItemProperty -Path $runKey -Name 'Wisp' -ErrorAction SilentlyContinue).Wisp
+          if ($kept -ne $portableCmd) {
+            throw "Unrelated portable Run\Wisp was altered or removed (got '$kept')"
+          }
+        } finally {
+          Remove-ItemProperty -Path $runKey -Name 'Wisp' -ErrorAction SilentlyContinue
+        }
+
     - name: Upload wisp.exe artifact
       uses: actions/upload-artifact@v4
       with:
@@ -94,4 +173,11 @@ jobs:
         path: |
           target/release/wisp.exe
           assets/fonts/Inter-LICENSE.txt
+        retention-days: 7
+
+    - name: Upload installer artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: wisp-installer
+        path: out/Wisp-*-windows-x64-setup.exe
         retention-days: 7
