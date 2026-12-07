@@ -282,6 +282,36 @@ impl State {
         self.todo_editor.end_interaction();
         self.end_input_drag();
     }
+    /// Reacts to a second launch of `wisp.exe` by briefly revealing the running notch on normal
+    /// desktop. Ignored during fullscreen games; preserves manually expanded panels and longer
+    /// alerts without arming a shorter auto-collapse timer.
+    pub(crate) unsafe fn handle_second_instance_activate(
+        &mut self,
+        hwnd: Hwnd,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.fullscreen_mode != FullscreenMode::None
+            || self.modal_dialog_open
+            || self.menu_active
+        {
+            return false;
+        }
+        if !hwnd.is_null() {
+            restore_topmost(hwnd, self.settings_win.hwnd());
+        }
+        if !self.expanded {
+            self.expanded = true;
+            self.alert_until = Some(now + std::time::Duration::from_secs(3));
+            if !hwnd.is_null() {
+                self.layout(hwnd);
+            }
+        }
+        self.wake_motion();
+        if !hwnd.is_null() {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        true
+    }
     /// Transitions Wisp between normal desktop mode, Borderless click-through HUD mode,
     /// and Exclusive fullscreen hidden mode (`SW_HIDE`).
     pub(crate) unsafe fn apply_fullscreen_mode(&mut self, hwnd: Hwnd, next: FullscreenMode) {

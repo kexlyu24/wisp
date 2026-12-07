@@ -263,6 +263,15 @@ fn main() {
     if updater::helper_mode() {
         return;
     }
+    let smoke = std::env::args().any(|a| a == "--smoke-test");
+    let _single_instance = if should_enforce_single_instance(std::env::args()) {
+        match acquire_single_instance() {
+            Some(guard) => Some(guard),
+            None => return,
+        }
+    } else {
+        None
+    };
     unsafe {
         SetUnhandledExceptionFilter(seh_filter);
     }
@@ -336,11 +345,7 @@ fn main() {
             hwnd,
         }));
         RegisterDragDrop(hwnd, drop_target as *mut c_void);
-        let mut state = Box::new(State::new(
-            hwnd,
-            std::env::args().any(|a| a == "--smoke-test"),
-            drop_target,
-        ));
+        let mut state = Box::new(State::new(hwnd, smoke, drop_target));
         state.apply_settings();
         state.sync_minimal_hotkey(hwnd);
         state.snap_switches();
@@ -352,6 +357,9 @@ fn main() {
             ensure_topmost(hwnd);
         }
         updater::health_ready();
+        if !smoke {
+            settings::sync_installed_version();
+        }
         diagnostics::info("app", "Native window initialized successfully");
         let running = state.running.clone();
         let pace = state.pace.clone();

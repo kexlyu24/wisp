@@ -27,10 +27,12 @@ personal GitHub token in distributed executables.
 
 ## Release assets and packaging
 
-Upload these exact names alongside the normal portable ZIP:
+Upload these exact names alongside the lightweight installer (`Wisp-<version>-windows-x64-setup.exe`) and portable ZIP (`Wisp-<version>-windows-x64.zip`):
 
 - wisp-windows-x64.exe
 - wisp-update.json
+
+Copies installed via `Wisp-<version>-windows-x64-setup.exe` live in `%LOCALAPPDATA%\Wisp\wisp.exe` (always user-writable and named `wisp.exe`), so all subsequent updates run in-app with one click without re-running the installer. On startup after an update, Wisp syncs `DisplayVersion` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\kexlyu24.Wisp_is1` when `InstallLocation` matches the running directory.
 
 The manifest contains version, size in bytes, and a 64-character SHA-256:
 

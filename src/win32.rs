@@ -191,6 +191,7 @@ extern "system" {
     pub(crate) fn ReleaseCapture() -> i32;
     pub(crate) fn RegisterHotKey(hwnd: Hwnd, id: i32, modifiers: u32, vk: u32) -> i32;
     pub(crate) fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
+    pub(crate) fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
 }
 #[link(name = "gdi32")]
 extern "system" {
@@ -267,6 +268,74 @@ extern "system" {
     pub(crate) fn SetEvent(handle: Handle) -> i32;
     pub(crate) fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
     pub(crate) fn CloseHandle(handle: Handle) -> i32;
+    pub(crate) fn CreateMutexW(
+        security: *mut c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> Handle;
+    pub(crate) fn GetLastError() -> u32;
+}
+
+pub(crate) const SINGLE_INSTANCE_MUTEX: &str = "Local\\WispNotchSingleInstance";
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// Returns `true` when this launch should enforce the per-session single-instance guard.
+/// Skips `--smoke-test` (CI / local testing alongside a live notch) and `--apply-update`.
+pub(crate) fn should_enforce_single_instance<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    !args
+        .into_iter()
+        .skip(1)
+        .any(|a| matches!(a.as_ref(), "--smoke-test" | "--apply-update"))
+}
+
+/// Holds the named Win32 mutex for the lifetime of the running Wisp process.
+pub(crate) struct SingleInstanceGuard(Handle);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Acquires `SINGLE_INSTANCE_MUTEX`. Returns `None` only if another Wisp instance already owns it
+/// (after pinging the existing `WispNotch` window with `WM_WISP_ACTIVATE`). Fails open if the OS
+/// refuses to create a mutex handle so Wisp never locks the user out.
+pub(crate) fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let name = wide(SINGLE_INSTANCE_MUTEX);
+        let handle = CreateMutexW(null_mut(), 0, name.as_ptr());
+        if handle.is_null() {
+            diagnostics::error(
+                "app",
+                &format!(
+                    "CreateMutexW failed; continuing without single-instance guard (err={})",
+                    GetLastError()
+                ),
+            );
+            return Some(SingleInstanceGuard(null_mut()));
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            let existing = FindWindowW(wide("WispNotch").as_ptr(), std::ptr::null());
+            if !existing.is_null() {
+                PostMessageW(existing, WM_WISP_ACTIVATE, 0, 0);
+            }
+            diagnostics::info(
+                "app",
+                "Another Wisp instance is already running; activated existing window",
+            );
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
 }
 #[link(name = "shell32")]
 extern "system" {

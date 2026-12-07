@@ -420,8 +420,31 @@ extern "system" {
     fn RegDeleteKeyValueW(key: Handle, subkey: *const u16, value: *const u16) -> i32;
 }
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+pub(crate) const UNINSTALL_SUBKEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\kexlyu24.Wisp_is1";
 fn current_user() -> Handle {
     (0x80000001u32 as i32) as isize as Handle
+}
+
+fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    let mut buffer = [0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            current_user(),
+            wide(subkey).as_ptr(),
+            wide(value_name).as_ptr(),
+            0x2,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        ) == 0
+    };
+    if !ok {
+        return None;
+    }
+    let len = (size as usize / 2).saturating_sub(1).min(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
 /// The command line Windows runs at sign-in: this executable, quoted.
@@ -431,25 +454,72 @@ fn launch_command() -> Option<String> {
 
 /// True when the Run value exists and points at this executable.
 pub fn starts_with_windows() -> bool {
-    let mut buffer = [0u16; 1024];
-    let mut size = (buffer.len() * 2) as u32;
-    let found = unsafe {
-        RegGetValueW(
-            current_user(),
-            wide(RUN).as_ptr(),
-            wide("Wisp").as_ptr(),
-            0x2,
-            null_mut(),
-            buffer.as_mut_ptr().cast(),
-            &mut size,
-        ) == 0
+    let Some(value) = read_hkcu_string(RUN, "Wisp") else {
+        return false;
     };
-    if !found {
+    launch_command().is_some_and(|cmd| value.eq_ignore_ascii_case(&cmd))
+}
+
+fn normalize_dir_key(path: &str) -> String {
+    let mut s = path.trim().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    while s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+pub(crate) fn install_location_matches_exe(install_loc: &str, exe_path: &std::path::Path) -> bool {
+    let loc = normalize_dir_key(install_loc);
+    if loc.is_empty() {
         return false;
     }
-    let len = (size as usize / 2).saturating_sub(1).min(buffer.len());
-    let value = String::from_utf16_lossy(&buffer[..len]);
-    launch_command().is_some_and(|cmd| value.eq_ignore_ascii_case(&cmd))
+    let exe = exe_path.to_string_lossy().replace('/', "\\");
+    let Some((parent, _)) = exe.rsplit_once('\\') else {
+        return false;
+    };
+    let parent_key = normalize_dir_key(parent);
+    !parent_key.is_empty() && parent_key == loc
+}
+
+pub(crate) fn should_sync_display_version(
+    install_loc: &str,
+    exe_path: &std::path::Path,
+    current_display: Option<&str>,
+    target_version: &str,
+) -> bool {
+    !target_version.is_empty()
+        && install_location_matches_exe(install_loc, exe_path)
+        && current_display != Some(target_version)
+}
+
+/// Keeps Windows "Installed apps" `DisplayVersion` in sync after in-app updates when running from
+/// an Inno Setup install directory. No-op for portable copies or dev builds.
+pub fn sync_installed_version() {
+    let Some(install_loc) = read_hkcu_string(UNINSTALL_SUBKEY, "InstallLocation") else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let current_display = read_hkcu_string(UNINSTALL_SUBKEY, "DisplayVersion");
+    let target = env!("CARGO_PKG_VERSION");
+    if !should_sync_display_version(&install_loc, &exe, current_display.as_deref(), target) {
+        return;
+    }
+    let data = wide(target);
+    unsafe {
+        RegSetKeyValueW(
+            current_user(),
+            wide(UNINSTALL_SUBKEY).as_ptr(),
+            wide("DisplayVersion").as_ptr(),
+            1,
+            data.as_ptr().cast(),
+            (data.len() * 2) as u32,
+        );
+    }
 }
 
 pub fn set_start_with_windows(on: bool) {
@@ -731,5 +801,72 @@ mod tests {
             assert_eq!(expected.display_label(), label);
             assert_eq!(Hotkey::parse(cfg), Some(Some(expected)));
         }
+    }
+
+    #[test]
+    fn install_location_matching_handles_slashes_case_prefix_and_siblings() {
+        use std::path::Path;
+        assert!(install_location_matches_exe(
+            r"C:\Users\Alex\AppData\Local\Wisp\",
+            Path::new(r"c:\users\alex\appdata\local\wisp\wisp.exe"),
+        ));
+        assert!(install_location_matches_exe(
+            r"C:\Users\Alex\AppData\Local\Wisp\",
+            Path::new(r"\\?\C:\Users\Alex\AppData\Local\Wisp\wisp.exe"),
+        ));
+        assert!(install_location_matches_exe(
+            r"C:\Users\Alex\AppData\Local\Wisp",
+            Path::new(r"C:\Users\Alex\AppData\Local\Wisp\wisp.exe"),
+        ));
+        assert!(!install_location_matches_exe(
+            r"C:\Users\Alex\AppData\Local\Wisp\",
+            Path::new(r"C:\Users\Alex\AppData\Local\Wisp-portable\wisp.exe"),
+        ));
+        assert!(!install_location_matches_exe(
+            r"C:\Users\Alex\AppData\Local\Wisp\",
+            Path::new(r"C:\Users\Alex\AppData\Local\Wisp\sub\wisp.exe"),
+        ));
+        assert!(!install_location_matches_exe(
+            "",
+            Path::new(r"C:\Users\Alex\AppData\Local\Wisp\wisp.exe"),
+        ));
+    }
+
+    #[test]
+    fn sync_display_version_predicate_handles_hotfix_and_noop() {
+        use std::path::Path;
+        let loc = r"C:\Users\Alex\AppData\Local\Wisp\";
+        let exe = Path::new(r"C:\Users\Alex\AppData\Local\Wisp\wisp.exe");
+        assert!(should_sync_display_version(
+            loc,
+            exe,
+            Some("0.3.0"),
+            "0.3.1"
+        ));
+        assert!(should_sync_display_version(loc, exe, None, "0.3.1"));
+        assert!(!should_sync_display_version(
+            loc,
+            exe,
+            Some("0.3.1"),
+            "0.3.1"
+        ));
+        assert!(!should_sync_display_version(
+            loc,
+            exe,
+            Some("0.3.1+hf"),
+            "0.3.1+hf"
+        ));
+        assert!(should_sync_display_version(
+            loc,
+            exe,
+            Some("0.3.1"),
+            "0.3.1+hf"
+        ));
+        assert!(!should_sync_display_version(
+            loc,
+            Path::new(r"D:\Portable\Wisp\wisp.exe"),
+            Some("0.3.0"),
+            "0.3.1",
+        ));
     }
 }

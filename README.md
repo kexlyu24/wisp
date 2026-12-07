@@ -42,9 +42,9 @@ Now Playing, synced lyrics, notifications, calendar, to-dos, Pomodoro, Quick Acc
 
 ## Install
 
-1. Download the zip from [Releases](https://github.com/kexlyu24/wisp/releases/latest) and extract it.
-2. Run `wisp.exe` (portable, no installer). Because builds are currently unsigned, click **More info → Run anyway** if SmartScreen prompts.
-3. Hover the notch at the top of your screen. Settings and Quit live under the gear button and the system tray icon.
+1. Download **`Wisp-…-windows-x64-setup.exe`** from [Releases](https://github.com/kexlyu24/wisp/releases/latest) and run it (lightweight per-user installer to `%LOCALAPPDATA%\Wisp\wisp.exe`, no admin prompt). Or download **`Wisp-…-windows-x64.zip`** if you prefer a portable folder.
+2. Because builds are currently unsigned, click **More info → Run anyway** if SmartScreen prompts.
+3. Hover the notch at the top of your screen. Settings and Quit live under the gear button and the system tray icon, and future updates run in-app with one click from **Settings → Updates** (no need to re-run the installer).
 
 Wisp uses **SF Pro Display** if you have [installed it](https://developer.apple.com/fonts/), and falls back to the bundled Inter font otherwise.
 
