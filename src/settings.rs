@@ -6,6 +6,189 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 type Handle = *mut c_void;
 
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_NOREPEAT: u32 = 0x4000;
+const ALLOWED_MODS: u32 = MOD_ALT | MOD_CONTROL | MOD_SHIFT;
+
+/// Global shortcut chord (Win32 modifier flags + virtual key code).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hotkey {
+    pub mods: u32,
+    pub vk: u32,
+}
+
+pub const DEFAULT_MINIMAL_HOTKEY: Hotkey = Hotkey {
+    mods: MOD_CONTROL | MOD_ALT,
+    vk: b'M' as u32,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordKeyResult {
+    IgnoreModifierOnly,
+    Cancel,
+    Clear,
+    Invalid,
+    Accept(Hotkey),
+}
+
+const SPECIAL_KEYS: [(u32, &str, &str); 12] = [
+    (0x20, "space", "Space"),
+    (0xBD, "-", "-"),
+    (0xBB, "=", "="),
+    (0xDB, "[", "["),
+    (0xDD, "]", "]"),
+    (0xDC, "\\", "\\"),
+    (0xBA, ";", ";"),
+    (0xDE, "'", "'"),
+    (0xBC, ",", ","),
+    (0xBE, ".", "."),
+    (0xBF, "/", "/"),
+    (0xC0, "`", "`"),
+];
+
+fn vk_to_names(vk: u32) -> Option<(String, String)> {
+    if (b'A' as u32..=b'Z' as u32).contains(&vk) {
+        let ch = (vk as u8) as char;
+        return Some((ch.to_ascii_lowercase().to_string(), ch.to_string()));
+    }
+    if (b'0' as u32..=b'9' as u32).contains(&vk) {
+        let ch = (vk as u8) as char;
+        return Some((ch.to_string(), ch.to_string()));
+    }
+    if (0x70..=0x7B).contains(&vk) {
+        let n = vk - 0x70 + 1;
+        return Some((format!("f{n}"), format!("F{n}")));
+    }
+    SPECIAL_KEYS
+        .iter()
+        .find(|&&(k, _, _)| k == vk)
+        .map(|&(_, cfg, disp)| (cfg.to_string(), disp.to_string()))
+}
+
+fn parse_key_token(tok: &str) -> Option<u32> {
+    let lower = tok.to_ascii_lowercase();
+    if lower.len() == 1 {
+        let b = lower.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            return Some(b.to_ascii_uppercase() as u32);
+        }
+        if b.is_ascii_digit() {
+            return Some(b as u32);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=12).contains(&n) {
+                return Some(0x70 + n - 1);
+            }
+        }
+    }
+    SPECIAL_KEYS
+        .iter()
+        .find(|&&(_, cfg, _)| cfg == lower)
+        .map(|&(vk, _, _)| vk)
+}
+
+impl Hotkey {
+    pub fn validate(mods: u32, vk: u32) -> Option<Self> {
+        let mods = mods & ALLOWED_MODS;
+        if (mods & (MOD_CONTROL | MOD_ALT)) == 0 {
+            return None;
+        }
+        if mods == MOD_ALT && vk == 0x73 {
+            // Never capture Alt+F4.
+            return None;
+        }
+        vk_to_names(vk)?;
+        Some(Self { mods, vk })
+    }
+
+    /// Parses `"none"` as `Some(None)`, a valid chord as `Some(Some(hk))`, or invalid text as `None`.
+    pub fn parse(src: &str) -> Option<Option<Self>> {
+        let trimmed = src.trim();
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Some(None);
+        }
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut mods = 0u32;
+        let mut key: Option<u32> = None;
+        for part in trimmed.split('+') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                return None;
+            }
+            if tok.eq_ignore_ascii_case("ctrl") || tok.eq_ignore_ascii_case("control") {
+                mods |= MOD_CONTROL;
+            } else if tok.eq_ignore_ascii_case("alt") {
+                mods |= MOD_ALT;
+            } else if tok.eq_ignore_ascii_case("shift") {
+                mods |= MOD_SHIFT;
+            } else {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(parse_key_token(tok)?);
+            }
+        }
+        Self::validate(mods, key?).map(Some)
+    }
+
+    pub fn format_config(self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if (self.mods & MOD_CONTROL) != 0 {
+            parts.push("ctrl".into());
+        }
+        if (self.mods & MOD_ALT) != 0 {
+            parts.push("alt".into());
+        }
+        if (self.mods & MOD_SHIFT) != 0 {
+            parts.push("shift".into());
+        }
+        if let Some((cfg, _)) = vk_to_names(self.vk) {
+            parts.push(cfg);
+        }
+        parts.join("+")
+    }
+
+    pub fn display_label(self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if (self.mods & MOD_CONTROL) != 0 {
+            parts.push("Ctrl".into());
+        }
+        if (self.mods & MOD_ALT) != 0 {
+            parts.push("Alt".into());
+        }
+        if (self.mods & MOD_SHIFT) != 0 {
+            parts.push("Shift".into());
+        }
+        if let Some((_, disp)) = vk_to_names(self.vk) {
+            parts.push(disp);
+        }
+        parts.join("+")
+    }
+}
+
+pub fn classify_record_key(mods: u32, vk: u32) -> RecordKeyResult {
+    if matches!(vk, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5) {
+        return RecordKeyResult::IgnoreModifierOnly;
+    }
+    let mods = mods & ALLOWED_MODS;
+    if vk == 0x1B && (mods & (MOD_CONTROL | MOD_ALT)) == 0 {
+        return RecordKeyResult::Cancel;
+    }
+    if matches!(vk, 0x08 | 0x2E) && mods == 0 {
+        return RecordKeyResult::Clear;
+    }
+    match Hotkey::validate(mods, vk) {
+        Some(hk) => RecordKeyResult::Accept(hk),
+        None => RecordKeyResult::Invalid,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Settings {
     /// Show Windows notifications in the notch.
@@ -33,6 +216,8 @@ pub struct Settings {
     pub bg_pos: u32,
     /// Notch silhouette mode: 0 = Classic Notch (attached to top edge), 1 = Floating Island pill.
     pub notch_style: u32,
+    /// Global hotkey to toggle `minimal_when_covering` (`None` when explicitly cleared).
+    pub minimal_hotkey: Option<Hotkey>,
 }
 
 impl Default for Settings {
@@ -50,6 +235,7 @@ impl Default for Settings {
             bg_blur: 16,
             bg_pos: 0,
             notch_style: 0,
+            minimal_hotkey: Some(DEFAULT_MINIMAL_HOTKEY),
         }
     }
 }
@@ -149,6 +335,12 @@ impl Settings {
                 }
                 continue;
             }
+            if key.trim() == "minimal_hotkey" {
+                if let Some(parsed) = Hotkey::parse(value) {
+                    settings.minimal_hotkey = parsed;
+                }
+                continue;
+            }
             if let Some(i) = KEYS.iter().position(|k| *k == key.trim()) {
                 match value.trim() {
                     "1" => *settings.fields()[i] = true,
@@ -162,12 +354,16 @@ impl Settings {
     }
     pub fn format(mut self) -> String {
         let values: Vec<bool> = self.fields().iter().map(|v| **v).collect();
+        let hotkey_str = self
+            .minimal_hotkey
+            .map(|h| h.format_config())
+            .unwrap_or_else(|| "none".into());
         KEYS.iter()
             .zip(values)
             .map(|(k, v)| format!("{k}={}\n", v as u8))
             .collect::<String>()
             + &format!(
-                "focus_minutes={}\nshort_minutes={}\nlong_minutes={}\nbg_style={}\nbg_opacity={}\nbg_blur={}\nbg_pos={}\nnotch_style={}\n",
+                "focus_minutes={}\nshort_minutes={}\nlong_minutes={}\nbg_style={}\nbg_opacity={}\nbg_blur={}\nbg_pos={}\nnotch_style={}\nminimal_hotkey={}\n",
                 self.pomo_minutes[0],
                 self.pomo_minutes[1],
                 self.pomo_minutes[2],
@@ -175,7 +371,8 @@ impl Settings {
                 self.bg_opacity,
                 self.bg_blur,
                 self.bg_pos,
-                self.notch_style
+                self.notch_style,
+                hotkey_str
             )
     }
     pub fn load() -> Self {
@@ -281,6 +478,10 @@ mod tests {
             bg_blur: 20,
             bg_pos: 1,
             notch_style: 1,
+            minimal_hotkey: Some(Hotkey {
+                mods: MOD_ALT | MOD_SHIFT,
+                vk: b'K' as u32,
+            }),
         };
         assert_eq!(Settings::parse(&custom.format()), custom);
         assert_eq!(Settings::parse(""), Settings::default());
@@ -366,5 +567,139 @@ mod tests {
         assert_eq!(Settings::parse(&formatted).notch_style, 1);
         assert_eq!(Settings::parse("notch_style=99\n").notch_style, 0);
         assert_eq!(Settings::parse("notch_style=abc\n").notch_style, 0);
+    }
+
+    #[test]
+    fn settings_minimal_hotkey_round_trip_none_and_default() {
+        assert_eq!(
+            Settings::default().minimal_hotkey,
+            Some(DEFAULT_MINIMAL_HOTKEY)
+        );
+        assert_eq!(
+            Settings::parse("").minimal_hotkey,
+            Some(DEFAULT_MINIMAL_HOTKEY)
+        );
+        assert_eq!(
+            Settings::parse("minimal_hotkey=none\n").minimal_hotkey,
+            None
+        );
+
+        let cleared = Settings {
+            minimal_hotkey: None,
+            ..Settings::default()
+        };
+        let formatted_none = cleared.format();
+        assert!(formatted_none.contains("minimal_hotkey=none\n"));
+        assert_eq!(Settings::parse(&formatted_none).minimal_hotkey, None);
+
+        let combo = Hotkey {
+            mods: MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+            vk: 0x20,
+        };
+        assert_eq!(combo.format_config(), "ctrl+alt+shift+space");
+        assert_eq!(combo.display_label(), "Ctrl+Alt+Shift+Space");
+        assert_eq!(
+            Hotkey::parse("ALT+CTRL+M"),
+            Some(Some(DEFAULT_MINIMAL_HOTKEY))
+        );
+
+        let custom = Settings {
+            minimal_hotkey: Some(combo),
+            ..Settings::default()
+        };
+        assert_eq!(
+            Settings::parse(&custom.format()).minimal_hotkey,
+            Some(combo)
+        );
+
+        for bad in [
+            "minimal_hotkey=m\n",
+            "minimal_hotkey=shift+m\n",
+            "minimal_hotkey=alt+f4\n",
+            "minimal_hotkey=ctrl+alt+bogus\n",
+        ] {
+            assert_eq!(
+                Settings::parse(bad).minimal_hotkey,
+                Some(DEFAULT_MINIMAL_HOTKEY),
+                "bad input {bad:?} should fall back to default"
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_recording_accepts_valid_and_rejects_unsafe_chords() {
+        for vk in [
+            0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+        ] {
+            assert_eq!(
+                classify_record_key(MOD_CONTROL, vk),
+                RecordKeyResult::IgnoreModifierOnly
+            );
+        }
+        assert_eq!(classify_record_key(0, 0x1B), RecordKeyResult::Cancel);
+        assert_eq!(
+            classify_record_key(MOD_SHIFT, 0x1B),
+            RecordKeyResult::Cancel
+        );
+        assert_eq!(classify_record_key(0, 0x08), RecordKeyResult::Clear);
+        assert_eq!(classify_record_key(0, 0x2E), RecordKeyResult::Clear);
+        assert_eq!(
+            classify_record_key(MOD_CONTROL | MOD_ALT, 0x2E),
+            RecordKeyResult::Invalid
+        );
+        assert_eq!(classify_record_key(MOD_ALT, 0x73), RecordKeyResult::Invalid);
+        assert_eq!(
+            classify_record_key(MOD_CONTROL | MOD_ALT, 0x73),
+            RecordKeyResult::Accept(Hotkey {
+                mods: MOD_CONTROL | MOD_ALT,
+                vk: 0x73,
+            })
+        );
+        assert_eq!(
+            classify_record_key(0, b'M' as u32),
+            RecordKeyResult::Invalid
+        );
+        assert_eq!(
+            classify_record_key(MOD_SHIFT, b'M' as u32),
+            RecordKeyResult::Invalid
+        );
+
+        let valid_cases = [
+            (
+                MOD_CONTROL | MOD_ALT,
+                b'M' as u32,
+                "ctrl+alt+m",
+                "Ctrl+Alt+M",
+            ),
+            (MOD_ALT, 0x20, "alt+space", "Alt+Space"),
+            (MOD_CONTROL, b'1' as u32, "ctrl+1", "Ctrl+1"),
+            (
+                MOD_CONTROL | MOD_SHIFT,
+                0x78,
+                "ctrl+shift+f9",
+                "Ctrl+Shift+F9",
+            ),
+            (MOD_ALT, 0xBD, "alt+-", "Alt+-"),
+            (MOD_ALT, 0xBB, "alt+=", "Alt+="),
+            (MOD_ALT, 0xDB, "alt+[", "Alt+["),
+            (MOD_ALT, 0xDD, "alt+]", "Alt+]"),
+            (MOD_ALT, 0xDC, "alt+\\", "Alt+\\"),
+            (MOD_ALT, 0xBA, "alt+;", "Alt+;"),
+            (MOD_ALT, 0xDE, "alt+'", "Alt+'"),
+            (MOD_ALT, 0xBC, "alt+,", "Alt+,"),
+            (MOD_ALT, 0xBE, "alt+.", "Alt+."),
+            (MOD_ALT, 0xBF, "alt+/", "Alt+/"),
+            (MOD_ALT, 0xC0, "alt+`", "Alt+`"),
+        ];
+        for (mods, vk, cfg, label) in valid_cases {
+            let expected = Hotkey { mods, vk };
+            assert_eq!(
+                classify_record_key(mods, vk),
+                RecordKeyResult::Accept(expected)
+            );
+            assert_eq!(expected.format_config(), cfg);
+            assert_eq!(expected.display_label(), label);
+            assert_eq!(Hotkey::parse(cfg), Some(Some(expected)));
+        }
     }
 }
