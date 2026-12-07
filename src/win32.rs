@@ -189,6 +189,8 @@ extern "system" {
     pub(crate) fn ChangeWindowMessageFilter(msg: u32, action: u32) -> i32;
     pub(crate) fn SetCapture(hwnd: Hwnd) -> Hwnd;
     pub(crate) fn ReleaseCapture() -> i32;
+    pub(crate) fn RegisterHotKey(hwnd: Hwnd, id: i32, modifiers: u32, vk: u32) -> i32;
+    pub(crate) fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
     pub(crate) fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
 }
 #[link(name = "gdi32")]

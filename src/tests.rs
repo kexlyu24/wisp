@@ -273,6 +273,8 @@ fn updater_settings_targets_stay_inside_the_updates_page() {
         bg_style: 3,
         update_action_enabled: true,
         update_downloading: false,
+        has_minimal_hotkey: true,
+        recording_hotkey: false,
     };
     assert_eq!(
         settings_win::hit_test(ctx, 350., settings_win::UPD_CARD_Y + 26.),
@@ -637,14 +639,15 @@ pub(crate) fn create_test_state() -> State {
         notif_badge_t: 0.,
         notif_badge_v: 0.,
         autostart: false,
-        switch_t: [0.; 7],
-        switch_v: [0.; 7],
+        switch_t: [0.; 8],
+        switch_v: [0.; 8],
         mini_t: 0.,
         mini_v: 0.,
         covered: false,
         cover_pending: false,
         cover_count: 0,
-        cover_checked: std::time::Instant::now(),
+        cover_immediate: false,
+        cover_checked: None,
         cover_switched: std::time::Instant::now(),
         cover_w: 0.,
         cover_worker: None,
@@ -653,6 +656,8 @@ pub(crate) fn create_test_state() -> State {
         fullscreen_mode: FullscreenMode::None,
         fullscreen_checked: None,
         topmost_blocked_by: null_mut(),
+        minimal_hotkey_registered: None,
+        minimal_hotkey_conflict: false,
         settings: settings::Settings::default(),
         main_hwnd: null_mut(),
         settings_win: settings_win::SettingsWindow::new(),
@@ -759,6 +764,8 @@ fn test_appearance_settings_and_hit_testing() {
         bg_style: state.settings.bg_style,
         update_action_enabled: true,
         update_downloading: false,
+        has_minimal_hotkey: true,
+        recording_hotkey: false,
     };
     assert_eq!(
         settings_win::hit_test(
@@ -784,6 +791,8 @@ fn test_appearance_settings_and_hit_testing() {
         bg_style: 4,
         update_action_enabled: true,
         update_downloading: false,
+        has_minimal_hotkey: true,
+        recording_hotkey: false,
     };
     let layout = settings_win::appearance_layout(false, 4);
     assert_eq!(settings_win::blur_from_x(settings_win::BLUR_TRACK_X0, 4), 0);
@@ -3833,6 +3842,254 @@ fn magnifier_grabber_header_layout_frame_copy_and_live_capture() {
         drop(grabber);
         DestroyWindow(hwnd);
     }
+}
+
+#[test]
+fn minimal_toggle_immediate_cover_bypasses_cooldown_once() {
+    let mut pending = false;
+    let mut count = 0u8;
+    let mut immediate = true;
+    // Explicit user toggle ON bypasses the 3 s cooldown and 2-sample confirmation once.
+    let next = apply_cover_observation(false, &mut pending, &mut count, &mut immediate, 0.05, true);
+    assert!(next);
+    assert!(!immediate);
+    assert!(pending);
+    assert_eq!(count, 0);
+
+    // Subsequent background observation obeys cover_step hysteresis and does not flip immediately.
+    let next2 =
+        apply_cover_observation(true, &mut pending, &mut count, &mut immediate, 0.05, false);
+    assert!(next2);
+
+    let mut s = create_test_state();
+    s.smoke = true; // prevent writing settings.txt on CI
+    s.settings.minimal_when_covering = true;
+    s.covered = true;
+    s.cover_pending = true;
+    s.cover_count = 2;
+    s.cover_immediate = true;
+    s.pace
+        .store(PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        s.change_setting(null_mut(), tray::item::MINIMAL);
+    }
+    assert!(!s.settings.minimal_when_covering);
+    assert!(!s.covered);
+    assert!(!s.cover_pending);
+    assert_eq!(s.cover_count, 0);
+    assert!(!s.cover_immediate);
+    assert_eq!(
+        s.pace.load(std::sync::atomic::Ordering::Relaxed),
+        PACE_MOTION
+    );
+
+    s.cover_checked = Some(std::time::Instant::now());
+    s.pace
+        .store(PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        s.change_setting(null_mut(), tray::item::MINIMAL);
+    }
+    assert!(s.settings.minimal_when_covering);
+    assert!(s.cover_immediate);
+    assert!(s.cover_checked.is_none());
+    assert_eq!(
+        s.pace.load(std::sync::atomic::Ordering::Relaxed),
+        PACE_MOTION
+    );
+}
+
+#[test]
+fn minimal_hotkey_conflict_preserves_previous_registration_state() {
+    let prev = Some(settings::DEFAULT_MINIMAL_HOTKEY);
+    let alt = Some(settings::Hotkey {
+        mods: settings::MOD_ALT,
+        vk: b'N' as u32,
+    });
+    assert_eq!(apply_hotkey_update_result(prev, alt, true), (alt, true));
+    assert_eq!(apply_hotkey_update_result(prev, alt, false), (prev, false));
+    assert_eq!(apply_hotkey_update_result(prev, None, true), (None, true));
+
+    let mut s = create_test_state();
+    s.smoke = true;
+    let before = s.settings.minimal_when_covering;
+    assert!(!unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert_eq!(s.settings.minimal_when_covering, before);
+
+    // Non-smoke toggle flips minimal_when_covering, repaints open Settings, ignores modal/menu,
+    // and never spawns a live notification reader during unit tests.
+    s.smoke = false;
+    s.settings.minimal_when_covering = true;
+    s.settings_win.set_open_for_test(true);
+    let _ = s.settings_win.take_dirty();
+    s.menu_active = true;
+    assert!(!unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert!(s.settings.minimal_when_covering);
+    s.menu_active = false;
+    s.modal_dialog_open = true;
+    assert!(!unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert!(s.settings.minimal_when_covering);
+    s.modal_dialog_open = false;
+
+    assert!(unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert!(s.settings.minimal_mode);
+    assert!(s.settings.minimal_when_covering);
+    assert!(s.is_minimal_active());
+    assert!(s.settings_win.take_dirty());
+    assert!(s.notify_rx.is_none());
+
+    // Pressing hotkey again turns manual Minimal mode OFF without modifying Auto minimal mode,
+    // and arms immediate cover re-evaluation so Auto minimal can take over without a 3 s stall.
+    s.cover_checked = Some(std::time::Instant::now());
+    assert!(unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert!(!s.settings.minimal_mode);
+    assert!(s.settings.minimal_when_covering);
+    assert!(s.cover_immediate);
+    assert!(s.cover_checked.is_none());
+}
+
+#[test]
+fn auto_minimal_cover_helpers_avoid_island_bubbles_and_sticky_lyric_width() {
+    // 1. Island side bubbles: left/right 14 px strips must sit strictly outside active bubbles
+    //    so DWM BitBlt never self-captures Wisp's own circular side bubbles.
+    let fp = Rect {
+        left: 840,
+        top: 10,
+        right: 1080,
+        bottom: 46,
+    };
+    let (l_no_b, r_no_b) = cover_strip_bounds(fp, 0, 0, 2, 14);
+    assert_eq!((l_no_b.left, l_no_b.right), (824, 838));
+    assert_eq!((r_no_b.left, r_no_b.right), (1082, 1096));
+
+    // With a 44 px right bubble and 44 px left bubble (+ 4 px halo margin), strips clear bubbles.
+    let (l_with_b, r_with_b) = cover_strip_bounds(fp, 48, 48, 2, 14);
+    assert!(l_with_b.right <= fp.left - 48);
+    assert!(r_with_b.left >= fp.right + 48);
+    assert_eq!(l_with_b.right - l_with_b.left, 14);
+    assert_eq!(r_with_b.right - r_with_b.left, 14);
+
+    // 2. Sticky lyric width: keep widest footprint while active lyrics scroll, but drop back to
+    //    col_base_w as soon as lyrics turn off so pausing music never traps Auto minimal mode.
+    assert_eq!(effective_cover_width(520., 300., true), 520.);
+    assert_eq!(effective_cover_width(232., 480., true), 480.);
+    assert_eq!(effective_cover_width(520., 140., false), 140.);
+    assert_eq!(effective_cover_width(520., 232., false), 232.);
+
+    // 3. Manual minimal mode drives mini_target = 1.0 even when covered == false and hides
+    //    Island side bubbles, while Exclusive fullscreen still yields false.
+    let mut s = create_test_state();
+    s.expanded = false;
+    s.covered = false;
+    s.settings.minimal_mode = true;
+    s.fullscreen_mode = FullscreenMode::None;
+    assert!(s.is_minimal_active());
+    s.fullscreen_mode = FullscreenMode::Borderless;
+    assert!(s.is_minimal_active());
+    s.fullscreen_mode = FullscreenMode::Exclusive;
+    assert!(!s.is_minimal_active());
+}
+
+#[test]
+fn auto_minimal_asymmetric_island_centering_closing_guard_and_manual_handoff() {
+    // 1. Asymmetric 1-bubble Island centering (common state: right bubble only, bl=0, br=1):
+    //    `compute_island_geometry` produces total_w = 232 + 44 = 276, centered on 1920 -> [822, 1098].
+    //    Real main pill shifts left to [822, 1054] and right bubble occupies [1062, 1098].
+    //    Both `footprint` and sample strips must clear the real shifted window with zero overlap.
+    let (fp_1b, has_1b) = cover_footprint_rect(1920, true, 232., 0., 1., 10, 36, 1.0);
+    assert!(has_1b);
+    assert_eq!(
+        (fp_1b.left, fp_1b.right, fp_1b.top, fp_1b.bottom),
+        (822, 1098, 10, 46)
+    );
+    let (l_1b, r_1b) = cover_strip_bounds(fp_1b, 4, 4, 2, 14);
+    assert_eq!((l_1b.left, l_1b.right), (802, 816));
+    assert_eq!((r_1b.left, r_1b.right), (1104, 1118));
+    assert!(
+        l_1b.right < 822,
+        "left strip must clear shifted-left main pill"
+    );
+    assert!(
+        r_1b.left > 1098 && r_1b.left - 1098 <= 8,
+        "right strip must clear bubble without blind spot"
+    );
+
+    // Symmetric 2-bubble Island (total_w = 232 + 88 = 320 -> [800, 1120]) and 0-bubble Island.
+    let (fp_2b, has_2b) = cover_footprint_rect(1920, true, 232., 1., 1., 10, 36, 1.0);
+    assert!(has_2b);
+    assert_eq!((fp_2b.left, fp_2b.right), (800, 1120));
+    let (fp_0b, has_0b) = cover_footprint_rect(1920, true, 232., 0., 0., 10, 36, 1.0);
+    assert!(!has_0b);
+    assert_eq!((fp_0b.left, fp_0b.right), (844, 1076));
+
+    // Wide synced lyrics + bubble still honors DIB_W clamp, matching compute_island_geometry.
+    let (fp_clamped, has_clamped) = cover_footprint_rect(1920, true, DIB_W, 0., 1., 10, 36, 1.0);
+    assert!(has_clamped);
+    assert_eq!(fp_clamped.right - fp_clamped.left, DIB_W as i32);
+
+    // 2. Closing-panel & toast guard: never dispatch/apply cover checks while expanded,
+    //    while the closing panel still exceeds the 2 pt outer strip gap, or during a toast.
+    assert!(!cover_check_allowed(true, 0.0, false));
+    assert!(!cover_check_allowed(false, 0.8, false));
+    assert!(!cover_check_allowed(false, 0.05, false));
+    assert!(!cover_check_allowed(false, 0.01, false));
+    assert!(!cover_check_allowed(false, 0.0, true));
+    assert!(cover_check_allowed(false, 0.005, false));
+    assert!(cover_check_allowed(false, 0.0, false));
+
+    // 3. Manual Minimal OFF -> Auto Minimal ON handoff: provisionally seeds `covered = true`
+    //    only when Auto minimal is enabled, collapsed cleanly as a sliver, not fullscreen,
+    //    and a CoverWorker is present to resolve the immediate check (~5 ms) without bouncing open.
+    assert!(should_seed_auto_cover_handoff(true, true, true, 1.0, true));
+    assert!(!should_seed_auto_cover_handoff(
+        false, true, true, 1.0, true
+    ));
+    assert!(!should_seed_auto_cover_handoff(
+        true, false, true, 1.0, true
+    ));
+    assert!(!should_seed_auto_cover_handoff(
+        true, true, false, 1.0, true
+    ));
+    assert!(!should_seed_auto_cover_handoff(true, true, true, 0.2, true));
+    assert!(!should_seed_auto_cover_handoff(
+        true, true, true, 1.0, false
+    ));
+
+    let mut s = create_test_state();
+    s.smoke = false;
+    s.settings.minimal_mode = true;
+    s.settings.minimal_when_covering = true;
+    s.fullscreen_mode = FullscreenMode::None;
+    s.expanded = false;
+    s.progress = 0.0;
+    s.mini_t = 1.0;
+    s.covered = false;
+    let (tx, _job_rx) = std::sync::mpsc::channel();
+    let (_res_tx, rx) = std::sync::mpsc::channel();
+    s.cover_worker = Some(CoverWorker { tx, rx });
+
+    unsafe {
+        s.change_setting(null_mut(), tray::item::MINIMAL_MANUAL);
+    }
+    assert!(!s.settings.minimal_mode);
+    assert!(
+        s.covered,
+        "sliver should stay held until immediate cover check completes"
+    );
+    assert!(s.is_minimal_active());
+    assert!(s.cover_immediate);
+    assert!(s.cover_checked.is_none());
+
+    // If the immediate check sees a clear screen 5 ms later, it opens right away.
+    let next = apply_cover_observation(
+        s.covered,
+        &mut s.cover_pending,
+        &mut s.cover_count,
+        &mut s.cover_immediate,
+        0.005,
+        false,
+    );
+    assert!(!next);
+    assert!(!s.cover_immediate);
 }
 
 #[test]

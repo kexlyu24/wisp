@@ -27,6 +27,7 @@ pub mod item {
     pub const AUTOSTART: usize = 14;
     pub const FOLLOW_ANIMATIONS: usize = 15;
     pub const MINIMAL: usize = 16;
+    pub const MINIMAL_MANUAL: usize = 17;
 }
 
 #[repr(C)]
