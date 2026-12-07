@@ -1949,8 +1949,8 @@ impl SettingsWindow {
                     updater::Phase::Checking => "Checking...",
                     updater::Phase::Downloading => "Downloading...",
                     updater::Phase::Ready => "Restart & update",
-                    updater::Phase::Available => "Download update",
-                    updater::Phase::Error if u.release.is_some() => "Retry download",
+                    updater::Phase::Available => "Update now",
+                    updater::Phase::Error if u.release.is_some() => "Retry update",
                     _ => "Check for updates",
                 };
                 let enabled = u.action_enabled();

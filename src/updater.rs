@@ -41,6 +41,46 @@ mod tests {
         assert!(u.rx.is_none());
     }
     #[test]
+    fn updater_one_click_download_arms_and_consumes_auto_install_and_cancel_disarms() {
+        // Armed one-click download triggers auto-install once verified Event::Ready arrives.
+        let mut u = Updater::default();
+        let (tx, rx) = mpsc::channel();
+        u.rx = Some(rx);
+        u.phase = Phase::Downloading;
+        u.auto_install = true;
+        tx.send(Event::Ready(PathBuf::from("staged.exe"))).unwrap();
+        assert!(u.poll());
+        assert!(u.phase == Phase::Ready);
+        assert_eq!(u.status, "Installing update...");
+        assert!(u.take_auto_install());
+        assert!(!u.take_auto_install());
+
+        // Cancel disarms auto-install even if a racing Event::Ready arrives right after.
+        let mut u2 = Updater::default();
+        let (tx2, rx2) = mpsc::channel();
+        u2.rx = Some(rx2);
+        u2.phase = Phase::Downloading;
+        u2.auto_install = true;
+        u2.cancel();
+        tx2.send(Event::Ready(PathBuf::from("staged.exe"))).unwrap();
+        assert!(u2.poll());
+        assert!(u2.phase == Phase::Ready);
+        assert_eq!(u2.status, "Ready to install");
+        assert!(!u2.take_auto_install());
+
+        // Download failure also disarms auto-install.
+        let mut u3 = Updater::default();
+        let (tx3, rx3) = mpsc::channel();
+        u3.rx = Some(rx3);
+        u3.phase = Phase::Downloading;
+        u3.auto_install = true;
+        tx3.send(Event::Failed("Network error".into())).unwrap();
+        assert!(u3.poll());
+        assert!(u3.phase == Phase::Error);
+        assert!(!u3.auto_install);
+        assert!(!u3.take_auto_install());
+    }
+    #[test]
     fn updater_versions_compare_numerically_and_reject_prerelease() {
         assert!(version("v0.10.0").unwrap() > version("0.2.9").unwrap());
         for bad in ["1.2", "1.2.3-beta", "1.2.3/evil", "01.2.3", "1.2.3.4"] {
@@ -235,6 +275,8 @@ pub struct Updater {
     pub progress: (u64, u64),
     last_check: u64,
     staged: Option<PathBuf>,
+    auto_install: bool,
+    install_pending: bool,
     rx: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
 }
@@ -248,6 +290,8 @@ impl Default for Updater {
             progress: (0, 0),
             last_check: 0,
             staged: None,
+            auto_install: false,
+            install_pending: false,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -297,6 +341,8 @@ impl Updater {
         self.save();
         self.phase = Phase::Checking;
         self.status = "Checking...".into();
+        self.auto_install = false;
+        self.install_pending = false;
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let (tx, rx) = mpsc::channel();
@@ -320,6 +366,8 @@ impl Updater {
         self.phase = Phase::Downloading;
         self.status = "Downloading...".into();
         self.progress = (0, 0);
+        self.auto_install = true;
+        self.install_pending = false;
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let (tx, rx) = mpsc::channel();
@@ -334,8 +382,15 @@ impl Updater {
     }
     pub fn cancel(&mut self) {
         crate::diagnostics::info("updater", "Download cancellation requested");
+        self.auto_install = false;
+        self.install_pending = false;
         self.cancel.store(true, Ordering::Relaxed);
         self.status = "Cancelling...".into();
+    }
+    /// Returns `true` once after a user-initiated one-click download finishes verification and is
+    /// ready to launch the installer helper automatically.
+    pub fn take_auto_install(&mut self) -> bool {
+        std::mem::take(&mut self.install_pending)
     }
     pub fn poll(&mut self) -> bool {
         let Some(rx) = self.rx.as_ref() else {
@@ -370,7 +425,14 @@ impl Updater {
                             );
                             self.phase = Phase::Ready;
                             self.staged = Some(p);
-                            self.status = "Ready to install".into();
+                            if self.auto_install && !self.cancel.load(Ordering::Relaxed) {
+                                self.auto_install = false;
+                                self.install_pending = true;
+                                self.status = "Installing update...".into();
+                            } else {
+                                self.auto_install = false;
+                                self.status = "Ready to install".into();
+                            }
                             clear_rx = true;
                         }
                         Event::Failed(e) => {
@@ -379,6 +441,8 @@ impl Updater {
                                 "Update operation failed; details are shown in Updates UI",
                             );
                             self.phase = Phase::Error;
+                            self.auto_install = false;
+                            self.install_pending = false;
                             self.status = e;
                             clear_rx = true;
                         }

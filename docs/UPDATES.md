@@ -3,7 +3,9 @@
 Settings > Updates checks the latest stable GitHub Release in kexlyu24/wisp.
 Drafts and prereleases are ignored. Automatic startup checks are optional and
 run at most daily. Manual checks have no cooldown; the button is disabled only while a check or
-download is in progress. Download and installation require explicit user actions.
+download is in progress. Download and installation start from a single **Update now** click once an update is
+found (automatically verifying and restarting to install when the download finishes,
+with **Cancel** available while downloading).
 
 ## Trust model
 
@@ -61,9 +63,11 @@ hash-only release will automatically upgrade a signature-requiring client.
 ## Installation and recovery
 
 Download runs in a worker with progress, cancellation and retry. Cancellation
-can take a network timeout while a synchronous request is blocked. Restart &
-update closes Wisp, waits for the old process, replaces only wisp.exe, and starts
-the new executable. A startup health marker must arrive within 15 seconds or the
+can take a network timeout while a synchronous request is blocked, and also disarms
+automatic installation. Once the download passes SHA-256 and PE verification, Wisp
+automatically launches the updater helper (or falls back to **Restart & update** if
+launching fails): it closes Wisp, waits for the old process, replaces only wisp.exe,
+and starts the new executable. A startup health marker must arrive within 15 seconds or the
 helper attempts to restore and restart the previous executable. This is not
 continuous crash monitoring. The executable must be named wisp.exe and its
 folder must be writable; no elevation is requested. Run only one instance.
