@@ -4022,7 +4022,7 @@ fn auto_minimal_asymmetric_island_centering_closing_guard_and_manual_handoff() {
     assert_eq!((fp_0b.left, fp_0b.right), (844, 1076));
 
     // Wide synced lyrics + bubble still honors DIB_W clamp, matching compute_island_geometry.
-    let (fp_clamped, has_clamped) = cover_footprint_rect(1920, true, 620., 0., 1., 10, 36, 1.0);
+    let (fp_clamped, has_clamped) = cover_footprint_rect(1920, true, DIB_W, 0., 1., 10, 36, 1.0);
     assert!(has_clamped);
     assert_eq!(fp_clamped.right - fp_clamped.left, DIB_W as i32);
 
