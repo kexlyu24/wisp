@@ -3834,3 +3834,85 @@ fn magnifier_grabber_header_layout_frame_copy_and_live_capture() {
         DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn single_instance_policy_skips_smoke_and_helper_modes() {
+    assert!(should_enforce_single_instance(["wisp.exe"]));
+    assert!(should_enforce_single_instance([
+        "wisp.exe",
+        "--update-health",
+        r"C:\tmp\started.ok",
+    ]));
+    assert!(!should_enforce_single_instance([
+        "wisp.exe",
+        "--smoke-test"
+    ]));
+    assert!(!should_enforce_single_instance([
+        "wisp.exe",
+        "--apply-update",
+        "stage",
+        "target",
+        "1234",
+    ]));
+}
+
+#[test]
+fn second_instance_activate_respects_fullscreen_and_existing_expansion() {
+    let now = std::time::Instant::now();
+    let mut s = create_test_state();
+    s.pace
+        .store(PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+
+    for mode in [FullscreenMode::Exclusive, FullscreenMode::Borderless] {
+        s.fullscreen_mode = mode;
+        s.expanded = false;
+        s.alert_until = None;
+        assert!(!unsafe { s.handle_second_instance_activate(null_mut(), now) });
+        assert!(!s.expanded);
+        assert!(s.alert_until.is_none());
+    }
+
+    // Modal file dialogs and open tray menus must not be covered by a second-launch activation.
+    s.fullscreen_mode = FullscreenMode::None;
+    for (modal, menu) in [(true, false), (false, true)] {
+        s.modal_dialog_open = modal;
+        s.menu_active = menu;
+        s.expanded = false;
+        s.alert_until = None;
+        assert!(!unsafe { s.handle_second_instance_activate(null_mut(), now) });
+        assert!(!s.expanded);
+        assert!(s.alert_until.is_none());
+    }
+    s.modal_dialog_open = false;
+    s.menu_active = false;
+
+    // Collapsed on normal desktop (even while covered/minimal): opens and sets 3 s auto-close.
+    s.fullscreen_mode = FullscreenMode::None;
+    s.expanded = false;
+    s.covered = true;
+    s.mini_t = 1.;
+    s.alert_until = None;
+    s.pace
+        .store(PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+    assert!(unsafe { s.handle_second_instance_activate(null_mut(), now) });
+    assert!(s.expanded);
+    assert_eq!(s.alert_until, Some(now + std::time::Duration::from_secs(3)));
+    assert_eq!(
+        s.pace.load(std::sync::atomic::Ordering::Relaxed),
+        PACE_MOTION
+    );
+
+    // Already manually expanded: stays open without arming an auto-collapse timer.
+    s.expanded = true;
+    s.alert_until = None;
+    assert!(unsafe { s.handle_second_instance_activate(null_mut(), now) });
+    assert!(s.expanded);
+    assert!(s.alert_until.is_none());
+
+    // Already expanded with a longer alert (e.g., Pomodoro 5 s): preserves the longer alert.
+    let longer = now + std::time::Duration::from_secs(5);
+    s.expanded = true;
+    s.alert_until = Some(longer);
+    assert!(unsafe { s.handle_second_instance_activate(null_mut(), now) });
+    assert_eq!(s.alert_until, Some(longer));
+}

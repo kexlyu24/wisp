@@ -22,10 +22,12 @@ Want the exact original look? SF Pro is a free download from Apple:
 
 2. RUN IT
 ---------
-  - Double-click wisp.exe. Nothing gets installed.
+  - Run the Wisp installer (installs to %LOCALAPPDATA%\Wisp\wisp.exe with
+    no admin prompt), or unzip the portable ZIP and double-click wisp.exe.
   - Windows may show "Windows protected your PC" because the app isn't
     signed. Click "More info" > "Run anyway".
-  - The notch appears at the top center of your main screen.
+  - The notch appears at the top center of your main screen. Opening Wisp
+    again while it is already running simply reveals the active notch.
 
 
 3. TRY THESE
@@ -86,9 +88,10 @@ Want the exact original look? SF Pro is a free download from Apple:
   - Wisp keeps a local troubleshooting log in %APPDATA%\Wisp\wisp.log.
     It never leaves your PC; attach it when you report a problem.
   - Notifications are only read on your PC, never stored or sent.
-  - To remove Wisp: quit it from the tray, delete wisp.exe and the
-    %APPDATA%\Wisp folder. If you turned on "Start with Windows", turn it
-    off first.
+  - To remove Wisp: if installed via setup, use Windows Settings > Installed
+    apps > Wisp > Uninstall (it asks before deleting %APPDATA%\Wisp). For a
+    portable copy, quit Wisp from the tray, turn off "Start with Windows"
+    first if enabled, and delete wisp.exe and %APPDATA%\Wisp.
 
 
 5. CREDITS

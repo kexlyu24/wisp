@@ -55,6 +55,11 @@ jobs:
     - name: Package
       shell: pwsh
       run: |
+        $ErrorActionPreference = 'Stop'
+        $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+        $revision = if ($cargo.EndsWith('+hf')) { 1 } else { 0 }
+        $numeric = "$(($cargo -split '\+')[0]).$revision"
+
         $name = "Wisp-$env:VERSION-windows-x64"
         New-Item -ItemType Directory -Path "out/$name" | Out-Null
         Copy-Item target/release/wisp.exe "out/$name/wisp.exe"
@@ -62,12 +67,22 @@ jobs:
         Copy-Item LICENSE "out/$name/LICENSE.txt"
         Copy-Item assets/fonts/Inter-LICENSE.txt "out/$name/Inter-LICENSE.txt"
         Compress-Archive -Path "out/$name" -DestinationPath "out/$name.zip"
+
+        $iscc = (& (Join-Path $PWD 'scripts/install-inno.ps1') | Select-Object -Last 1).Trim()
+        if (-not $iscc -or -not (Test-Path $iscc)) {
+          throw "install-inno.ps1 did not return a valid ISCC.exe path: '$iscc'"
+        }
+        $exePath = (Resolve-Path target/release/wisp.exe).Path
+        $outDir = (Resolve-Path out).Path
+        & $iscc /Q "/DAppVersion=$cargo" "/DOutputVersion=$env:VERSION" "/DAppNumericVersion=$numeric" "/DExePath=$exePath" "/DOutDir=$outDir" installer/wisp.iss
+        if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
         Copy-Item target/release/wisp.exe out/wisp-windows-x64.exe
         if ($env:VERSION -notmatch 'hf$') {
           python scripts/package-update.py --exe target/release/wisp.exe --version $env:VERSION --out out/update
           Copy-Item out/update/wisp-update.json out/wisp-update.json
         }
-        Get-FileHash "out/$name.zip", out/wisp-windows-x64.exe -Algorithm SHA256 | Format-Table Hash, Path -AutoSize | Out-String -Width 200
+        Get-FileHash "out/$name-setup.exe", "out/$name.zip", out/wisp-windows-x64.exe -Algorithm SHA256 | Format-Table Hash, Path -AutoSize | Out-String -Width 200
 
     - name: Draft the GitHub Release
       shell: pwsh
@@ -75,7 +90,7 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: |
         $tag = "${{ github.ref_name }}"
-        $assets = @("out/Wisp-$env:VERSION-windows-x64.zip", "out/wisp-windows-x64.exe")
+        $assets = @("out/Wisp-$env:VERSION-windows-x64-setup.exe", "out/Wisp-$env:VERSION-windows-x64.zip", "out/wisp-windows-x64.exe")
         if (Test-Path out/wisp-update.json) {
           $assets += "out/wisp-update.json"
         }
