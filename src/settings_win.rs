@@ -143,6 +143,7 @@ pub struct SettingsWindow {
     btn_hover_v: [f64; 4],
     blur_th_t: f64,
     blur_th_v: f64,
+    recording_hotkey: bool,
     pos: Option<(i32, i32)>,
     dirty: std::cell::Cell<bool>,
     notes_cache: std::cell::RefCell<(String, Vec<String>)>,
@@ -204,6 +205,7 @@ impl SettingsWindow {
             btn_hover_v: [0.; 4],
             blur_th_t: 0.,
             blur_th_v: 0.,
+            recording_hotkey: false,
             pos: None,
             dirty: std::cell::Cell::new(false),
             notes_cache: std::cell::RefCell::new((String::new(), Vec::new())),
@@ -228,6 +230,10 @@ impl SettingsWindow {
 
     pub fn hwnd(&self) -> Hwnd {
         self.hwnd
+    }
+
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.recording_hotkey
     }
 
     #[cfg(test)]

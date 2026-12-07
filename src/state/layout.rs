@@ -43,6 +43,26 @@ pub(crate) fn island_click_action(
     }
 }
 
+/// Applies one completed background cover observation. Normally delegates to `cover_step`'s
+/// anti-flicker hysteresis, except for the single observation immediately following an explicit
+/// user toggle of Minimal mode ON (`immediate == true`).
+pub(crate) fn apply_cover_observation(
+    covered: bool,
+    pending: &mut bool,
+    count: &mut u8,
+    immediate: &mut bool,
+    since: f64,
+    covers: bool,
+) -> bool {
+    if *immediate {
+        *immediate = false;
+        *pending = covers;
+        *count = 0;
+        return covers;
+    }
+    cover_step(covered, pending, count, since, covers)
+}
+
 impl State {
     pub(crate) fn px(&self, n: f64) -> i32 {
         (n * self.scale).round() as i32
@@ -292,6 +312,9 @@ impl State {
             || self.fullscreen_mode != FullscreenMode::None
         {
             self.covered = false;
+            self.cover_pending = false;
+            self.cover_count = 0;
+            self.cover_immediate = false;
             self.cover_in_flight = false;
             self.cover_gen = self.cover_gen.wrapping_add(1);
             if let Some(w) = &self.cover_worker {
@@ -312,10 +335,11 @@ impl State {
         if let Some(covers) = completed {
             if !self.expanded && self.notice.is_none() {
                 let since = now.duration_since(self.cover_switched).as_secs_f64();
-                let next = cover_step(
+                let next = apply_cover_observation(
                     self.covered,
                     &mut self.cover_pending,
                     &mut self.cover_count,
+                    &mut self.cover_immediate,
                     since,
                     covers,
                 );
@@ -333,14 +357,16 @@ impl State {
             return;
         }
         if self.cover_in_flight
-            || now.duration_since(self.cover_checked) < std::time::Duration::from_millis(250)
+            || self
+                .cover_checked
+                .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(250))
         {
             return;
         }
         let Some(worker) = &self.cover_worker else {
             return;
         };
-        self.cover_checked = now;
+        self.cover_checked = Some(now);
         // While shrunk, check the widest the notch has been since (lyric lines change its width), so a
         // shorter line can't make the notch pop back out.
         if self.covered {

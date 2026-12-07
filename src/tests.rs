@@ -644,7 +644,8 @@ pub(crate) fn create_test_state() -> State {
         covered: false,
         cover_pending: false,
         cover_count: 0,
-        cover_checked: std::time::Instant::now(),
+        cover_immediate: false,
+        cover_checked: None,
         cover_switched: std::time::Instant::now(),
         cover_w: 0.,
         cover_worker: None,
@@ -653,6 +654,8 @@ pub(crate) fn create_test_state() -> State {
         fullscreen_mode: FullscreenMode::None,
         fullscreen_checked: None,
         topmost_blocked_by: null_mut(),
+        minimal_hotkey_registered: None,
+        minimal_hotkey_conflict: false,
         settings: settings::Settings::default(),
         main_hwnd: null_mut(),
         settings_win: settings_win::SettingsWindow::new(),
@@ -3833,4 +3836,85 @@ fn magnifier_grabber_header_layout_frame_copy_and_live_capture() {
         drop(grabber);
         DestroyWindow(hwnd);
     }
+}
+
+#[test]
+fn minimal_toggle_immediate_cover_bypasses_cooldown_once() {
+    let mut pending = false;
+    let mut count = 0u8;
+    let mut immediate = true;
+    // Explicit user toggle ON bypasses the 3 s cooldown and 2-sample confirmation once.
+    let next = apply_cover_observation(false, &mut pending, &mut count, &mut immediate, 0.05, true);
+    assert!(next);
+    assert!(!immediate);
+    assert!(pending);
+    assert_eq!(count, 0);
+
+    // Subsequent background observation obeys cover_step hysteresis and does not flip immediately.
+    let next2 =
+        apply_cover_observation(true, &mut pending, &mut count, &mut immediate, 0.05, false);
+    assert!(next2);
+
+    let mut s = create_test_state();
+    s.smoke = true; // prevent writing settings.txt on CI
+    s.settings.minimal_when_covering = true;
+    s.covered = true;
+    s.cover_pending = true;
+    s.cover_count = 2;
+    s.cover_immediate = true;
+    s.pace
+        .store(PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        s.change_setting(null_mut(), tray::item::MINIMAL);
+    }
+    assert!(!s.settings.minimal_when_covering);
+    assert!(!s.covered);
+    assert!(!s.cover_pending);
+    assert_eq!(s.cover_count, 0);
+    assert!(!s.cover_immediate);
+    assert_eq!(
+        s.pace.load(std::sync::atomic::Ordering::Relaxed),
+        PACE_MOTION
+    );
+
+    s.cover_checked = Some(std::time::Instant::now());
+    s.pace
+        .store(PACE_IDLE, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        s.change_setting(null_mut(), tray::item::MINIMAL);
+    }
+    assert!(s.settings.minimal_when_covering);
+    assert!(s.cover_immediate);
+    assert!(s.cover_checked.is_none());
+    assert_eq!(
+        s.pace.load(std::sync::atomic::Ordering::Relaxed),
+        PACE_MOTION
+    );
+}
+
+#[test]
+fn minimal_hotkey_conflict_preserves_previous_registration_state() {
+    let prev = Some(settings::DEFAULT_MINIMAL_HOTKEY);
+    let alt = Some(settings::Hotkey {
+        mods: settings::MOD_ALT,
+        vk: b'N' as u32,
+    });
+    assert_eq!(apply_hotkey_update_result(prev, alt, true), (alt, true));
+    assert_eq!(apply_hotkey_update_result(prev, alt, false), (prev, false));
+    assert_eq!(apply_hotkey_update_result(prev, None, true), (None, true));
+
+    let mut s = create_test_state();
+    s.smoke = true;
+    let before = s.settings.minimal_when_covering;
+    assert!(!unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert_eq!(s.settings.minimal_when_covering, before);
+
+    // Non-smoke toggle flips minimal_when_covering without touching disk when using test helper flag?
+    // Verify flip works when smoke=false on an isolated state without saving (handled cleanly by data_path or test).
+    s.smoke = false;
+    s.settings.minimal_when_covering = true;
+    s.settings_win.request_paint();
+    let _ = s.settings_win.take_dirty();
+    assert!(unsafe { s.handle_minimal_hotkey(null_mut()) });
+    assert!(!s.settings.minimal_when_covering);
 }

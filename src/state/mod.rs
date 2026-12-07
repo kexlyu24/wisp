@@ -7,6 +7,7 @@ mod pages;
 mod settings_shelf;
 
 pub(crate) use layout::*;
+pub(crate) use settings_shelf::*;
 
 use crate::*;
 
@@ -441,7 +442,8 @@ pub(crate) struct State {
     pub(crate) covered: bool,
     pub(crate) cover_pending: bool,
     pub(crate) cover_count: u8,
-    pub(crate) cover_checked: std::time::Instant,
+    pub(crate) cover_immediate: bool,
+    pub(crate) cover_checked: Option<std::time::Instant>,
     pub(crate) cover_switched: std::time::Instant,
     pub(crate) cover_w: f64,
     pub(crate) cover_worker: Option<CoverWorker>,
@@ -450,6 +452,8 @@ pub(crate) struct State {
     pub(crate) fullscreen_mode: FullscreenMode,
     pub(crate) fullscreen_checked: Option<std::time::Instant>,
     pub(crate) topmost_blocked_by: Hwnd,
+    pub(crate) minimal_hotkey_registered: Option<settings::Hotkey>,
+    pub(crate) minimal_hotkey_conflict: bool,
 }
 impl State {
     pub(crate) unsafe fn new(hwnd: Hwnd, smoke: bool, drop_target: *mut DropTarget) -> Self {
@@ -835,7 +839,8 @@ impl State {
             covered: false,
             cover_pending: false,
             cover_count: 0,
-            cover_checked: std::time::Instant::now(),
+            cover_immediate: false,
+            cover_checked: None,
             cover_switched: std::time::Instant::now(),
             cover_w: 0.,
             cover_worker,
@@ -844,6 +849,8 @@ impl State {
             fullscreen_mode: FullscreenMode::None,
             fullscreen_checked: None,
             topmost_blocked_by: null_mut(),
+            minimal_hotkey_registered: None,
+            minimal_hotkey_conflict: false,
             settings: loaded_settings,
             main_hwnd: hwnd,
             settings_win: settings_win::SettingsWindow::new(),

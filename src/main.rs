@@ -341,6 +341,7 @@ fn main() {
             drop_target,
         ));
         state.apply_settings();
+        state.sync_minimal_hotkey(hwnd);
         state.snap_switches();
         SetWindowLongPtrW(hwnd, -21, (&mut *state) as *mut State as isize);
         state.update_fullscreen(hwnd, std::time::Instant::now());
