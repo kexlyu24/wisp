@@ -895,12 +895,10 @@ impl VolumeAdapter for AudioSessionVolumeAdapter {
         let _ = tx.send(DesktopCommand::Reconnect);
     }
 
+    /// Stops the worker but keeps the last known level, so reopening the panel shows the
+    /// slider at once; the worker's first reading corrects it or hides it.
     fn disconnect(&mut self) {
         self.tx = None;
-        self.cached_level
-            .store(f32::to_bits(-1.), Ordering::Relaxed);
-        self.cached_muted.store(false, Ordering::Relaxed);
-        self.is_connected.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1285,6 +1283,19 @@ mod tests {
         adapter.disconnect();
         assert!(adapter.is_available());
         assert_eq!(adapter.get_volume(), Some(0.65));
+
+        // AudioSessionVolumeAdapter (Spotify/Chrome/Edge/SoundCloud) behaves the same way so
+        // reopening the panel shows the volume slider immediately without waiting on COM init.
+        let mut session = AudioSessionVolumeAdapter::new("spotify.exe");
+        session.is_connected.store(true, Ordering::Relaxed);
+        session
+            .cached_level
+            .store(f32::to_bits(0.72), Ordering::Relaxed);
+        session.cached_muted.store(false, Ordering::Relaxed);
+        session.disconnect();
+        assert!(session.is_available());
+        assert_eq!(session.get_volume(), Some(0.72));
+        assert_eq!(session.get_muted(), Some(false));
     }
 
     /// Mutes and unmutes the running Spotifast through the adapter:

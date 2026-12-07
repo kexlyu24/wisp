@@ -347,10 +347,18 @@ pub(crate) unsafe fn cached_icon(
         qy = 0.;
     }
     let variant = if index == 8 {
-        if s.vol_muted {
+        let (l, muted) = if s.vol_level >= 0. {
+            (s.vol_level, s.vol_muted)
+        } else {
+            (
+                s.music_anim.vol_display_level,
+                s.music_anim.vol_display_muted,
+            )
+        };
+        if muted {
             4
         } else {
-            let l = s.vol_level.max(0.);
+            let l = l.max(0.);
             if l <= 0.001 {
                 0
             } else if l < 0.34 {
@@ -1080,11 +1088,19 @@ pub(crate) unsafe fn icon_with(
                 ],
                 color,
             );
-            if s.vol_muted {
+            let (vol_l, vol_m) = if s.vol_level >= 0. {
+                (s.vol_level, s.vol_muted)
+            } else {
+                (
+                    s.music_anim.vol_display_level,
+                    s.music_anim.vol_display_muted,
+                )
+            };
+            if vol_m {
                 r.stroke(&[p(12.2, 6.6), p(16.6, 11.4)], false, w, color);
                 r.stroke(&[p(16.6, 6.6), p(12.2, 11.4)], false, w, color);
             } else {
-                let level = s.vol_level.max(0.);
+                let level = vol_l.max(0.);
                 let waves = if level <= 0.001 {
                     0
                 } else if level < 0.34 {

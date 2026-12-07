@@ -322,17 +322,22 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                     }
                 }
                 if !s.smoke && s.expanded && s.active_tab == TAB_MUSIC && !s.vol_drag {
-                    let check_due = s.vol_checked.map_or(true, |t| {
-                        now.duration_since(t) >= std::time::Duration::from_millis(350)
-                    });
+                    let app_changed = !s.volume.app().eq_ignore_ascii_case(&s.media.app);
+                    let waiting_first = s.vol_level < 0. && !s.media.app.is_empty();
+                    let check_due = app_changed
+                        || waiting_first
+                        || s.vol_checked.map_or(true, |t| {
+                            now.duration_since(t) >= std::time::Duration::from_millis(350)
+                        });
                     if check_due {
-                        s.vol_checked = Some(now);
+                        if !waiting_first || s.vol_checked.is_none() || app_changed {
+                            s.vol_checked = Some(now);
+                        }
                         // Re-check audio sessions every ~2 s (or immediately on player change),
                         // independent of monitor refresh rate.
                         let refresh_due = s.vol_refreshed.map_or(true, |t| {
                             now.duration_since(t) >= std::time::Duration::from_secs(2)
                         });
-                        let app_changed = !s.volume.app().eq_ignore_ascii_case(&s.media.app);
                         if app_changed
                             || refresh_due
                             || (s.volume.is_supported()
@@ -350,12 +355,16 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                         if level != s.vol_level || muted != s.vol_muted {
                             s.vol_level = level;
                             s.vol_muted = muted;
+                            s.vol_checked = Some(now);
                             if s.fullscreen_mode != FullscreenMode::Exclusive {
                                 InvalidateRect(hwnd, std::ptr::null(), 0);
                             }
                         }
                     }
-                } else if (!s.expanded || s.active_tab != TAB_MUSIC) && !s.volume.app().is_empty() {
+                } else if ((!s.expanded && s.progress < 0.01)
+                    || (s.active_tab != TAB_MUSIC && s.tab_t >= 0.99))
+                    && !s.volume.app().is_empty()
+                {
                     s.volume.disconnect();
                     s.vol_level = -1.;
                     s.vol_checked = None;

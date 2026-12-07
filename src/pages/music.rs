@@ -216,10 +216,12 @@ pub(crate) unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u3
     let lyr_lift = lyr_h * (1. - lyr_on);
     icon_opt(s, 9, LYRICS_BTN_X - 9., cy - 9. - lyr_lift, glyph, o, dx);
 
-    if s.vol_level >= 0. {
+    let vol_vis = s.music_anim.vol_vis_t.clamp(0., 1.);
+    let vol_o = o * vol_vis;
+    if vol_o > 0.001 {
         let spk_h = s.music_anim.btn_hover[4].clamp(0., 1.);
         let spk_p = s.music_anim.btn_press[4].clamp(0., 1.);
-        let spk_a = (0.12 * spk_h + 0.08 * spk_p).min(0.22) * o;
+        let spk_a = (0.12 * spk_h + 0.08 * spk_p).min(0.22) * vol_o;
         if spk_a > 0.001 {
             pill_alpha_opt(s, SPEAKER_X - 14., cy - 14., 28., 28., WHITE, spk_a, dx);
         }
@@ -229,12 +231,20 @@ pub(crate) unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u3
             SPEAKER_X - 9.,
             cy - 9. - spk_h,
             blend_color(SECONDARY, WHITE, spk_h.max(spk_p)),
-            o,
+            vol_o,
             dx,
         );
         let vol_t = s.music_anim.vol_th_t.clamp(0., 1.);
         let th = 4. + 2. * vol_t;
-        let level = if s.vol_muted { 0. } else { s.vol_level as f64 };
+        let (disp_level, disp_muted) = if s.vol_level >= 0. {
+            (s.vol_level, s.vol_muted)
+        } else {
+            (
+                s.music_anim.vol_display_level,
+                s.music_anim.vol_display_muted,
+            )
+        };
+        let level = if disp_muted { 0. } else { disp_level as f64 };
         pill_opt(
             s,
             VOL_X0,
@@ -242,7 +252,7 @@ pub(crate) unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u3
             VOL_X1 - VOL_X0,
             th,
             rgb(52, 52, 55),
-            o,
+            vol_o,
             dx,
         );
         if level > 0.005 {
@@ -253,7 +263,7 @@ pub(crate) unsafe fn music_page(dc: Handle, s: &State, dx: f64, o: f64, tint: u3
                 ((VOL_X1 - VOL_X0) * level).max(th),
                 th,
                 blend_color(rgb(230, 230, 234), WHITE, vol_t),
-                o,
+                vol_o,
                 dx,
             );
         }
