@@ -19,7 +19,7 @@ Now Playing, synced lyrics, notifications, calendar, to-dos, Pomodoro, Quick Acc
 ## Features
 
 - **Notch & Floating Island:** stays flush to the top edge or floats as a pill with circular side bubbles for active tasks and unread notifications.
-- **Now Playing:** works with Spotify, Apple Music, Spotifast, SoundCloud, Chrome, and Edge, with artwork, seeking, playback controls, and per-app volume.
+- **Now Playing:** works with Spotify, Apple Music, Spotifast, Rustify, SoundCloud, Chrome, and Edge, with artwork, seeking, playback controls, and per-app volume.
 - **Synced & plain lyrics:** scrollable lyrics in the panel and live lines in the closed notch via LRCLIB (with NetEase as fallback), cached locally for offline playback.
 - **Notifications:** live toast popups from any Windows app plus a Notification Center tab for recent history.
 - **Calendar, to-dos & Pomodoro:** local schedule, quick checklist, and a configurable focus timer.

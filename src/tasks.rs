@@ -8,7 +8,11 @@ pub struct Todo {
 }
 
 /// A file in `%APPDATA%\Wisp`, where everything that survives a restart is kept.
+/// Unit tests get a temp folder instead, so `cargo test` never touches the user's real data.
 pub fn data_path(name: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(std::env::temp_dir().join("wisp-test-data").join(name));
+    #[cfg(not(test))]
     std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Wisp").join(name))
 }
 
@@ -873,6 +877,12 @@ impl Pomodoro {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_data_never_goes_to_the_real_app_folder() {
+        let path = data_path("calendar.txt").unwrap();
+        assert!(path.starts_with(std::env::temp_dir()));
+    }
 
     #[test]
     fn todos_round_trip() {
