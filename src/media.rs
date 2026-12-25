@@ -970,6 +970,7 @@ pub fn start() -> Receiver<Media> {
     *CMD_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd_tx);
     thread::spawn(move || {
         let mut last = String::new();
+        let mut art_found = false;
         let mut last_sent: Option<MediaDigest> = None;
         let mut sticky_lyrics_key: Option<String> = None;
         let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
@@ -1041,10 +1042,15 @@ pub fn start() -> Receiver<Media> {
                     lyrics_allowed: false,
                 };
                 let key = format!("{}\0{}\0{}", media.title, media.album, media.artist);
-                if key == last {
+                // Some players (Rustify) publish the title first and the cover moments later, so keep
+                // looking on every poll until this track has one.
+                if key != last {
+                    art_found = false;
+                } else if art_found {
                     return Ok(media);
                 }
                 if let Ok(reference) = props.Thumbnail() {
+                    art_found = true;
                     if let Ok(stream) = reference.OpenReadAsync().and_then(|op| op.get()) {
                         if let Ok(size) = stream.Size() {
                             if size > 0 && size <= 10_000_000 {
