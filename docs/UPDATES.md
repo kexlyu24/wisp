@@ -47,6 +47,11 @@ Use Python 3.11+ (standard library only):
 python scripts/package-update.py --exe target/release/wisp.exe --version 0.2.1 --out dist/update-0.2.1
 ```
 
+Hotfixes use the Cargo version `X.Y.Z+hf` in the manifest and `--version`, and the
+tag `vX.Y.Zhf`. They sort after `X.Y.Z` and before the next version. Clients up to
+0.3.1 cannot read hotfix versions: while a hotfix is the latest release, their
+update check fails until a plain `X.Y.Z` release follows.
+
 Use the actual package version in both arguments and the release tag. The script
 rejects mismatched versions, stale executables, invalid PE architecture, and
 existing output files. It creates two assets and never publishes anything.

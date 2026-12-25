@@ -10,6 +10,7 @@ Requires: gh (signed in), Python 3.11+ (stdlib only), and a checkout whose Cargo
 has the release's version (package-update.py checks it).
 Usage: python scripts/sign-release.py v0.2.2
 """
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ def main():
     if len(sys.argv) != 2 or not sys.argv[1].startswith('v'):
         sys.exit(__doc__)
     tag = sys.argv[1]
-    version = tag[1:]
+    version = re.sub('hf$', '+hf', tag[1:])
     repo = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)

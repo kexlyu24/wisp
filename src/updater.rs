@@ -88,6 +88,35 @@ mod tests {
         }
     }
     #[test]
+    fn updater_orders_hotfixes_between_releases() {
+        let base = version("0.3.1").unwrap();
+        let hotfix = version("0.3.1+hf").unwrap();
+        // This build's own version must parse, or its update checks would always fail.
+        assert!(version(env!("CARGO_PKG_VERSION")).is_ok());
+        assert_eq!(hotfix, version("v0.3.1hf").unwrap());
+        assert!(base < hotfix && hotfix < version("v0.3.2").unwrap());
+        for bad in [
+            "0.3.1+hf2",
+            "0.3.1-hf",
+            "0.3.1hfhf",
+            "0.3.1++hf",
+            "0.3+hf",
+            "hf",
+        ] {
+            assert!(version(bad).is_err(), "{bad}");
+        }
+        // A hotfix release: Cargo version in the manifest, `hf` tag in the URL.
+        let m = br#"{"version":"0.3.1+hf","size":4096,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        assert!(manifest(m, "v0.3.1hf").is_ok());
+        assert!(manifest(m, "v0.3.1").is_err());
+        assert!(asset_url(
+            "https://github.com/kexlyu24/wisp/releases/download/v0.3.1hf/wisp-windows-x64.exe",
+            "v0.3.1hf",
+            EXE
+        )
+        .is_ok());
+    }
+    #[test]
     fn updater_manifest_requires_matching_version_size_and_hash() {
         let bytes = br#"{"version":"1.2.3","size":4096,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
         assert!(manifest(bytes, "v1.2.3").is_ok());
@@ -166,12 +195,16 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn version(s: &str) -> Result<[u64; 3]> {
-    let fields: Vec<_> = s.strip_prefix('v').unwrap_or(s).split('.').collect();
+/// `[major, minor, patch, hotfix]`, so a hotfix sorts after its base version and before the next one.
+/// Hotfixes are `X.Y.Z+hf` in Cargo and the manifest, `vX.Y.Zhf` in the tag.
+fn version(s: &str) -> Result<[u64; 4]> {
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let base = s.strip_suffix("+hf").or_else(|| s.strip_suffix("hf"));
+    let fields: Vec<_> = base.unwrap_or(s).split('.').collect();
     if fields.len() != 3 {
         return Err("Invalid release version".into());
     }
-    let mut v = [0; 3];
+    let mut v = [0, 0, 0, u64::from(base.is_some())];
     for (i, f) in fields.iter().enumerate() {
         if f.is_empty()
             || (f.len() > 1 && f.starts_with('0'))
