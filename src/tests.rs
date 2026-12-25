@@ -2662,7 +2662,7 @@ fn mouse_activate_never_steals_focus_and_fullscreen_mode_transitions_cleanly() {
     unsafe {
         let class = wide("STATIC");
         let hwnd = CreateWindowExW(
-            0x0800_0000 | 0x80,
+            0x0800_0000 | 0x80 | WS_EX_TOPMOST,
             class.as_ptr(),
             class.as_ptr(),
             0x8000_0000,

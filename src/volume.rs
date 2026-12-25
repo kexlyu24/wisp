@@ -510,6 +510,17 @@ impl VolumeAdapter for AppleMusicVolumeAdapter {
 // 4. Spotify, Chrome & Edge: the app's own Windows audio session (Volume Mixer)
 // ---------------------------------------------------------------------------
 
+/// Case-insensitive exe name match; a trailing `*` matches any name with that prefix, for players
+/// that ship with their version in the file name (`Rustify-0.1.8-windows-x86_64.exe`).
+fn exe_matches(name: &str, target: &str) -> bool {
+    match target.strip_suffix('*') {
+        Some(prefix) => name
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix)),
+        None => name.eq_ignore_ascii_case(target),
+    }
+}
+
 unsafe fn find_app_audio_sessions_with(
     enumerator: &IMMDeviceEnumerator,
     target_exe: &str,
@@ -545,7 +556,7 @@ unsafe fn find_app_audio_sessions_with(
             }
             let matches = *pid_match
                 .entry(pid)
-                .or_insert_with(|| process_name(pid).eq_ignore_ascii_case(target_exe));
+                .or_insert_with(|| exe_matches(&process_name(pid), target_exe));
             if !matches {
                 continue;
             }
@@ -906,6 +917,7 @@ pub type SpotifySessionVolumeAdapter = AudioSessionVolumeAdapter;
 pub type ChromeYouTubeVolumeAdapter = AudioSessionVolumeAdapter;
 pub type EdgeYouTubeVolumeAdapter = AudioSessionVolumeAdapter;
 pub type SoundCloudVolumeAdapter = AudioSessionVolumeAdapter;
+pub type RustifyVolumeAdapter = AudioSessionVolumeAdapter;
 
 // ---------------------------------------------------------------------------
 // Orchestrator: Unified Wisp Volume
@@ -919,6 +931,7 @@ pub struct Volume {
     chrome: Arc<Mutex<ChromeYouTubeVolumeAdapter>>,
     edge: Arc<Mutex<EdgeYouTubeVolumeAdapter>>,
     soundcloud: Arc<Mutex<SoundCloudVolumeAdapter>>,
+    rustify: Arc<Mutex<RustifyVolumeAdapter>>,
 }
 
 impl Volume {
@@ -931,6 +944,7 @@ impl Volume {
             chrome: Arc::new(Mutex::new(AudioSessionVolumeAdapter::new("chrome.exe"))),
             edge: Arc::new(Mutex::new(AudioSessionVolumeAdapter::new("msedge.exe"))),
             soundcloud: Arc::new(Mutex::new(AudioSessionVolumeAdapter::new("soundcloud.exe"))),
+            rustify: Arc::new(Mutex::new(AudioSessionVolumeAdapter::new("rustify*"))),
         }
     }
 
@@ -946,7 +960,7 @@ impl Volume {
     pub fn is_supported(&self) -> bool {
         matches!(
             self.app.as_str(),
-            "spotify" | "spotifast" | "applemusic" | "chrome" | "msedge" | "soundcloud"
+            "spotify" | "spotifast" | "applemusic" | "chrome" | "msedge" | "soundcloud" | "rustify"
         )
     }
 
@@ -966,6 +980,7 @@ impl Volume {
             "chrome" => self.chrome.lock().map_or(false, |a| a.is_available()),
             "msedge" => self.edge.lock().map_or(false, |a| a.is_available()),
             "soundcloud" => self.soundcloud.lock().map_or(false, |a| a.is_available()),
+            "rustify" => self.rustify.lock().map_or(false, |a| a.is_available()),
             _ => false,
         }
     }
@@ -995,6 +1010,9 @@ impl Volume {
                 "soundcloud" => {
                     let _ = self.soundcloud.lock().map(|mut a| a.disconnect());
                 }
+                "rustify" => {
+                    let _ = self.rustify.lock().map(|mut a| a.disconnect());
+                }
                 _ => {}
             }
         }
@@ -1017,6 +1035,9 @@ impl Volume {
             }
             "soundcloud" => {
                 let _ = self.soundcloud.lock().map(|mut a| a.reconnect());
+            }
+            "rustify" => {
+                let _ = self.rustify.lock().map(|mut a| a.reconnect());
             }
             _ => {}
         }
@@ -1044,6 +1065,9 @@ impl Volume {
                 }
                 "soundcloud" => {
                     let _ = self.soundcloud.lock().map(|mut a| a.disconnect());
+                }
+                "rustify" => {
+                    let _ = self.rustify.lock().map(|mut a| a.disconnect());
                 }
                 _ => {}
             }
@@ -1089,6 +1113,12 @@ impl Volume {
                 let m = a.get_muted().unwrap_or(false);
                 Some((v, m))
             }
+            "rustify" => {
+                let a = self.rustify.lock().ok()?;
+                let v = a.get_volume()?;
+                let m = a.get_muted().unwrap_or(false);
+                Some((v, m))
+            }
             _ => None,
         }
     }
@@ -1115,6 +1145,9 @@ impl Volume {
             "soundcloud" => {
                 let _ = self.soundcloud.lock().map(|mut a| a.set_volume(level));
             }
+            "rustify" => {
+                let _ = self.rustify.lock().map(|mut a| a.set_volume(level));
+            }
             _ => {}
         }
     }
@@ -1140,6 +1173,9 @@ impl Volume {
             "soundcloud" => {
                 let _ = self.soundcloud.lock().map(|mut a| a.set_muted(muted));
             }
+            "rustify" => {
+                let _ = self.rustify.lock().map(|mut a| a.set_muted(muted));
+            }
             _ => {}
         }
     }
@@ -1152,6 +1188,18 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exe_match_is_exact_unless_target_is_a_prefix() {
+        for name in ["Rustify-0.1.8-windows-x86_64.exe", "rustify.exe"] {
+            assert!(exe_matches(name, "rustify*"));
+        }
+        for name in ["", "rust", "wisp.exe"] {
+            assert!(!exe_matches(name, "rustify*"));
+        }
+        assert!(exe_matches("Spotify.exe", "spotify.exe"));
+        assert!(!exe_matches("Spotify-1.exe", "spotify.exe"));
+    }
 
     #[test]
     fn test_core_audio_session_symbols() {
@@ -1252,6 +1300,10 @@ mod tests {
             assert!(vol.is_supported());
 
             vol.refresh("soundcloud");
+            assert!(!vol.is_spotify());
+            assert!(vol.is_supported());
+
+            vol.refresh("rustify");
             assert!(!vol.is_spotify());
             assert!(vol.is_supported());
 

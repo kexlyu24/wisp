@@ -19,7 +19,7 @@ pub struct Media {
     /// Position in seconds at the moment of sampling, extrapolated from the session's last update.
     pub pos_secs: f64,
     pub duration: i64,
-    /// Which player the session belongs to: "spotify", "applemusic", "spotifast", "soundcloud", "chrome" or "msedge" (empty when idle).
+    /// Which player the session belongs to: "spotify", "applemusic", "spotifast", "rustify", "soundcloud", "chrome" or "msedge" (empty when idle).
     pub app: String,
     /// Whether lyrics lookup is allowed for this session (always true for desktop players;
     /// for browsers, true when a visible window matches YouTube or an allowlisted web music site).
@@ -36,6 +36,9 @@ pub fn app_key(id: &str) -> Option<&'static str> {
         Some("spotifast")
     } else if id.contains("spotify") {
         Some("spotify")
+    } else if id.contains("rustify") {
+        // Rustify's id is its exe name, version included: "Rustify-0.1.8-windows-x86_64.exe".
+        Some("rustify")
     } else if id.contains("applemusic") {
         Some("applemusic")
     } else if id.contains("soundcloud") {
@@ -650,7 +653,7 @@ pub fn lyrics_allowed_for(
         *sticky_key = None;
         return false;
     }
-    if matches!(app, "spotify" | "spotifast" | "applemusic" | "soundcloud") {
+    if is_desktop_app(app) {
         *sticky_key = None;
         return true;
     }
@@ -735,9 +738,14 @@ static FOLLOWED: Mutex<String> = Mutex::new(String::new());
 
 /// Helper to classify desktop players vs browser sessions.
 fn is_desktop(c: &Candidate) -> bool {
-    app_key(&c.app_id).map_or(false, |k| {
-        k == "spotify" || k == "spotifast" || k == "applemusic" || k == "soundcloud"
-    })
+    app_key(&c.app_id).is_some_and(is_desktop_app)
+}
+
+fn is_desktop_app(app: &str) -> bool {
+    matches!(
+        app,
+        "spotify" | "spotifast" | "rustify" | "applemusic" | "soundcloud"
+    )
 }
 
 /// A media session as seen when choosing which one to show.
@@ -962,6 +970,7 @@ pub fn start() -> Receiver<Media> {
     *CMD_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd_tx);
     thread::spawn(move || {
         let mut last = String::new();
+        let mut art_found = false;
         let mut last_sent: Option<MediaDigest> = None;
         let mut sticky_lyrics_key: Option<String> = None;
         let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
@@ -1033,10 +1042,15 @@ pub fn start() -> Receiver<Media> {
                     lyrics_allowed: false,
                 };
                 let key = format!("{}\0{}\0{}", media.title, media.album, media.artist);
-                if key == last {
+                // Some players (Rustify) publish the title first and the cover moments later, so keep
+                // looking on every poll until this track has one.
+                if key != last {
+                    art_found = false;
+                } else if art_found {
                     return Ok(media);
                 }
                 if let Ok(reference) = props.Thumbnail() {
+                    art_found = true;
                     if let Ok(stream) = reference.OpenReadAsync().and_then(|op| op.get()) {
                         if let Ok(size) = stream.Size() {
                             if size > 0 && size <= 10_000_000 {
@@ -1161,6 +1175,7 @@ mod tests {
         assert_eq!(app_key("Spotify.exe"), Some("spotify"));
         assert_eq!(app_key("spotify"), Some("spotify"));
         assert_eq!(app_key("Spotifast.exe"), Some("spotifast"));
+        assert_eq!(app_key("Rustify-0.1.8-windows-x86_64.exe"), Some("rustify"));
         assert_eq!(app_key("applemusic"), Some("applemusic"));
         assert_eq!(app_key("AppleMusic.exe"), Some("applemusic"));
         assert_eq!(app_key("SoundCloud.exe"), Some("soundcloud"));
@@ -1418,6 +1433,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rustify_counts_as_a_desktop_player() {
+        let rustify = "Rustify-0.1.8-windows-x86_64.exe";
+        assert_eq!(
+            choose(
+                &[c("chrome.exe", false, true), c(rustify, false, false)],
+                "",
+                ""
+            ),
+            Some(1)
+        );
+        assert!(lyrics_allowed_for(
+            "rustify",
+            "Yellow",
+            "Coldplay",
+            &mut None,
+            || vec![]
+        ));
     }
 
     #[test]
