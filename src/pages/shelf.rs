@@ -208,8 +208,14 @@ pub(crate) unsafe fn shelf_page(dc: Handle, s: &State, dx: f64, o: f64) {
         } else {
             blend_color(rgb(8, 8, 9), rgb(18, 18, 22), dh)
         };
-        round_opt(s, zx, zy, zw, zh, 16., border, o, dx);
-        round_opt(s, zx + 1., zy + 1., zw - 2., zh - 2., 15., fill, o, dx);
+        if is_glass(s) {
+            let press = if s.pressed == 200 { 0.04 } else { 0. };
+            let fill = 0.05 + 0.04 * dh + press;
+            glass_surface_opt(s, zx, zy, zw, zh, 14., border, fill, o, dx);
+        } else {
+            round_opt(s, zx, zy, zw, zh, 16., border, o, dx);
+            round_opt(s, zx + 1., zy + 1., zw - 2., zh - 2., 15., fill, o, dx);
+        }
         icon_opt(
             s,
             4,
@@ -350,7 +356,7 @@ pub(crate) unsafe fn shelf_page(dc: Handle, s: &State, dx: f64, o: f64) {
             if src_idx < s.shelf_items.len() {
                 let (mx, my) = s.drag_current_pos;
                 let (fx, fy) = (mx - CARD_W * 0.5, my - CARD_H * 0.5);
-                round_opt(
+                solid_opt(
                     s,
                     fx,
                     fy,
@@ -378,7 +384,7 @@ pub(crate) unsafe fn shelf_alert_view(dc: Handle, s: &State) {
     };
     let w = page_w(s.active_tab);
     let h = s.page_h(s.active_tab);
-    round_opt(s, 18., 42., w - 36., h - 54., 12., rgb(18, 18, 22), 1., 0.);
+    solid_opt(s, 18., 42., w - 36., h - 54., 12., rgb(18, 18, 22), 1., 0.);
     text_opt(
         dc,
         s,
@@ -386,7 +392,7 @@ pub(crate) unsafe fn shelf_alert_view(dc: Handle, s: &State) {
         "Image drop",
         WHITE,
         36.,
-        h / 2. - 64.,
+        h / 2. - 50.,
         w - 72.,
         24.,
         false,
@@ -401,7 +407,7 @@ pub(crate) unsafe fn shelf_alert_view(dc: Handle, s: &State) {
             line,
             SECONDARY,
             36.,
-            h / 2. - 34. + i as f64 * 16.,
+            h / 2. - 26. + i as f64 * 16.,
             w - 72.,
             16.,
             false,
@@ -410,6 +416,6 @@ pub(crate) unsafe fn shelf_alert_view(dc: Handle, s: &State) {
         );
     }
     let (x, y, bw, bh) = shelf_alert_button(s);
-    pill_opt(s, x, y, bw, bh, BLUE, 1., 0.);
+    accent_pill_opt(s, x, y, bw, bh, BLUE, 1., 0.);
     text_opt(dc, s, 2, "Yes", WHITE, x, y, bw, bh, true, 1., 0.);
 }

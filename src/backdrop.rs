@@ -520,9 +520,53 @@ pub(crate) struct BackdropFrame {
     pub(crate) w: usize,
     pub(crate) h: usize,
     pub(crate) glass: Vec<u32>,
-    /// Pre-softened, rim-tone-mapped full-res capture for Liquid Glass optical edge refraction.
+    /// Half-size (`w / 2` × `h / 2`), clearer image that the Liquid Glass bevel refracts.
     /// `None` for Frost/Aura/Slate so other themes pay zero extra memory or CPU cost.
     pub(crate) rim_raw: Option<Vec<u32>>,
+}
+impl BackdropFrame {
+    /// Replaces the first rows with newer ones. Returns whether anything changed.
+    pub(crate) fn update_top(&mut self, glass: &[u32], rim: &[u32]) -> bool {
+        let mut changed = false;
+        for (old, new) in [(Some(&mut self.glass), glass), (self.rim_raw.as_mut(), rim)] {
+            if let Some(old) = old.and_then(|v| v.get_mut(..new.len())) {
+                if old != new {
+                    old.copy_from_slice(new);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+/// The part of a capture that shows on screen now: columns `x0..x1` of rows `0..y1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct BackdropView {
+    pub(crate) x0: usize,
+    pub(crate) x1: usize,
+    pub(crate) y1: usize,
+}
+impl BackdropView {
+    /// Behind a `win_w`×`win_h` window centered on a `w`×`h` capture, and `reach` px around it.
+    pub(crate) fn behind(win_w: usize, win_h: usize, reach: usize, w: usize, h: usize) -> Self {
+        let half = win_w / 2 + 1 + reach;
+        Self {
+            x0: (w / 2).saturating_sub(half),
+            x1: (w / 2 + half).min(w),
+            y1: (win_h + reach).min(h),
+        }
+    }
+    pub(crate) fn contains(self, other: Self) -> bool {
+        self.x0 <= other.x0 && self.x1 >= other.x1 && self.y1 >= other.y1
+    }
+    /// Whether two captures of width `w` differ inside this part.
+    pub(crate) fn differs(self, a: &[u32], b: &[u32], w: usize) -> bool {
+        a.chunks_exact(w)
+            .zip(b.chunks_exact(w))
+            .take(self.y1)
+            .any(|(a, b)| a[self.x0..self.x1] != b[self.x0..self.x1])
+    }
 }
 
 pub(crate) type FrostKey = (usize, usize, u32, (u32, u32, u32), u32, bool, u32);
@@ -554,6 +598,7 @@ pub(crate) struct BackdropJob {
     pub(crate) alpha: u32,
     pub(crate) opacity: u32,
     pub(crate) liquid_glass: bool,
+    pub(crate) seen: BackdropView,
     pub(crate) capture_screen: bool,
     pub(crate) force_output: bool,
     pub(crate) wake_on_ready: bool,
@@ -578,13 +623,15 @@ impl BackdropWorker {
                 let mut last_y0: i32 = i32::MIN;
                 let mut last_frost_key: Option<FrostKey> = None;
                 let mut scratch_glass: Vec<u32> = Vec::new();
-                let mut scratch_rim_tmp: Vec<u32> = Vec::new();
+                let mut scratch = GlassScratch::default();
                 let mut scratch_rim_raw: Vec<u32> = Vec::new();
                 let mut scratch_small: Vec<[f32; 3]> = Vec::new();
                 let mut scratch_line: Vec<[f32; 3]> = Vec::new();
                 let mut scratch_x_lut: Vec<(usize, usize, f32)> = Vec::new();
                 let mut logged_no_frame = false;
                 let mut consecutive_misses: u8 = 0;
+                // The part of the published frame that is current, when the rest is not.
+                let mut current: Option<BackdropView> = None;
                 while let Ok(mut job) = rx.recv() {
                     let mut need_capture = job.capture_screen;
                     let mut force_output = job.force_output;
@@ -597,7 +644,7 @@ impl BackdropWorker {
                     }
                     let dims = (job.w, job.h);
                     let origin_changed = backdrop_capture_origin_changed(last_y0, job.y0);
-                    let mut shot_changed = false;
+                    let mut shot_changed = current.is_some_and(|view| !view.contains(job.seen));
                     if need_capture
                         || origin_changed
                         || last_dims != dims
@@ -615,11 +662,18 @@ impl BackdropWorker {
                         {
                             consecutive_misses = 0;
                             if origin_changed || last_dims != dims || last_shot.as_slice() != shot {
+                                if origin_changed
+                                    || last_dims != dims
+                                    || job.seen.differs(&last_shot, shot, job.w)
+                                {
+                                    shot_changed = true;
+                                } else {
+                                    current = Some(job.seen);
+                                }
                                 last_shot.clear();
                                 last_shot.extend_from_slice(shot);
                                 last_dims = dims;
                                 last_y0 = job.y0;
-                                shot_changed = true;
                             }
                         } else {
                             consecutive_misses = consecutive_misses.saturating_add(1);
@@ -657,25 +711,29 @@ impl BackdropWorker {
                         && last_shot.len() == job.w * job.h
                         && (force_output || shot_changed || last_frost_key != Some(frost_key))
                     {
+                        // A closed pill needs only the top of the picture. The rest follows as soon
+                        // as the window starts to grow.
+                        let top_only = job.liquid_glass
+                            && !force_output
+                            && out.lock().is_ok_and(|b| {
+                                b.as_ref()
+                                    .is_some_and(|f| (f.w, f.h) == dims && f.rim_raw.is_some())
+                            });
+                        let rows = if top_only {
+                            (job.seen.y1 + job.h / 8).next_multiple_of(4).min(job.h)
+                        } else {
+                            job.h
+                        };
                         if job.liquid_glass {
-                            frost_liquid_glass_into(
-                                &last_shot,
+                            liquid_glass_into(
+                                &last_shot[..job.w * rows],
                                 job.w,
-                                job.h,
+                                rows,
                                 job.blur,
                                 job.opacity,
                                 &mut scratch_glass,
-                                &mut scratch_small,
-                                &mut scratch_line,
-                                &mut scratch_x_lut,
-                            );
-                            liquid_glass::prepare_rim_backdrop_into(
-                                &last_shot,
-                                job.w,
-                                job.h,
-                                job.opacity,
-                                &mut scratch_rim_tmp,
                                 &mut scratch_rim_raw,
+                                &mut scratch,
                             );
                         } else {
                             frost_into(
@@ -692,9 +750,18 @@ impl BackdropWorker {
                             );
                         }
                         last_frost_key = Some(frost_key);
+                        current = (rows < job.h).then_some(BackdropView {
+                            x0: 0,
+                            x1: job.w,
+                            y1: job.seen.y1,
+                        });
                         let mut changed = false;
                         if let Ok(mut b) = out.lock() {
                             match b.as_mut() {
+                                Some(prev) if rows < job.h => {
+                                    changed = prev.update_top(&scratch_glass, &scratch_rim_raw);
+                                }
+                                None if rows < job.h => {}
                                 Some(prev) => {
                                     let rim_changed = if job.liquid_glass {
                                         prev.rim_raw.as_deref() != Some(scratch_rim_raw.as_slice())
@@ -752,93 +819,124 @@ impl BackdropWorker {
         Self { tx }
     }
 }
-/// Liquid Glass crystal interior body from a screen capture `src` (w×h): blurs at half resolution
-/// (much clearer than Frost/Slate's quarter-res cloud blur so shapes & colors remain alive through
-/// the glass) and applies unified vibrancy + luminance-adaptive dark glass scrim. Reuses
-/// caller-owned scratch buffers with zero steady-state heap allocations.
+/// Reused buffers for `liquid_glass_into`, so live captures allocate nothing.
+#[derive(Default)]
+pub(crate) struct GlassScratch {
+    half: Vec<u32>,
+    small: Vec<[f32; 3]>,
+    toned: Vec<u32>,
+    line: Vec<[f32; 3]>,
+    row: Vec<u32>,
+    columns: Vec<(u32, u32, u32)>,
+}
+/// Halves an image with a 2×2 average.
+fn halve(src: &[u32], w: usize, out: &mut Vec<u32>) {
+    const LANES: u32 = 0x00ff_00ff;
+    let (hw, hh) = (w / 2, src.len() / w / 2);
+    out.resize(hw * hh, 0);
+    for (y, out) in out.chunks_exact_mut(hw).enumerate() {
+        let (a, b) = src[y * 2 * w..][..2 * w].split_at(w);
+        for ((px, a), b) in out.iter_mut().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+            let sum = |s: u32| {
+                (a[0] >> s & LANES)
+                    + (a[1] >> s & LANES)
+                    + (b[0] >> s & LANES)
+                    + (b[1] >> s & LANES)
+            };
+            let half = 0x0002_0002;
+            *px = ((sum(0) + half) >> 2 & LANES) | ((sum(8) + half) >> 2 & LANES) << 8;
+        }
+    }
+}
+/// How far a pixel of the capture spreads in `liquid_glass_into`, in px.
+pub(crate) fn liquid_glass_reach(blur: u32) -> usize {
+    blur as usize * 13 / 10 + 12
+}
+/// Prepares one capture `src` (w×h) for Liquid Glass: `body` is the diffuse middle of the pane at
+/// full size, blurred by a bit less than `blur / 2` px, and `rim` the clearer half-size image that
+/// the bevel refracts. Both are tone-mapped here, off the UI thread.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn frost_liquid_glass_into(
+pub(crate) fn liquid_glass_into(
     src: &[u32],
     w: usize,
     h: usize,
     blur: u32,
     opacity: u32,
-    out: &mut Vec<u32>,
-    small: &mut Vec<[f32; 3]>,
-    line: &mut Vec<[f32; 3]>,
-    x_lut: &mut Vec<(usize, usize, f32)>,
+    body: &mut Vec<u32>,
+    rim: &mut Vec<u32>,
+    scratch: &mut GlassScratch,
 ) {
-    let n = w * h;
-    if opacity >= 100 {
-        out.clear();
-        out.resize(n, 0xff10_1217);
+    let GlassScratch {
+        half,
+        small,
+        toned,
+        line,
+        row,
+        columns,
+    } = scratch;
+    let (hw, hh) = (w / 2, h / 2);
+    if hw < 4 || hh < 4 || src.len() < w * h {
+        body.clear();
+        body.resize(w * h, 0xff10_1217);
+        rim.clear();
+        rim.resize(hw * hh, 0xff10_1217);
         return;
     }
-    let radius = liquid_glass::liquid_glass_half_blur_radius(blur);
-    if radius == 0 || w < 4 || h < 4 {
-        out.clear();
-        out.reserve(src.len());
-        out.extend(src.iter().map(|&p| {
-            let [r, g, b] = liquid_glass::tone_map_body(
-                [
-                    ((p >> 16) & 255) as f32,
-                    ((p >> 8) & 255) as f32,
-                    (p & 255) as f32,
-                ],
-                opacity,
-            );
-            0xff00_0000
-                | (((r + 0.5) as u32).min(255) << 16)
-                | (((g + 0.5) as u32).min(255) << 8)
-                | ((b + 0.5) as u32).min(255)
-        }));
-        return;
-    }
-    let (sw, sh) = (w / 2, h / 2);
-    small.resize(sw * sh, [0f32; 3]);
-    for y in 0..sh {
-        let row0 = &src[y * 2 * w..y * 2 * w + w];
-        let row1 = &src[(y * 2 + 1) * w..(y * 2 + 1) * w + w];
-        let dst = &mut small[y * sw..y * sw + sw];
-        for x in 0..sw {
-            let sx = x * 2;
-            let (a, b, c, d) = (row0[sx], row0[sx + 1], row1[sx], row1[sx + 1]);
-            let r = ((a >> 16) & 255) + ((b >> 16) & 255) + ((c >> 16) & 255) + ((d >> 16) & 255);
-            let g = ((a >> 8) & 255) + ((b >> 8) & 255) + ((c >> 8) & 255) + ((d >> 8) & 255);
-            let bl = (a & 255) + (b & 255) + (c & 255) + (d & 255);
-            dst[x] = [r as f32 * 0.25, g as f32 * 0.25, bl as f32 * 0.25];
-        }
-    }
-    let passes = if blur <= 5 { 1 } else { 2 };
-    line.resize(sw.max(sh), [0f32; 3]);
-    for _ in 0..passes {
-        box_blur(small, sw, sh, radius, line);
-    }
-    for px in small.iter_mut() {
-        *px = liquid_glass::tone_map_body(*px, opacity);
-    }
-    let axis = |v: usize, n: usize| {
-        let f = ((v as f32 + 0.5) * 0.5 - 0.5).clamp(0., (n - 1) as f32);
-        let i = f as usize;
-        (i, (i + 1).min(n - 1), f - i as f32)
+    let rgb = |p: u32| [p >> 16 & 255, p >> 8 & 255, p & 255].map(|v| v as f32);
+    let tint = liquid_glass::tint_amount(opacity);
+    halve(&src[..w * h], w, half);
+    rim.clear();
+    rim.extend(
+        half.iter()
+            .map(|&p| liquid_glass::pack(liquid_glass::tone_map(rgb(p), tint, 1.0))),
+    );
+
+    // Wide blurs run on a quarter-size copy, which looks the same at a quarter of the cost.
+    let sigma = blur as f32 * 0.42;
+    let (sw, sh, factor) = if sigma < 5.0 {
+        (hw, hh, 2)
+    } else {
+        halve(half, hw, toned);
+        std::mem::swap(half, toned);
+        (hw / 2, hh / 2, 4)
     };
-    x_lut.clear();
-    x_lut.extend((0..w).map(|x| axis(x, sw)));
-    out.resize(n, 0);
-    for y in 0..h {
+    small.clear();
+    small.extend(half[..sw * sh].iter().map(|&p| rgb(p)));
+    // Three box passes come close to a gaussian; one of radius `r` has a variance of `r(r + 1) / 3`.
+    line.resize(sw.max(sh), [0f32; 3]);
+    let mut variance = (sigma / factor as f32).powi(2);
+    for passes in [3., 2., 1.] {
+        let r = (((1. + 12. * variance.max(0.) / passes).sqrt() - 1.) * 0.5).round();
+        if r > 0. {
+            box_blur(small, sw, sh, r as usize, line);
+        }
+        variance -= r * (r + 1.) / 3.;
+    }
+    toned.clear();
+    toned.extend(
+        small
+            .iter()
+            .map(|&c| liquid_glass::pack(liquid_glass::tone_map(c, tint, 0.0))),
+    );
+
+    let axis = |v: usize, n: usize| {
+        let at = ((2 * v + 1) * 128 / factor).saturating_sub(128);
+        let i = (at >> 8).min(n - 1);
+        (i as u32, (i + 1).min(n - 1) as u32, (at & 255) as u32)
+    };
+    columns.clear();
+    columns.extend((0..w).map(|x| axis(x, sw)));
+    row.resize(sw, 0);
+    body.resize(w * h, 0);
+    for (y, out) in body.chunks_exact_mut(w).enumerate() {
         let (y0, y1, ty) = axis(y, sh);
-        let row0 = &small[y0 * sw..y0 * sw + sw];
-        let row1 = &small[y1 * sw..y1 * sw + sw];
-        let dst_row = &mut out[y * w..y * w + w];
-        for (dst, &(x0, x1, tx)) in dst_row.iter_mut().zip(x_lut.iter()) {
-            let (a, b, c, d) = (row0[x0], row0[x1], row1[x0], row1[x1]);
-            let r_top = a[0] + (b[0] - a[0]) * tx;
-            let g_top = a[1] + (b[1] - a[1]) * tx;
-            let b_top = a[2] + (b[2] - a[2]) * tx;
-            let r = ((r_top + (c[0] + (d[0] - c[0]) * tx - r_top) * ty).max(0.) as u32).min(255);
-            let g = ((g_top + (c[1] + (d[1] - c[1]) * tx - g_top) * ty).max(0.) as u32).min(255);
-            let bl = ((b_top + (c[2] + (d[2] - c[2]) * tx - b_top) * ty).max(0.) as u32).min(255);
-            *dst = 0xff00_0000 | (r << 16) | (g << 8) | bl;
+        let top = &toned[y0 as usize * sw..][..sw];
+        let bottom = &toned[y1 as usize * sw..][..sw];
+        for ((l, &a), &b) in row.iter_mut().zip(top).zip(bottom) {
+            *l = liquid_glass::mix(a, b, ty);
+        }
+        for (px, &(x0, x1, tx)) in out.iter_mut().zip(columns.iter()) {
+            *px = liquid_glass::mix(row[x0 as usize], row[x1 as usize], tx);
         }
     }
 }

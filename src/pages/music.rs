@@ -453,7 +453,9 @@ pub(crate) unsafe fn lyrics_view(dc: Handle, s: &State, dx: f64, o: f64, top: f6
             rgb(58, 58, 62),
             s.music_anim.follow_hover.clamp(0., 1.),
         );
-        pill_alpha_opt(s, fx, fy, fw, fh, bg, o * s.lyric_follow_t * 0.92, dx);
+        // Solid on every style: it floats over the lyrics.
+        let r = fh / 2.;
+        solid_opt(s, fx, fy, fw, fh, r, bg, o * s.lyric_follow_t * 0.92, dx);
         text_opt(
             dc,
             s,

@@ -149,6 +149,7 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
     let top_y_px = s.px(s.top_y_now());
     let island_active = s.is_island() || island_blend > 0.001;
     let island_shape = island::use_island_silhouette(island_active, top_y_px);
+    let light = glass_light(s);
     let apply_glass_rim = |backdrop: Option<liquid_glass::GlassBackdrop<'_>>| {
         if bg_style != settings::BG_STYLE_LIQUID_GLASS || k == 0 {
             return;
@@ -170,18 +171,21 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
                 bot_r: bottom.min(max_radius),
             };
             liquid_glass::apply_glass(
-                pixels, s.stride, w, h, s.scale, bg_reveal, main_shape, backdrop,
+                pixels, s.stride, w, h, s.scale, bg_reveal, main_shape, light, backdrop,
             );
-            for bubble in [geom.left, geom.right].into_iter().flatten() {
+            for (bubble, from, to) in [(geom.left, 0., x0), (geom.right, x1, w as f64)] {
+                let Some(bubble) = bubble else { continue };
                 let br = bubble.r * s.scale;
                 if br > 1.5 {
                     let b_shape = liquid_glass::RimShape::Circle {
                         cx: bubble.cx * s.scale,
                         cy: bubble.cy * s.scale,
                         r: br,
+                        x0: from,
+                        x1: to,
                     };
                     liquid_glass::apply_glass(
-                        pixels, s.stride, w, h, s.scale, bg_reveal, b_shape, backdrop,
+                        pixels, s.stride, w, h, s.scale, bg_reveal, b_shape, light, backdrop,
                     );
                 }
             }
@@ -192,7 +196,9 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
                 shoulder,
                 bot_r: radius,
             };
-            liquid_glass::apply_glass(pixels, s.stride, w, h, s.scale, bg_reveal, shape, backdrop);
+            liquid_glass::apply_glass(
+                pixels, s.stride, w, h, s.scale, bg_reveal, shape, light, backdrop,
+            );
         }
     };
     let copy_bg_rows = |bw: usize, bh: usize, src: &[u32]| {
@@ -225,9 +231,10 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
                             .rim_raw
                             .as_deref()
                             .map(|raw| liquid_glass::GlassBackdrop {
-                                width: frame.w,
-                                height: frame.h,
+                                width: frame.w / 2,
+                                height: frame.h / 2,
                                 raw,
+                                ox: backdrop_src_ox(screen_w, win_x, frame.w, width),
                             });
                     apply_glass_rim(glass_bg);
                     copied_bg = true;
@@ -470,7 +477,7 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
                 TAB_POMO => pomo_page(dc, s, dx, o),
                 TAB_SHELF => shelf_page(dc, s, dx, o),
                 TAB_QUICK => quick_page(dc, s, dx, o),
-                TAB_NOTIF => notif_page(dc, s, dx, o, width, height),
+                TAB_NOTIF => notif_page(dc, s, dx, o),
                 _ => {}
             }
         }
@@ -727,7 +734,7 @@ pub(crate) unsafe fn notice_view(dc: Handle, s: &State, main_x: f64, main_w: f64
     };
     let r = s.renderer.as_ref().unwrap();
     if !r.icon(icon_x, icon_y, NOTICE_ICON, radius, o) {
-        if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
+        if is_glass(s) {
             r.round_alpha(
                 icon_x,
                 icon_y,

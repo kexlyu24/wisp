@@ -2,6 +2,92 @@
 
 use crate::*;
 
+pub(crate) fn is_glass(s: &State) -> bool {
+    s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS
+}
+/// The light on the glass. It leans while the notch is moving and settles with it, so highlights
+/// travel along the edges as the panel opens, resizes or pops a notification.
+pub(crate) fn glass_light(s: &State) -> liquid_glass::Light {
+    let turn = 0.11 * s.velocity + 0.05 * s.notice_v + 0.05 * s.island_v + 0.0005 * s.panel_vel;
+    liquid_glass::Light::new(turn.clamp(-1.3, 1.3))
+}
+/// Greys are picked for a black panel and turn into muddy slabs and unreadable labels on Liquid
+/// Glass. There they become white at a matching strength, like Apple's vibrant labels and fills, so
+/// they stand out on any backdrop. Black (shadows) and real colours stay as they are.
+fn vibrant(s: &State, color: u32, opacity: f64) -> (u32, f64) {
+    if !is_glass(s) {
+        return (color, opacity);
+    }
+    let (color, alpha) = vibrant_grey(color);
+    (color, opacity * alpha)
+}
+pub(crate) fn vibrant_grey(color: u32) -> (u32, f64) {
+    let c = [color & 255, (color >> 8) & 255, (color >> 16) & 255].map(|v| v as f64);
+    let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    let ease = |a: f64, b: f64, x: f64| {
+        let k = ((x - a) / (b - a)).clamp(0., 1.);
+        k * k * (3. - 2. * k)
+    };
+    // Partly grey colours (a label fading to blue) are converted partly, so blends never jump.
+    let grey = (1. - ease(10., 40., hi - lo)) * ease(2., 8., hi);
+    const STRENGTH: [(f64, f64); 8] = [
+        (8., 0.04),
+        (28., 0.08),
+        (40., 0.12),
+        (52., 0.17),
+        (72., 0.26),
+        (99., 0.52),
+        (152., 0.74),
+        (245., 1.),
+    ];
+    let l = ((c[0] + c[1] + c[2]) / 3.).clamp(8., 245.);
+    let k = STRENGTH.windows(2).find(|w| l <= w[1].0).map_or(1., |w| {
+        w[0].1 + (w[1].1 - w[0].1) * (l - w[0].0) / (w[1].0 - w[0].0)
+    });
+    (blend_color(color, WHITE, grey), 1. + (k - 1.) * grey)
+}
+/// iOS-style shapes on glass: fields and buttons are capsules, larger cards rounder.
+pub(crate) fn glass_radius(s: &State, h: f64, radius: f64) -> f64 {
+    if !is_glass(s) {
+        radius
+    } else if h <= 36. {
+        h / 2.
+    } else {
+        radius * 1.5
+    }
+}
+/// A control resting on the glass panel, lit from the same side as its edges.
+#[allow(clippy::too_many_arguments)]
+unsafe fn control_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    tint: u32,
+    alpha: f64,
+    rim: f64,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if opacity <= 0.001 || w <= 0. || h <= 0. {
+        return;
+    }
+    let (dx, dy) = s.offset();
+    s.renderer.as_ref().unwrap().control(
+        glass_light(s),
+        x + dx + extra_dx,
+        y + dy,
+        w,
+        h,
+        radius,
+        tint,
+        alpha * opacity,
+        rim * opacity,
+    );
+}
+
 pub(crate) unsafe fn text_opt(
     dc: Handle,
     s: &State,
@@ -48,6 +134,7 @@ pub(crate) unsafe fn text_align_opt(
     if opacity <= 0.001 {
         return;
     }
+    let (color, opacity) = vibrant(s, color, opacity);
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
     SelectObject(dc, s.fonts[font]);
@@ -66,6 +153,30 @@ pub(crate) unsafe fn text_align_opt(
     cached_text(dc, s, &buffer, rect, 0x8824 | align, opacity);
 }
 pub(crate) unsafe fn round_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    let (color, opacity) = vibrant_fill(s, color, opacity);
+    solid_opt(s, x, y, w, h, r, color, opacity, extra_dx);
+}
+/// Light greys are drawn on something else (a file icon's page), so only darker fills are converted.
+fn vibrant_fill(s: &State, color: u32, opacity: f64) -> (u32, f64) {
+    if color & 255 < 180 {
+        vibrant(s, color, opacity)
+    } else {
+        (color, opacity)
+    }
+}
+/// `round_opt` that keeps its colour on glass, for surfaces that must cover what is below them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn solid_opt(
     s: &State,
     x: f64,
     y: f64,
@@ -133,6 +244,7 @@ pub(crate) unsafe fn round_alpha_opt(
     if opacity <= 0.001 || w <= 0. || h <= 0. {
         return;
     }
+    let (color, opacity) = vibrant_fill(s, color, opacity);
     let (dx, dy) = s.offset();
     s.renderer
         .as_ref()
@@ -178,8 +290,7 @@ pub(crate) unsafe fn pill_alpha_opt(
 ) {
     round_alpha_opt(s, x, y, w, h, w.min(h) / 2., color, opacity, extra_dx);
 }
-/// Translucent frosted capsule in Liquid Glass mode (with optional subtle specular hairline for
-/// segmented pills), falling back to standard solid `pill_opt` on all other appearance styles.
+/// A capsule: translucent with a lit edge of strength `rim` on glass, `color` on other styles.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn glass_pill_opt(
     s: &State,
@@ -187,35 +298,40 @@ pub(crate) unsafe fn glass_pill_opt(
     y: f64,
     w: f64,
     h: f64,
-    fallback_color: u32,
+    color: u32,
     glass_alpha: f64,
-    rim_alpha: f64,
+    rim: f64,
     opacity: f64,
     extra_dx: f64,
 ) {
-    if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
-        pill_alpha_opt(s, x, y, w, h, WHITE, glass_alpha * opacity, extra_dx);
-        if rim_alpha > 0.001 && w > 2. && h > 2. {
-            let r = (w.min(h) / 2. - 0.5).max(0.);
-            stroke_round_alpha_opt(
-                s,
-                x + 0.5,
-                y + 0.5,
-                w - 1.,
-                h - 1.,
-                r,
-                1.,
-                WHITE,
-                rim_alpha * opacity,
-                extra_dx,
-            );
-        }
+    if is_glass(s) {
+        let r = w.min(h) / 2.;
+        control_opt(s, x, y, w, h, r, WHITE, glass_alpha, rim, opacity, extra_dx);
     } else {
-        pill_opt(s, x, y, w, h, fallback_color, opacity, extra_dx);
+        pill_opt(s, x, y, w, h, color, opacity, extra_dx);
     }
 }
-/// Borderless translucent surface in Liquid Glass mode so inputs, tracks, and cards blend
-/// naturally into the glass backdrop; falls back to standard `round_opt` on all other styles.
+/// A coloured button: tinted glass with a white label's contrast on glass, `color` on other styles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn accent_pill_opt(
+    s: &State,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: u32,
+    opacity: f64,
+    extra_dx: f64,
+) {
+    if is_glass(s) {
+        let (tint, alpha) = vibrant_grey(color);
+        let r = w.min(h) / 2.;
+        control_opt(s, x, y, w, h, r, tint, 0.86 * alpha, 0.5, opacity, extra_dx);
+    } else {
+        pill_opt(s, x, y, w, h, color, opacity, extra_dx);
+    }
+}
+/// A field, track or card: translucent with a faint lit edge on glass, `color` on other styles.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn glass_surface_opt(
     s: &State,
@@ -224,25 +340,28 @@ pub(crate) unsafe fn glass_surface_opt(
     w: f64,
     h: f64,
     radius: f64,
-    fallback_color: u32,
+    color: u32,
     glass_alpha: f64,
     opacity: f64,
     extra_dx: f64,
 ) {
-    if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
-        round_alpha_opt(
+    if is_glass(s) {
+        let r = glass_radius(s, h, radius);
+        control_opt(
             s,
             x,
             y,
             w,
             h,
-            radius,
+            r,
             WHITE,
-            glass_alpha * opacity,
+            glass_alpha,
+            0.22,
+            opacity,
             extra_dx,
         );
     } else {
-        round_opt(s, x, y, w, h, radius, fallback_color, opacity, extra_dx);
+        round_opt(s, x, y, w, h, radius, color, opacity, extra_dx);
     }
 }
 pub(crate) unsafe fn ring_alpha_opt(
@@ -260,6 +379,7 @@ pub(crate) unsafe fn ring_alpha_opt(
     if opacity <= 0.001 {
         return;
     }
+    let (color, opacity) = vibrant_fill(s, color, opacity);
     let (dx, dy) = s.offset();
     s.renderer.as_ref().unwrap().ring_alpha(
         cx + dx + extra_dx,
@@ -301,6 +421,7 @@ pub(crate) unsafe fn icon_opt(
     if opacity <= 0.001 {
         return;
     }
+    let (color, opacity) = vibrant(s, color, opacity);
     let (dx, dy) = s.offset();
     let (x, y) = (x + dx + extra_dx, y + dy);
     cached_icon(s, index, x, y, color, opacity);
@@ -655,9 +776,26 @@ pub(crate) unsafe fn draw_close_button_t(
     if opacity <= 0.001 {
         return;
     }
-    let bg = blend_color(rgb(66, 66, 70), rgb(112, 112, 118), hover_t);
     let x_color = rgb(238, 238, 242);
-    pill_alpha_opt(s, cx - 8., cy - 8., 16., 16., bg, opacity, extra_dx);
+    if is_glass(s) {
+        let (fill, rim) = (0.16 + 0.16 * hover_t, 0.5);
+        control_opt(
+            s,
+            cx - 8.,
+            cy - 8.,
+            16.,
+            16.,
+            8.,
+            WHITE,
+            fill,
+            rim,
+            opacity,
+            extra_dx,
+        );
+    } else {
+        let bg = blend_color(rgb(66, 66, 70), rgb(112, 112, 118), hover_t);
+        pill_alpha_opt(s, cx - 8., cy - 8., 16., 16., bg, opacity, extra_dx);
+    }
     polygon_alpha_opt(
         s,
         [
@@ -709,6 +847,7 @@ pub(crate) unsafe fn ring_opt(
     if opacity <= 0.001 {
         return;
     }
+    let (color, opacity) = vibrant_fill(s, color, opacity);
     let (dx, dy) = s.offset();
     let r_ref = s.renderer.as_ref().unwrap();
     if opacity >= 0.999 {
@@ -750,6 +889,7 @@ pub(crate) unsafe fn collapsed_text(
     if opacity <= 0.001 {
         return;
     }
+    let (color, opacity) = vibrant(s, color, opacity);
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
     let left = s.px(x);
@@ -946,6 +1086,7 @@ pub(crate) unsafe fn line_text(
     if opacity <= 0.001 || w <= 0. {
         return;
     }
+    let (color, opacity) = vibrant(s, color, opacity);
     SelectObject(dc, s.fonts[font]);
     SetTextColor(dc, color);
     let left = s.px(x);

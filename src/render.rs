@@ -538,6 +538,43 @@ impl Renderer {
         GdipSetSolidFillColor(self.brush, argb_alpha(color, alpha));
         GdipFillPath(self.graphics, self.brush, self.path);
     }
+    /// Draws a Liquid Glass control (logical pixels, COLORREF `tint`) within the current clip.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn control(
+        &self,
+        light: crate::liquid_glass::Light,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        radius: f64,
+        tint: u32,
+        alpha: f64,
+        rim: f64,
+    ) {
+        let clip = self
+            .clip
+            .get()
+            .unwrap_or((0, 0, self.target_w, self.target_h));
+        let pixels = std::slice::from_raw_parts_mut(self.target, self.target_w * self.target_h);
+        crate::liquid_glass::draw_control(
+            pixels,
+            self.target_w,
+            clip,
+            self.scale as f64,
+            light,
+            &crate::liquid_glass::Control {
+                x: x as f32 * self.scale,
+                y: y as f32 * self.scale,
+                w: w as f32 * self.scale,
+                h: h as f32 * self.scale,
+                radius: radius as f32 * self.scale,
+                tint: argb(tint),
+                alpha: alpha as f32,
+                rim: rim as f32,
+            },
+        );
+    }
     pub unsafe fn set_artwork(&mut self, pixels: Option<&[u32]>) {
         self.clear_art();
         self.art_cache.borrow_mut().clear();
