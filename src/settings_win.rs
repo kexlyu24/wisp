@@ -9,29 +9,16 @@ use std::{
 };
 
 use crate::{
-    blend_color, cached_text_into, render, rgb, settings, tray, update_note_lines, updater, wide,
-    BeginPaint, BitmapInfo, Blend, CreateCompatibleDC, CreateDIBSection, CreateWindowExW,
-    DefWindowProcW, DeleteDC, DeleteObject, DestroyWindow, EndPaint, GetKeyState, GetModuleHandleW,
-    GetWindowLongPtrW, GetWindowRect, Handle, Hwnd, InvalidateRect, LoadCursorW, MouseTracking,
-    Paint, Point, PostMessageW, Rect, RegisterClassExW, ReleaseCapture, SelectObject, SendMessageW,
-    SetBkMode, SetCapture, SetForegroundWindow, SetTextColor, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, Size, State, SystemParametersInfoW, TrackMouseEvent, UpdateLayeredWindow,
-    WindowClass, BLUE, GREEN, SECONDARY, SETTING_ROWS, TERTIARY, WHITE, WM_SETTINGS_IMPORT_BG,
+    blend_color, cached_text_into, monitor, render, rgb, settings, tray, update_note_lines,
+    updater, wide, BeginPaint, BitmapInfo, Blend, CreateCompatibleDC, CreateDIBSection,
+    CreateWindowExW, DefWindowProcW, DeleteDC, DeleteObject, DestroyWindow, EndPaint, GetKeyState,
+    GetModuleHandleW, GetWindowLongPtrW, GetWindowRect, Handle, Hwnd, InvalidateRect, LoadCursorW,
+    MouseTracking, Paint, Point, PostMessageW, Rect, RegisterClassExW, ReleaseCapture,
+    SelectObject, SendMessageW, SetBkMode, SetCapture, SetForegroundWindow, SetTextColor,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, Size, State, SystemParametersInfoW,
+    TrackMouseEvent, UpdateLayeredWindow, WindowClass, BLUE, GREEN, SECONDARY, SETTING_ROWS,
+    TERTIARY, WHITE, WM_SETTINGS_IMPORT_BG,
 };
-
-#[repr(C)]
-struct MonitorInfo {
-    size: u32,
-    monitor: Rect,
-    work: Rect,
-    flags: u32,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn MonitorFromPoint(pt: Point, flags: u32) -> Handle;
-    fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
-}
 
 const WIN_BG: u32 = 0x161414; // rgb(20, 20, 22) (#141416)
 const SIDEBAR_BG: u32 = 0x100e0e; // rgb(14, 14, 16) (#0e0e10)
@@ -144,8 +131,8 @@ pub struct SettingsWindow {
     framing_hover_v: [f64; 3],
     opacity_hover: [f64; 4],
     opacity_hover_v: [f64; 4],
-    btn_hover: [f64; 6],
-    btn_hover_v: [f64; 6],
+    btn_hover: [f64; 7],
+    btn_hover_v: [f64; 7],
     blur_th_t: f64,
     blur_th_v: f64,
     recording_hotkey: bool,
@@ -207,8 +194,8 @@ impl SettingsWindow {
             framing_hover_v: [0.; 3],
             opacity_hover: [0.; 4],
             opacity_hover_v: [0.; 4],
-            btn_hover: [0.; 6],
-            btn_hover_v: [0.; 6],
+            btn_hover: [0.; 7],
+            btn_hover_v: [0.; 7],
             blur_th_t: 0.,
             blur_th_v: 0.,
             recording_hotkey: false,
@@ -293,8 +280,8 @@ impl SettingsWindow {
         self.framing_hover_v = [0.; 3];
         self.opacity_hover = [0.; 4];
         self.opacity_hover_v = [0.; 4];
-        self.btn_hover = [0.; 6];
-        self.btn_hover_v = [0.; 6];
+        self.btn_hover = [0.; 7];
+        self.btn_hover_v = [0.; 7];
         self.blur_th_t = 0.;
         self.blur_th_v = 0.;
     }
@@ -600,6 +587,7 @@ impl SettingsWindow {
                 (HIT_UPD_CANCEL, self.section == SettingsSection::Updates),
                 (HIT_HOTKEY_MINIMAL, on_general),
                 (HIT_HOTKEY_CLEAR, on_general),
+                (HIT_DISPLAY, on_general),
             ];
             for (i, &(hit, ok)) in btn_hits.iter().enumerate() {
                 moving |= crate::spring_to(
@@ -646,22 +634,13 @@ impl SettingsWindow {
 
     unsafe fn work_area_for(pt: Option<(i32, i32)>) -> (i32, i32, i32, i32) {
         if let Some((x, y)) = pt {
-            let mon = MonitorFromPoint(Point { x, y }, 2);
-            if !mon.is_null() {
-                let mut info = MonitorInfo {
-                    size: size_of::<MonitorInfo>() as u32,
-                    monitor: Rect::default(),
-                    work: Rect::default(),
-                    flags: 0,
-                };
-                if GetMonitorInfoW(mon, &mut info) != 0 {
-                    return (
-                        info.work.left,
-                        info.work.top,
-                        info.work.right,
-                        info.work.bottom,
-                    );
-                }
+            if let Some(info) = monitor::info(monitor::MonitorFromPoint(Point { x, y }, 2)) {
+                return (
+                    info.work.left,
+                    info.work.top,
+                    info.work.right,
+                    info.work.bottom,
+                );
             }
         }
         let mut work = Rect::default();
@@ -700,7 +679,11 @@ impl SettingsWindow {
         let scale = state.scale;
         let w_px = (SET_WIN_W * scale).round() as i32;
         let h_px = (SET_WIN_H * scale).round() as i32;
-        let work = Self::work_area_for(None);
+        let screen = state.screen;
+        let work = Self::work_area_for(Some((
+            (screen.left + screen.right) / 2,
+            (screen.top + screen.bottom) / 2,
+        )));
         let init_x = work.0 + ((work.2 - work.0) - w_px) / 2;
         let init_y = work.1 + ((work.3 - work.1) - h_px) / 2;
         let (x, y) = clamp_window_pos(init_x, init_y, w_px, h_px, work);
@@ -1021,6 +1004,16 @@ impl SettingsWindow {
                 state.settings_win.hotkey_error = None;
                 state.try_set_minimal_hotkey(main_hwnd, None);
                 state.wake_motion();
+            }
+            HIT_DISPLAY => {
+                if state.monitors.len() > 1 {
+                    state.settings.monitor =
+                        monitor::next_choice(&state.monitors, state.settings.monitor);
+                    if !state.smoke {
+                        state.settings.save();
+                    }
+                    state.refresh_screen(main_hwnd);
+                }
             }
             h if (HIT_NAV_BASE..HIT_NAV_BASE + 4).contains(&h) => {
                 state
@@ -1517,7 +1510,7 @@ impl SettingsWindow {
                     CONTENT_X,
                     cy_off(SWITCH_CARD_Y),
                     CONTENT_W,
-                    3. * SWITCH_ROW_H,
+                    4. * SWITCH_ROW_H,
                     12.,
                     cf(CARD_BG),
                 );
@@ -1546,9 +1539,9 @@ impl SettingsWindow {
                         title,
                         WHITE,
                         CONTENT_X + 14.,
-                        ry + 9.,
+                        ry + 4.,
                         CONTENT_W - 74.,
-                        18.,
+                        17.,
                         false,
                     );
                     draw_c_text(
@@ -1556,9 +1549,9 @@ impl SettingsWindow {
                         sub,
                         SECONDARY,
                         CONTENT_X + 14.,
-                        ry + 29.,
+                        ry + 22.,
                         CONTENT_W - 74.,
-                        16.,
+                        15.,
                         false,
                     );
                     draw_c_switch(
@@ -1566,17 +1559,70 @@ impl SettingsWindow {
                         ry + (SWITCH_ROW_H - 20.) / 2.,
                         state.switch_t[idx],
                     );
-                    if k < 2 {
-                        r.round(
-                            CONTENT_X + 14.,
-                            cy_off(ry + SWITCH_ROW_H - 1.),
-                            CONTENT_W - 14.,
-                            1.,
-                            0.,
-                            cf(ROW_SEP),
-                        );
-                    }
+                    r.round(
+                        CONTENT_X + 14.,
+                        cy_off(ry + SWITCH_ROW_H - 1.),
+                        CONTENT_W - 14.,
+                        1.,
+                        0.,
+                        cf(ROW_SEP),
+                    );
                 }
+                let several = state.monitors.len() > 1;
+                let dr = display_pill_rect();
+                let text_w = dr.0 - (CONTENT_X + 14.) - 10.;
+                draw_c_text(
+                    7,
+                    "Display",
+                    WHITE,
+                    CONTENT_X + 14.,
+                    DISPLAY_ROW_Y + 4.,
+                    text_w,
+                    17.,
+                    false,
+                );
+                draw_c_text(
+                    3,
+                    if several {
+                        "Click to move the notch to another monitor"
+                    } else {
+                        "Connect another monitor to choose"
+                    },
+                    SECONDARY,
+                    CONTENT_X + 14.,
+                    DISPLAY_ROW_Y + 22.,
+                    text_w,
+                    15.,
+                    false,
+                );
+                let d_h = if several {
+                    sw.btn_hover[6].clamp(0., 1.)
+                } else {
+                    0.
+                };
+                let d_t = if sw.pressed == HIT_DISPLAY {
+                    rgb(62, 62, 68)
+                } else {
+                    rgb(54, 54, 58)
+                };
+                r.round(
+                    dr.0,
+                    cy_off(dr.1),
+                    dr.2,
+                    dr.3,
+                    8.,
+                    cf(blend_color(rgb(42, 42, 46), d_t, d_h)),
+                );
+                draw_c_text(
+                    3,
+                    &monitor::label(&state.monitors, state.settings.monitor),
+                    if several { WHITE } else { TERTIARY },
+                    dr.0,
+                    dr.1,
+                    dr.2,
+                    dr.3,
+                    true,
+                );
                 draw_c_text(
                     3,
                     "SHORTCUTS",
@@ -2762,7 +2808,8 @@ pub const QUIT_W: f64 = 144.;
 pub const QUIT_H: f64 = 30.;
 
 pub const SWITCH_CARD_Y: f64 = 120.;
-pub const SWITCH_ROW_H: f64 = 54.;
+pub const SWITCH_ROW_H: f64 = 42.;
+pub const DISPLAY_ROW_Y: f64 = SWITCH_CARD_Y + 3. * SWITCH_ROW_H;
 pub const SHORTCUT_LABEL_Y: f64 = 298.;
 pub const SHORTCUT_CARD_Y: f64 = 316.;
 pub const SHORTCUT_ROW_H: f64 = 54.;
@@ -2831,6 +2878,7 @@ pub const HIT_UPD_AUTO: i32 = 5401;
 pub const HIT_UPD_CANCEL: i32 = 5402;
 pub const HIT_HOTKEY_MINIMAL: i32 = 5500;
 pub const HIT_HOTKEY_CLEAR: i32 = 5501;
+pub const HIT_DISPLAY: i32 = 5510;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsSection {
@@ -2945,6 +2993,11 @@ pub fn image_button_rects(
     }
 }
 
+pub fn display_pill_rect() -> (f64, f64, f64, f64) {
+    let right = CONTENT_X + CONTENT_W - 14.;
+    (right - 134., DISPLAY_ROW_Y + 8., 134., 26.)
+}
+
 pub fn minimal_hotkey_rects(
     has_hotkey: bool,
     recording: bool,
@@ -3012,6 +3065,9 @@ pub fn hit_test(ctx: HitContext, x: f64, y: f64) -> i32 {
                 if in_rect(x, y, (CONTENT_X, ry, CONTENT_W, SWITCH_ROW_H)) {
                     return HIT_SWITCH_BASE + NOTCH_SWITCH_COUNT as i32 + k as i32;
                 }
+            }
+            if in_rect(x, y, display_pill_rect()) {
+                return HIT_DISPLAY;
             }
             let (pill_r, clear_opt) =
                 minimal_hotkey_rects(ctx.has_minimal_hotkey, ctx.recording_hotkey);
@@ -3733,6 +3789,12 @@ mod tests {
     #[test]
     fn general_shortcuts_card_layout_and_hit_testing() {
         assert!(SHORTCUT_CARD_Y + SHORTCUT_ROW_H + 26. <= SET_WIN_H);
+        assert!(DISPLAY_ROW_Y + SWITCH_ROW_H <= SHORTCUT_LABEL_Y);
+        let d = display_pill_rect();
+        assert_eq!(
+            hit_test(ctx(SettingsSection::General), d.0 + 5., d.1 + 5.),
+            HIT_DISPLAY
+        );
 
         let (pill, clear_opt) = minimal_hotkey_rects(true, false);
         let clear = clear_opt.expect("clear button visible when hotkey set and not recording");

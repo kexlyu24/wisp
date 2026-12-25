@@ -489,8 +489,8 @@ impl State {
         let w = self.stride;
         let h = desired_h;
         self.backdrop_capture_h = h;
-        let x0 = (GetSystemMetrics(0) - w as i32) / 2;
-        let y0 = self.px(self.top_y_now());
+        let x0 = self.screen.left + (self.screen_w() - w as i32) / 2;
+        let y0 = self.screen.top + self.px(self.top_y_now());
         let tint = self
             .renderer
             .as_ref()
@@ -855,8 +855,8 @@ impl State {
         SetWindowPos(
             hwnd,
             after,
-            (GetSystemMetrics(0) - w) / 2,
-            self.px(self.top_y_now()),
+            self.screen.left + (self.screen_w() - w) / 2,
+            self.screen.top + self.px(self.top_y_now()),
             w,
             h,
             flags,

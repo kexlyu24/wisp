@@ -18,6 +18,16 @@ pub(crate) struct Rect {
     pub(crate) right: i32,
     pub(crate) bottom: i32,
 }
+impl Rect {
+    pub(crate) fn offset(self, dx: i32, dy: i32) -> Self {
+        Self {
+            left: self.left + dx,
+            top: self.top + dy,
+            right: self.right + dx,
+            bottom: self.bottom + dy,
+        }
+    }
+}
 #[repr(C)]
 pub(crate) struct Message {
     pub(crate) hwnd: Hwnd,

@@ -4,7 +4,7 @@ The big picture of Wisp: what it is, how it's put together, and why some things 
 
 ## What Wisp is
 
-An original, animated "dynamic notch" for Windows 10 and 11, inspired by Apple's Dynamic Island. It sits at the top centre of the primary display.
+An original, animated "dynamic notch" for Windows 10 and 11, inspired by Apple's Dynamic Island. It sits at the top centre of the main display, or of another monitor chosen in Settings.
 
 - **Closed**, it is a small black pill with the clock. It widens for what's playing: artwork, a waveform and an optional line of lyrics. It also shows a Pomodoro countdown, and briefly springs open into a pill for each new Windows notification.
 - **Open** (on hover), it is a panel with pages:

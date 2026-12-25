@@ -27,6 +27,7 @@ Now Playing, synced lyrics, notifications, calendar, to-dos, Pomodoro, Quick Acc
 - **Quick Access:** search and launch apps or custom shortcuts with drag-to-reorder.
 - **Appearance & Liquid Glass:** Frost, Aura, Slate, OLED, custom image, or optical Liquid Glass with live desktop refraction.
 - **Minimal & game-aware fullscreen:** supports manual Minimal mode (toggleable anytime via a customizable global hotkey, default `Ctrl+Alt+M`) and Auto minimal mode over browser tabs, hides during exclusive fullscreen games, and turns click-through in borderless fullscreen without stealing focus.
+- **Any monitor:** choose which connected display shows the notch.
 - **Standalone Settings & updates:** dark-mode Settings popup window and in-app updates from official GitHub Releases.
 
 <table>

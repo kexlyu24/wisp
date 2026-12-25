@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Wisp: an original animated "dynamic notch" for Windows 10/11 (primary display only), written in Rust against raw Win32/GDI/GDI+/OLE plus the `windows` crate for media-session APIs. `.agents/skills/` holds local design-related agent skills (not app code, git-ignored). `CHANGELOG.md` records development checkpoints, and `docs/WISP-PRD.md` (identical to `Wisp-Product-PRD-EN.md`) is the product requirements document. `.gitignore` also keeps `target/`, tester builds in `dist/` (only `dist/README-TESTER.txt` is tracked) out of the repo.
+Wisp: an original animated "dynamic notch" for Windows 10/11 (on one monitor: the main display or the one chosen in Settings), written in Rust against raw Win32/GDI/GDI+/OLE plus the `windows` crate for media-session APIs. `.agents/skills/` holds local design-related agent skills (not app code, git-ignored). `CHANGELOG.md` records development checkpoints, and `docs/WISP-PRD.md` (identical to `Wisp-Product-PRD-EN.md`) is the product requirements document. `.gitignore` also keeps `target/`, tester builds in `dist/` (only `dist/README-TESTER.txt` is tracked) out of the repo.
 
 ## Commands
 
@@ -46,6 +46,7 @@ Branches (several developers):
   - `src/state/`: `mod.rs` (`State` struct, `State::new`, `Drop for State`, `ShelfItem`, Quick grid helpers), `layout.rs` (geometry, Island slots/bubbles, fullscreen/cover integration, header hover/hit), `music.rs` (lyrics scroll/fetch, music hit/click, volume), `pages.rs` (To-do, shared text input, Quick Access, Calendar, Pomodoro hits/clicks), `advance.rs` (`State::advance(dt)`, per-page `advance_*_anim`, `advance_quick_motion`, `update_notices`), and `settings_shelf.rs` (settings/backdrop/custom-bg dispatch, notifications, file shelf actions, `layout`).
   - `src/anim.rs`: `spring`, `spring_to`, `HoverBox`, and per-page `*Anim` structs.
   - `src/backdrop.rs`: `style_rgb`, `bg_theme_reveal`, `needs_backdrop_capture`, `translucent_bg_pixel`, `MagnifierGrabber`, `BackdropFrame`/`BackdropWorker`, `frost_into`, `frost_liquid_glass_into`, and `CustomBgWorker`.
+  - `src/monitor.rs`: connected monitors (`list`), and resolving/cycling `Settings::monitor` (0 = main display, N = `\\.\DISPLAYN`; unit tested). `State::screen` caches the chosen monitor's bounds and `State::refresh_screen` re-reads them (Settings click, `WM_DISPLAYCHANGE`/`WM_DPICHANGED`). Layout math stays relative to that monitor; add `screen.left`/`screen.top` only where coordinates go to Windows (`layout`, `paint`, `update_backdrop`, `update_cover`, `cursor_in_island_top_bridge`), and never use `GetSystemMetrics(0/1)` for placement.
   - `src/pacing.rs`: `PACE_*`, `AMBIENT_INTERVAL`, `ambient_visual_active`, `should_mark_notif_unread`, `WakeEvent`, and `refresh_interval`.
   - `src/cover.rs`: `FullscreenMode`, `detect_fullscreen_mode`/`classify_fullscreen_mode`, `layout_zorder`, `ScreenGrabber`, `is_flat_subrect`/`screen_is_flat_with`, and `CoverWorker`/`cover_step`.
   - `src/shelf_io.rs`: File Shelf persistence, shell `drag_out`/`file_data_object`, startup cleanup, app launch, and native Windows file dialogs.

@@ -225,6 +225,8 @@ pub struct Settings {
     pub bg_pos: u32,
     /// Notch silhouette mode: 0 = Classic Notch (attached to top edge), 1 = Floating Island pill.
     pub notch_style: u32,
+    /// Monitor the notch lives on: 0 = main display, N = Windows' `\\.\DISPLAYN`.
+    pub monitor: u32,
     /// Global hotkey to toggle manual `minimal_mode` (`None` when explicitly cleared).
     pub minimal_hotkey: Option<Hotkey>,
 }
@@ -245,6 +247,7 @@ impl Default for Settings {
             bg_blur: 16,
             bg_pos: 0,
             notch_style: 0,
+            monitor: 0,
             minimal_hotkey: Some(DEFAULT_MINIMAL_HOTKEY),
         }
     }
@@ -347,6 +350,12 @@ impl Settings {
                 }
                 continue;
             }
+            if key.trim() == "monitor" {
+                if let Ok(v) = value.trim().parse::<u32>() {
+                    settings.monitor = v;
+                }
+                continue;
+            }
             if key.trim() == "minimal_hotkey" {
                 if let Some(parsed) = Hotkey::parse(value) {
                     settings.minimal_hotkey = parsed;
@@ -375,7 +384,7 @@ impl Settings {
             .map(|(k, v)| format!("{k}={}\n", v as u8))
             .collect::<String>()
             + &format!(
-                "focus_minutes={}\nshort_minutes={}\nlong_minutes={}\nbg_style={}\nbg_opacity={}\nbg_blur={}\nbg_pos={}\nnotch_style={}\nminimal_hotkey={}\n",
+                "focus_minutes={}\nshort_minutes={}\nlong_minutes={}\nbg_style={}\nbg_opacity={}\nbg_blur={}\nbg_pos={}\nnotch_style={}\nmonitor={}\nminimal_hotkey={}\n",
                 self.pomo_minutes[0],
                 self.pomo_minutes[1],
                 self.pomo_minutes[2],
@@ -384,6 +393,7 @@ impl Settings {
                 self.bg_blur,
                 self.bg_pos,
                 self.notch_style,
+                self.monitor,
                 hotkey_str
             )
     }
@@ -561,6 +571,7 @@ mod tests {
             bg_blur: 20,
             bg_pos: 1,
             notch_style: 1,
+            monitor: 2,
             minimal_hotkey: Some(Hotkey {
                 mods: MOD_ALT | MOD_SHIFT,
                 vk: b'K' as u32,

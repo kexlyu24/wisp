@@ -207,6 +207,9 @@ pub(crate) struct State {
     pub(crate) play_velocity: f64,
     pub(crate) reduced_motion: bool,
     pub(crate) scale: f64,
+    pub(crate) monitors: Vec<monitor::Monitor>,
+    /// Bounds of the monitor the notch lives on. Layout works relative to its top-left corner.
+    pub(crate) screen: Rect,
     pub(crate) fonts: [Handle; 8],
     pub(crate) ticks: u32,
     pub(crate) smoke: bool,
@@ -531,6 +534,8 @@ impl State {
         } else {
             settings::Settings::load()
         };
+        let monitors = monitor::list();
+        let screen = screen_rect(&monitors, loaded_settings.monitor);
         let bg_custom_exists =
             !smoke && tasks::data_path("background.png").is_some_and(|bg_path| bg_path.exists());
         let (notify_rx, notify_history_rx, notify_stop) = if smoke || !loaded_settings.notifications
@@ -632,6 +637,8 @@ impl State {
             play_velocity: 0.,
             reduced_motion: reduced_motion(),
             scale,
+            monitors,
+            screen,
             fonts,
             ticks: 0,
             smoke,
@@ -922,6 +929,19 @@ impl Drop for State {
             DeleteDC(self.dc);
         }
     }
+}
+pub(crate) fn screen_rect(monitors: &[monitor::Monitor], choice: u32) -> Rect {
+    monitor::resolve(monitors, choice).map_or_else(
+        || unsafe {
+            Rect {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(0),
+                bottom: GetSystemMetrics(1),
+            }
+        },
+        |m| m.rect,
+    )
 }
 pub(crate) unsafe fn reduced_motion() -> bool {
     let mut enabled = 1i32;

@@ -460,6 +460,13 @@ pub(crate) fn create_test_state() -> State {
         play_velocity: 0.,
         reduced_motion: false,
         scale: 1.0,
+        monitors: Vec::new(),
+        screen: Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        },
         fonts: [null_mut(); 8],
         ticks: 0,
         smoke: false,
@@ -4172,4 +4179,53 @@ fn second_instance_activate_respects_fullscreen_and_existing_expansion() {
     s.alert_until = Some(longer);
     assert!(unsafe { s.handle_second_instance_activate(null_mut(), now) });
     assert_eq!(s.alert_until, Some(longer));
+}
+
+/// `layout` (SetWindowPos) and `paint` (UpdateLayeredWindow) must agree on a monitor that sits left
+/// of and above the main display, for both notch shapes.
+#[test]
+fn notch_is_centered_on_the_chosen_monitor() {
+    unsafe {
+        let class = wide("STATIC");
+        let hwnd = CreateWindowExW(
+            0x0800_0000 | 0x80000 | 0x80,
+            class.as_ptr(),
+            class.as_ptr(),
+            0x8000_0000,
+            0,
+            0,
+            10,
+            10,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let mut s = State::new(hwnd, true, null_mut());
+        s.screen = Rect {
+            left: -2560,
+            top: -300,
+            right: 0,
+            bottom: 1140,
+        };
+        for (style, gap) in [(0, 0.), (1, island::ISLAND_TOP_GAP)] {
+            s.settings.notch_style = style;
+            s.island_t = style as f64;
+            let w = s.px(CLOCK_W);
+            for painted in [false, true] {
+                if painted {
+                    paint(hwnd, &s);
+                } else {
+                    s.layout(hwnd);
+                }
+                let mut r = Rect::default();
+                GetWindowRect(hwnd, &mut r);
+                assert_eq!(r.left, -2560 + (2560 - w) / 2);
+                assert_eq!(r.right - r.left, w);
+                assert_eq!(r.top, -300 + s.px(gap));
+            }
+        }
+        DestroyWindow(hwnd);
+    }
 }
