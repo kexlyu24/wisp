@@ -114,7 +114,7 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
         || (s.pomo_center_t > 0. && s.pomo_center_t < 1.)
         || (s.bubble_l_t > 0. && s.bubble_l_t < 1.)
         || (s.bubble_r_t > 0. && s.bubble_r_t < 1.);
-    let screen_w = GetSystemMetrics(0);
+    let screen_w = s.screen_w();
     let max_h = (DIB_H * s.scale).ceil() as i32;
     let w_i32 = symmetric_window_width(
         geom.total_w,
@@ -686,8 +686,8 @@ pub(crate) unsafe fn paint(hwnd: Hwnd, s: &State) {
         }
     }
     let position = Point {
-        x: win_x,
-        y: top_y_px,
+        x: s.screen.left + win_x,
+        y: s.screen.top + top_y_px,
     };
     let size = Size { x: w_i32, y: h_i32 };
     UpdateLayeredWindow(

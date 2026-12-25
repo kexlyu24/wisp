@@ -9,6 +9,7 @@ mod island;
 mod liquid_glass;
 mod lyrics;
 mod media;
+mod monitor;
 mod notify;
 mod pacing;
 mod pages;

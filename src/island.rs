@@ -102,7 +102,7 @@ pub(crate) fn cursor_in_top_bridge(
     py >= 0 && py <= top_y_px + pad_px && px >= win_left && px < win_right
 }
 
-/// Vertical screen offset (logical pt) from the top edge of the primary monitor.
+/// Vertical screen offset (logical pt) from the top edge of the notch's monitor.
 /// Driven by the underdamped `island_t` spring so switching Notch ↔ Island glides with a subtle
 /// overshoot bounce while never clipping above `y = 0`.
 pub(crate) fn top_y(island_t: f64, mini_t: f64, progress: f64, notice_t: f64) -> f64 {

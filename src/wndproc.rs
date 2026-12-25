@@ -2200,9 +2200,7 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: Hwnd, msg: u32, w: usize, l
                 return 0;
             }
             0x7e | 0x2e0 => {
-                s.fullscreen_checked = None;
-                s.update_fullscreen(hwnd, std::time::Instant::now());
-                s.layout(hwnd);
+                s.refresh_screen(hwnd);
                 return 0;
             }
             2 => {

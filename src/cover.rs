@@ -2,15 +2,15 @@
 
 use crate::*;
 
-/// Fullscreen state of the active foreground window on the primary display.
+/// Fullscreen state of the active foreground window on the notch's monitor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FullscreenMode {
     /// Normal desktop or maximized window: notch is visible and interactive.
     None,
-    /// Borderless / windowed-fullscreen game or fullscreen browser video on primary display:
+    /// Borderless / windowed-fullscreen game or fullscreen browser video on the notch's monitor:
     /// notch stays visible as a passive click-through HUD (`WS_EX_TRANSPARENT`).
     Borderless,
-    /// Exclusive Direct3D fullscreen (or DXGI topmost fullscreen) on primary display:
+    /// Exclusive Direct3D fullscreen (or DXGI topmost fullscreen) on the notch's monitor:
     /// notch hides completely (`SW_HIDE`) with zero paint, layout, or screen capture work.
     Exclusive,
 }
@@ -19,6 +19,7 @@ pub(crate) struct ForegroundInfo {
     pub(crate) is_own: bool,
     pub(crate) is_desktop_or_shell: bool,
     pub(crate) visible_and_unminimized: bool,
+    /// Relative to the top-left corner of the notch's monitor, which is `screen_w` × `screen_h`.
     pub(crate) rect: Rect,
     pub(crate) screen_w: i32,
     pub(crate) screen_h: i32,
@@ -79,16 +80,16 @@ pub(crate) fn classify_fullscreen_mode(info: &ForegroundInfo) -> FullscreenMode 
     }
     let cx = r.left + (r.right - r.left) / 2;
     let cy = r.top + (r.bottom - r.top) / 2;
-    let on_primary = (0..info.screen_w).contains(&cx) && (0..info.screen_h).contains(&cy);
-    if !on_primary {
+    let on_screen = (0..info.screen_w).contains(&cx) && (0..info.screen_h).contains(&cy);
+    if !on_screen {
         return FullscreenMode::None;
     }
     if info.quns == QUNS_RUNNING_D3D_FULL_SCREEN {
         return FullscreenMode::Exclusive;
     }
-    let covers_primary =
+    let covers_screen =
         r.left <= 0 && r.top <= 0 && r.right >= info.screen_w && r.bottom >= info.screen_h;
-    if !covers_primary {
+    if !covers_screen {
         return FullscreenMode::None;
     }
     let has_caption = (info.style & WS_CAPTION) == WS_CAPTION;
@@ -141,7 +142,11 @@ pub(crate) unsafe fn cloaked(hwnd: Hwnd) -> bool {
     let mut value = 0u32;
     dwm_get_window_attribute(hwnd, 14, (&mut value as *mut u32).cast(), 4) && value != 0
 }
-pub(crate) unsafe fn detect_fullscreen_mode(own: Hwnd, settings_hwnd: Hwnd) -> FullscreenMode {
+pub(crate) unsafe fn detect_fullscreen_mode(
+    own: Hwnd,
+    settings_hwnd: Hwnd,
+    screen: Rect,
+) -> FullscreenMode {
     let mut quns = 0u32;
     if SHQueryUserNotificationState(&mut quns) != 0 {
         quns = 0;
@@ -164,9 +169,9 @@ pub(crate) unsafe fn detect_fullscreen_mode(own: Hwnd, settings_hwnd: Hwnd) -> F
         is_own,
         is_desktop_or_shell: is_desktop_or_shell_class(&class),
         visible_and_unminimized,
-        rect: visible_window_rect(fg),
-        screen_w: GetSystemMetrics(0),
-        screen_h: GetSystemMetrics(1),
+        rect: visible_window_rect(fg).offset(-screen.left, -screen.top),
+        screen_w: screen.right - screen.left,
+        screen_h: screen.bottom - screen.top,
         style: GetWindowLongPtrW(fg, -16) as u32,
         ex_style: GetWindowLongPtrW(fg, -20) as u32,
     };

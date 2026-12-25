@@ -145,6 +145,31 @@ impl State {
     pub(crate) fn px(&self, n: f64) -> i32 {
         (n * self.scale).round() as i32
     }
+    pub(crate) fn screen_w(&self) -> i32 {
+        self.screen.right - self.screen.left
+    }
+    /// Re-reads the connected monitors and puts the notch on the chosen one: after picking a display
+    /// in Settings, and when Windows reports that the displays changed.
+    pub(crate) unsafe fn refresh_screen(&mut self, hwnd: Hwnd) {
+        self.monitors = monitor::list();
+        self.screen = screen_rect(&self.monitors, self.settings.monitor);
+        // Drop results still in flight for the old position.
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.cover_in_flight = false;
+        self.cover_checked = None;
+        self.backdrop_params_dirty = true;
+        self.backdrop_at = None;
+        self.fullscreen_checked = None;
+        if !hwnd.is_null() {
+            self.update_fullscreen(hwnd, std::time::Instant::now());
+            self.layout(hwnd);
+            if self.fullscreen_mode != FullscreenMode::Exclusive {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        self.settings_win.request_paint();
+        self.wake_motion();
+    }
     pub(crate) fn is_island(&self) -> bool {
         self.settings.notch_style == 1
     }
@@ -156,9 +181,10 @@ impl State {
     }
     pub(crate) unsafe fn cursor_in_island_top_bridge(&self, pt: Point) -> bool {
         let w = self.px(self.panel_w_now().max(MINI_W));
-        let left = (GetSystemMetrics(0) - w) / 2;
+        let left = self.screen.left + (self.screen_w() - w) / 2;
         let top_y_px = self.px(self.top_y_now().max(island::ISLAND_TOP_GAP));
-        island::cursor_in_top_bridge(pt.x, pt.y, left, left + w, top_y_px, self.px(4.))
+        let py = pt.y - self.screen.top;
+        island::cursor_in_top_bridge(pt.x, py, left, left + w, top_y_px, self.px(4.))
     }
     pub(crate) fn reveal(&self) -> f64 {
         let t = ((self.progress - 0.12) / 0.88).clamp(0., 1.);
@@ -392,7 +418,7 @@ impl State {
         restore_topmost(hwnd, self.settings_win.hwnd());
         self.topmost_blocked_by = topmost_blocker(hwnd, self.settings_win.hwnd());
     }
-    /// Polls primary-monitor fullscreen state every 250 ms so Exclusive fullscreen games hide Wisp
+    /// Polls the notch monitor's fullscreen state every 250 ms so Exclusive fullscreen games hide Wisp
     /// completely and Windowed/Borderless fullscreen games keep Wisp visible as a click-through HUD.
     pub(crate) unsafe fn update_fullscreen(&mut self, hwnd: Hwnd, now: std::time::Instant) {
         if self.smoke || self.modal_dialog_open || self.menu_active {
@@ -405,7 +431,7 @@ impl State {
             return;
         }
         self.fullscreen_checked = Some(now);
-        let next = detect_fullscreen_mode(hwnd, self.settings_win.hwnd());
+        let next = detect_fullscreen_mode(hwnd, self.settings_win.hwnd(), self.screen);
         self.apply_fullscreen_mode(hwnd, next);
         if self.fullscreen_mode == FullscreenMode::None {
             self.maintain_topmost(hwnd);
@@ -522,7 +548,7 @@ impl State {
         } else {
             self.col_base_w()
         };
-        let screen = GetSystemMetrics(0);
+        let screen = self.screen_w();
         let top_off = if self.is_island() {
             self.px(island::ISLAND_TOP_GAP)
         } else {
@@ -580,11 +606,14 @@ impl State {
                 bottom,
             });
         }
+        // Everything above is relative to the notch's monitor; the worker needs screen coordinates.
+        let (dx, dy) = (self.screen.left, self.screen.top);
+        areas.iter_mut().for_each(|a| *a = a.offset(dx, dy));
         self.cover_gen = self.cover_gen.wrapping_add(1);
         let job = CoverJob {
             own: hwnd as usize,
             settings_hwnd: self.settings_win.hwnd() as usize,
-            footprint,
+            footprint: footprint.offset(dx, dy),
             areas,
             generation: self.cover_gen,
         };
