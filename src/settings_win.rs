@@ -1052,6 +1052,13 @@ impl SettingsWindow {
                         PostMessageW(main_hwnd, WM_SETTINGS_IMPORT_BG, 0, 0);
                     }
                 } else {
+                    // At 100% (the default) the tint hides everything behind the glass.
+                    if style == crate::settings::BG_STYLE_LIQUID_GLASS
+                        && state.settings.bg_style != style
+                        && state.settings.bg_opacity >= 100
+                    {
+                        state.settings.bg_opacity = 80;
+                    }
                     state.settings.bg_style = style;
                     state.settings.bg_blur =
                         crate::settings::effective_bg_blur(style, state.settings.bg_blur);
@@ -3497,6 +3504,18 @@ mod tests {
 
             SettingsWindow::handle_click(&mut s, HIT_BG_OPACITY_BASE + 1);
             assert_eq!(s.settings.bg_opacity, 80);
+
+            // Picking Liquid Glass makes it see-through, but keeps a level the user chose.
+            let glass = HIT_BG_STYLE_BASE + crate::settings::BG_STYLE_LIQUID_GLASS as i32;
+            for (before, after) in [(100, 80), (90, 90)] {
+                SettingsWindow::handle_click(&mut s, HIT_BG_STYLE_BASE);
+                s.settings.bg_opacity = before;
+                SettingsWindow::handle_click(&mut s, glass);
+                assert_eq!(s.settings.bg_opacity, after);
+            }
+            SettingsWindow::handle_click(&mut s, HIT_BG_OPACITY_BASE + 3);
+            SettingsWindow::handle_click(&mut s, glass);
+            assert_eq!(s.settings.bg_opacity, 100);
 
             SettingsWindow::handle_click(&mut s, HIT_CLOSE);
             assert!(!s.settings_win.is_open());

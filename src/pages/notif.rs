@@ -2,7 +2,8 @@
 
 use crate::*;
 
-/// Helper to draw a notification card's background rect (non-Liquid-Glass themes).
+/// Draws a notification card's background.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_notif_card_bg(
     s: &State,
     card_x: f64,
@@ -11,123 +12,44 @@ pub(crate) unsafe fn draw_notif_card_bg(
     card_h: f64,
     card_opacity: f64,
     extra_dx: f64,
+    hover_t: f64,
     press_t: f64,
 ) {
     if card_opacity <= 0.001 {
         return;
     }
     let press = press_t.clamp(0., 1.);
-    let card_bg = blend_color(rgb(26, 26, 28), rgb(46, 46, 52), press);
-    glass_surface_opt(
-        s,
-        card_x,
-        card_y,
-        card_w,
-        card_h,
-        10.,
-        card_bg,
-        0.075 + 0.08 * press,
-        card_opacity,
-        extra_dx,
-    );
-}
-/// Helper to draw a Liquid Glass notification pill card directly onto `s.pixels` with subtle
-/// convex bevel refraction, luminous crystal fill, and opposing directional specular catch-lights.
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_notif_glass_card(
-    s: &State,
-    buf_w: usize,
-    buf_h: usize,
-    card_x: f64,
-    card_y: f64,
-    card_w: f64,
-    card_h: f64,
-    card_opacity: f64,
-    extra_dx: f64,
-    hover_t: f64,
-    press_t: f64,
-    backdrop: Option<liquid_glass::GlassBackdrop<'_>>,
-) {
-    if card_opacity <= 0.001 {
-        return;
+    if is_glass(s) {
+        let (ox, oy) = s.offset();
+        let r = s.renderer.as_ref().unwrap();
+        // Cards scrolling out must not run under the header.
+        r.set_clip(ox, HEADER_H - 2. + oy, DIB_W, DIB_H);
+        r.control(
+            glass_light(s),
+            card_x + ox + extra_dx,
+            card_y + oy,
+            card_w,
+            card_h,
+            NOTIF_GLASS_RADIUS,
+            WHITE,
+            (0.10 + 0.05 * hover_t.clamp(0., 1.) + 0.06 * press) * card_opacity,
+            0.42 * card_opacity,
+        );
+        r.reset_clip();
+    } else {
+        let card_bg = blend_color(rgb(26, 26, 28), rgb(46, 46, 52), press);
+        round_opt(
+            s,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            10.,
+            card_bg,
+            card_opacity,
+            extra_dx,
+        );
     }
-    let w = buf_w.min(s.stride);
-    let h = buf_h.min((DIB_H * s.scale).ceil() as usize);
-    if w == 0 || h == 0 {
-        return;
-    }
-    let (ox, oy) = s.offset();
-    let pixels = std::slice::from_raw_parts_mut(s.pixels, h * s.stride);
-    let clip_top = ((HEADER_H - 2.) + oy).max(0.) * s.scale;
-    liquid_glass::apply_glass_card(
-        pixels,
-        s.stride,
-        w,
-        h,
-        (card_x + ox + extra_dx) * s.scale,
-        (card_y + oy) * s.scale,
-        card_w * s.scale,
-        card_h * s.scale,
-        NOTIF_GLASS_RADIUS * s.scale,
-        clip_top,
-        h as f64,
-        s.scale,
-        card_opacity,
-        hover_t,
-        press_t,
-        backdrop,
-    );
-}
-/// Translucent frosted circular close button used on hover in Liquid Glass notification cards.
-unsafe fn draw_glass_close_button(
-    s: &State,
-    cx: f64,
-    cy: f64,
-    hover_t: f64,
-    opacity: f64,
-    extra_dx: f64,
-) {
-    if opacity <= 0.001 {
-        return;
-    }
-    let h = hover_t.clamp(0., 1.);
-    glass_pill_opt(
-        s,
-        cx - 8.,
-        cy - 8.,
-        16.,
-        16.,
-        rgb(66, 66, 70),
-        0.16 + 0.16 * h,
-        0.24 + 0.14 * h,
-        opacity,
-        extra_dx,
-    );
-    let x_color = WHITE;
-    polygon_alpha_opt(
-        s,
-        [
-            (cx - 3.2, cy - 2.2),
-            (cx + 2.2, cy + 3.2),
-            (cx + 3.2, cy + 2.2),
-            (cx - 2.2, cy - 3.2),
-        ],
-        x_color,
-        opacity,
-        extra_dx,
-    );
-    polygon_alpha_opt(
-        s,
-        [
-            (cx + 2.2, cy - 3.2),
-            (cx - 3.2, cy + 2.2),
-            (cx - 2.2, cy + 3.2),
-            (cx + 3.2, cy - 2.2),
-        ],
-        x_color,
-        opacity,
-        extra_dx,
-    );
 }
 /// Helper to draw a notification card's foreground content (icon, close button, time, app, title, body).
 #[allow(clippy::too_many_arguments)]
@@ -147,7 +69,7 @@ pub(crate) unsafe fn draw_notif_card_content(
     if card_opacity <= 0.001 {
         return;
     }
-    let is_glass = s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS;
+    let is_glass = is_glass(s);
     let reveal = close_reveal.clamp(0., 1.);
 
     // Icon
@@ -219,25 +141,14 @@ pub(crate) unsafe fn draw_notif_card_content(
     let close_cx = card_x + card_w - 18.;
     let close_cy = card_y + 16.;
     if reveal > 0.01 {
-        if is_glass {
-            draw_glass_close_button(
-                s,
-                close_cx,
-                close_cy,
-                del_hover_t,
-                card_opacity * reveal,
-                extra_dx,
-            );
-        } else {
-            draw_close_button_t(
-                s,
-                close_cx,
-                close_cy,
-                del_hover_t,
-                card_opacity * reveal,
-                extra_dx,
-            );
-        }
+        draw_close_button_t(
+            s,
+            close_cx,
+            close_cy,
+            del_hover_t,
+            card_opacity * reveal,
+            extra_dx,
+        );
     }
 
     // Relative time: sits cleanly flush-right in Liquid Glass when idle and glides left as x reveals.
@@ -336,14 +247,7 @@ pub(crate) unsafe fn draw_notif_card_content(
 }
 
 /// Notification Center page: recent notifications with app icon, relative arrival time, card dismissal, and app launch.
-pub(crate) unsafe fn notif_page(
-    dc: Handle,
-    s: &State,
-    dx: f64,
-    o: f64,
-    buf_w: usize,
-    buf_h: usize,
-) {
+pub(crate) unsafe fn notif_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let n = s.notif_history.len();
     if n == 0 && s.dismissing_notifs.is_empty() {
         text_opt(
@@ -363,118 +267,23 @@ pub(crate) unsafe fn notif_page(
         return;
     }
 
-    let is_glass = s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS;
-    let want_bg = is_glass
-        && needs_backdrop_capture(
-            s.smoke,
-            s.settings.bg_style,
-            s.settings.bg_opacity,
-            s.settings.bg_blur,
-        );
-    let with_glass_backdrop = |f: &mut dyn FnMut(Option<liquid_glass::GlassBackdrop<'_>>)| {
-        if let Some(ren) = s.renderer.as_ref() {
-            ren.flush();
-        }
-        if want_bg {
-            if let Ok(guard) = s.backdrop.lock() {
-                let glass_bg = guard
-                    .as_ref()
-                    .filter(|frame| frame.w >= buf_w && frame.h >= buf_h && frame.h > 0)
-                    .and_then(|frame| {
-                        frame
-                            .rim_raw
-                            .as_deref()
-                            .map(|raw| liquid_glass::GlassBackdrop {
-                                width: frame.w,
-                                height: frame.h,
-                                raw,
-                            })
-                    });
-                f(glass_bg);
-                return;
-            }
-        }
-        f(None);
-    };
+    let is_glass = is_glass(s);
     let card_x = 20.;
     let card_w = NOTIF_W - 40.;
     let card_h = NOTIF_CARD_H;
 
     // Render dismissing cards with smooth slide-out to right & fade
-    if !s.dismissing_notifs.is_empty() {
-        if is_glass {
-            with_glass_backdrop(&mut |glass_bg| {
-                for d in &s.dismissing_notifs {
-                    let p = d.progress.clamp(0.0, 1.0);
-                    let dismiss_o = (1.0 - p) * o;
-                    if dismiss_o > 0.001 {
-                        draw_notif_glass_card(
-                            s,
-                            buf_w,
-                            buf_h,
-                            card_x,
-                            d.y,
-                            card_w,
-                            card_h,
-                            dismiss_o,
-                            dx + p * 120.0,
-                            0.,
-                            0.,
-                            glass_bg,
-                        );
-                    }
-                }
-            });
-            for d in &s.dismissing_notifs {
-                let p = d.progress.clamp(0.0, 1.0);
-                let dismiss_o = (1.0 - p) * o;
-                if dismiss_o > 0.001 {
-                    draw_notif_card_content(
-                        dc,
-                        s,
-                        &d.notice,
-                        card_x,
-                        d.y,
-                        card_w,
-                        card_h,
-                        dismiss_o,
-                        dx + p * 120.0,
-                        0.,
-                        0.,
-                    );
-                }
-            }
-        } else {
-            for d in &s.dismissing_notifs {
-                let p = d.progress.clamp(0.0, 1.0);
-                let dismiss_dx = p * 120.0;
-                let dismiss_o = (1.0 - p) * o;
-                if dismiss_o > 0.001 {
-                    draw_notif_card_bg(
-                        s,
-                        card_x,
-                        d.y,
-                        card_w,
-                        card_h,
-                        dismiss_o,
-                        dx + dismiss_dx,
-                        0.,
-                    );
-                    draw_notif_card_content(
-                        dc,
-                        s,
-                        &d.notice,
-                        card_x,
-                        d.y,
-                        card_w,
-                        card_h,
-                        dismiss_o,
-                        dx + dismiss_dx,
-                        0.,
-                        0.,
-                    );
-                }
-            }
+    for d in &s.dismissing_notifs {
+        let p = d.progress.clamp(0.0, 1.0);
+        let dismiss_dx = dx + p * 120.0;
+        let dismiss_o = (1.0 - p) * o;
+        if dismiss_o > 0.001 {
+            draw_notif_card_bg(
+                s, card_x, d.y, card_w, card_h, dismiss_o, dismiss_dx, 0., 0.,
+            );
+            draw_notif_card_content(
+                dc, s, &d.notice, card_x, d.y, card_w, card_h, dismiss_o, dismiss_dx, 0., 0.,
+            );
         }
     }
 
@@ -529,42 +338,27 @@ pub(crate) unsafe fn notif_page(
         visible.push((i, card_y, card_opacity));
     }
 
-    // Pass 1: base card backgrounds (Liquid Glass pill optics vs standard surfaces)
-    if is_glass {
-        with_glass_backdrop(&mut |glass_bg| {
-            for &(i, card_y, card_opacity) in &visible {
-                let press_t = if s.notif_anim.press_idx == i as i32 {
-                    s.notif_anim.press_t.clamp(0., 1.)
-                } else {
-                    0.
-                };
-                let hover_t = s.notif_anim.card_reveal_t(i);
-                draw_notif_glass_card(
-                    s,
-                    buf_w,
-                    buf_h,
-                    card_x,
-                    card_y,
-                    card_w,
-                    card_h,
-                    card_opacity,
-                    dx,
-                    hover_t,
-                    press_t,
-                    glass_bg,
-                );
-            }
-        });
-    } else {
-        for &(i, card_y, card_opacity) in &visible {
-            let press_t = if s.notif_anim.press_idx == i as i32 {
-                s.notif_anim.press_t.clamp(0., 1.)
-            } else {
-                0.
-            };
-            draw_notif_card_bg(s, card_x, card_y, card_w, card_h, card_opacity, dx, press_t);
-        }
-
+    // Pass 1: card backgrounds
+    for &(i, card_y, card_opacity) in &visible {
+        let press_t = if s.notif_anim.press_idx == i as i32 {
+            s.notif_anim.press_t.clamp(0., 1.)
+        } else {
+            0.
+        };
+        let hover_t = s.notif_anim.card_reveal_t(i);
+        draw_notif_card_bg(
+            s,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            card_opacity,
+            dx,
+            hover_t,
+            press_t,
+        );
+    }
+    if !is_glass {
         // Single gliding hover highlight over card surfaces, under foreground content
         let ch = &s.notif_anim.card_hover;
         if ch.a > 0.001 && ch.w > 0. {

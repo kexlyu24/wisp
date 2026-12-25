@@ -111,7 +111,8 @@ pub(crate) unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
         let h = s.pomo_anim.seg_hover[i].clamp(0., 1.);
         if h > 0.005 {
             let x = 192. + i as f64 * sw;
-            round_alpha_opt(s, x + 2., 48., sw - 4., 24., 6., WHITE, 0.09 * h * o, dx);
+            let r = glass_radius(s, 24., 6.);
+            round_alpha_opt(s, x + 2., 48., sw - 4., 24., r, WHITE, 0.09 * h * o, dx);
         }
     }
     let seg_x = 192. + s.pomo_anim.seg_pos.clamp(0., 2.) * sw;
@@ -188,31 +189,18 @@ pub(crate) unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
             POMO_STEP_Y + (1. - step_t) * 6.,
             POMO_STEP_W / 2.,
         );
-        if s.settings.bg_style == settings::BG_STYLE_LIQUID_GLASS {
-            round_alpha_opt(
-                s,
-                sx,
-                sy,
-                POMO_STEP_W,
-                POMO_STEP_H,
-                8.,
-                WHITE,
-                0.075 * so,
-                dx,
-            );
-        } else {
-            round_alpha_opt(
-                s,
-                sx,
-                sy,
-                POMO_STEP_W,
-                POMO_STEP_H,
-                8.,
-                rgb(28, 28, 30),
-                so,
-                dx,
-            );
-        }
+        glass_surface_opt(
+            s,
+            sx,
+            sy,
+            POMO_STEP_W,
+            POMO_STEP_H,
+            8.,
+            rgb(28, 28, 30),
+            0.075,
+            so,
+            dx,
+        );
         for (i, enabled) in [can_less, can_more].into_iter().enumerate() {
             let hx = sx + i as f64 * half;
             let sh = s.pomo_anim.step_hover[i].clamp(0., 1.);
@@ -225,7 +213,7 @@ pub(crate) unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
                     sy + 2.,
                     half - 4.,
                     POMO_STEP_H - 4.,
-                    6.,
+                    glass_radius(s, POMO_STEP_H - 4., 6.),
                     WHITE,
                     ha,
                     dx,
@@ -292,6 +280,12 @@ pub(crate) unsafe fn pomo_page(dc: Handle, s: &State, dx: f64, o: f64) {
     } else {
         "Start"
     };
-    pill_opt(s, 312., 136., 104., 36., bg, o, dx);
+    // On glass the button itself carries the colour and its label is white.
+    let (bg, fg) = if is_glass(s) {
+        (blend_color(fg, rgb(0, 0, 0), 0.32 - 0.12 * start_h), WHITE)
+    } else {
+        (bg, fg)
+    };
+    accent_pill_opt(s, 312., 136., 104., 36., bg, o, dx);
     text_opt(dc, s, 1, label, fg, 312., 136., 104., 36., true, o, dx);
 }

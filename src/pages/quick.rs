@@ -634,7 +634,7 @@ pub(crate) unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             sy + 0.75,
             sw - 1.5,
             sh - 1.5,
-            9.25,
+            glass_radius(s, sh, 10.) - 0.75,
             1.5,
             BLUE,
             o * qft,
@@ -706,7 +706,7 @@ pub(crate) unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
     let add_blue = blend_color(rgb(10, 132, 255), rgb(24, 108, 224), add_h);
     let add_grey = blend_color(rgb(40, 40, 43), rgb(56, 56, 62), add_h);
     let add_bg = blend_color(add_blue, add_grey, add_t);
-    pill_opt(s, bx, by, bw, bh, add_bg, o, dx);
+    accent_pill_opt(s, bx, by, bw, bh, add_bg, o, dx);
     let add_label = if add_t >= 0.5 { "Cancel" } else { "+ Add" };
     let label_o = o * ((add_t - 0.5).abs() * 2.).clamp(0., 1.);
     if label_o > 0.005 {
@@ -805,7 +805,7 @@ pub(crate) unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                             ty,
                             QUICK_CARD_W,
                             QUICK_CARD_H,
-                            10.,
+                            glass_radius(s, QUICK_CARD_H, 10.),
                             rgb(22, 22, 24),
                             go * s.quick_drag_lift,
                             dx,
@@ -860,7 +860,8 @@ pub(crate) unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                     let ch_edge = quick_card_edge_fade(ch.y, bottom_row_y, bottom_clip_y, false);
                     let ha = 0.075 * ch.a.clamp(0., 1.) * ch_edge * go;
                     if ha > 0.001 {
-                        round_alpha_opt(s, ch.x, ch.y + grid_dy, ch.w, ch.h, 10., WHITE, ha, dx);
+                        let r = glass_radius(s, ch.h, 10.);
+                        round_alpha_opt(s, ch.x, ch.y + grid_dy, ch.w, ch.h, r, WHITE, ha, dx);
                     }
                 }
             }
@@ -894,7 +895,7 @@ pub(crate) unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                             draw_y + 3. * s.quick_drag_lift,
                             QUICK_CARD_W,
                             QUICK_CARD_H,
-                            10.,
+                            glass_radius(s, QUICK_CARD_H, 10.),
                             rgb(0, 0, 0),
                             card_o * 0.42 * s.quick_drag_lift,
                             dx,
@@ -902,13 +903,13 @@ pub(crate) unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
                     }
                     if lifted {
                         let bg = blend_color(rgb(44, 44, 50), BLUE, 0.28 * s.quick_drag_lift);
-                        round_opt(
+                        solid_opt(
                             s,
                             cx,
                             draw_y,
                             QUICK_CARD_W,
                             QUICK_CARD_H,
-                            10.,
+                            glass_radius(s, QUICK_CARD_H, 10.),
                             bg,
                             card_o,
                             dx,
@@ -1067,7 +1068,7 @@ pub(crate) unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
             ring_y + 0.75,
             QUICK_W - 73.5,
             26.5,
-            7.25,
+            glass_radius(s, 28., 8.) - 0.75,
             1.5,
             BLUE,
             fo,
@@ -1165,7 +1166,7 @@ pub(crate) unsafe fn quick_page(dc: Handle, s: &State, dx: f64, o: f64) {
         } else {
             blend_color(rgb(10, 132, 255), rgb(24, 108, 224), save_h)
         };
-        pill_opt(s, QUICK_W - 104., 198. + form_dy, 68., 26., save_bg, fo, dx);
+        accent_pill_opt(s, QUICK_W - 104., 198. + form_dy, 68., 26., save_bg, fo, dx);
         text_opt(
             dc,
             s,

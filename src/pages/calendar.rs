@@ -162,7 +162,7 @@ pub(crate) unsafe fn calendar_page(dc: Handle, s: &State, dx: f64, o: f64) {
             fy + 0.75,
             fw - 1.5,
             fh - 1.5,
-            9.25,
+            glass_radius(s, fh, 10.) - 0.75,
             1.5,
             BLUE,
             o * c,

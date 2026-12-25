@@ -457,13 +457,38 @@ impl State {
         let Some(worker) = &self.backdrop_worker else {
             return;
         };
+        let is_liquid_glass = style == settings::BG_STYLE_LIQUID_GLASS;
+        let blur = settings::effective_bg_blur(style, self.settings.bg_blur);
+        // Glass looks equally thick at every scaling, and always diffuses enough to read text on it.
+        let blur = if is_liquid_glass {
+            ((blur as f64 * 0.8 + 3.2) * self.scale).round() as u32
+        } else {
+            blur
+        };
         let desired_h = backdrop_capture_height(self.progress, self.scale);
+        // Only what is right behind a settled pill or panel can show through Liquid Glass. Anything
+        // that moves elsewhere waits until the window grows over it.
+        let seen = if is_liquid_glass && !resizing {
+            BackdropView::behind(
+                self.px(self.island_geometry().total_w).max(0) as usize,
+                self.px(self.panel_h_now()).max(0) as usize,
+                liquid_glass_reach(blur),
+                self.stride,
+                desired_h,
+            )
+        } else {
+            BackdropView {
+                x0: 0,
+                x1: self.stride,
+                y1: desired_h,
+            }
+        };
         let need_grow = desired_h > self.backdrop_capture_h;
         let now = std::time::Instant::now();
         let elapsed_ms = self
             .backdrop_at
             .map(|t| now.saturating_duration_since(t).as_millis() as u64);
-        let Some(capture_screen) = (if need_grow {
+        let action = if need_grow {
             Some(true)
         } else {
             backdrop_capture_action(
@@ -474,7 +499,10 @@ impl State {
                 active,
                 elapsed_ms,
             )
-        }) else {
+        };
+        // A growing window is caught up from the last capture, even while captures are paused.
+        let uncovered = self.backdrop_has_frame && !self.backdrop_seen.contains(seen);
+        let Some(capture_screen) = action.or(uncovered.then_some(false)) else {
             return;
         };
         if self.backdrop_busy.swap(true, Ordering::AcqRel) {
@@ -489,6 +517,7 @@ impl State {
         let w = self.stride;
         let h = desired_h;
         self.backdrop_capture_h = h;
+        self.backdrop_seen = seen;
         let x0 = (GetSystemMetrics(0) - w as i32) / 2;
         let y0 = self.px(self.top_y_now());
         let tint = self
@@ -496,11 +525,7 @@ impl State {
             .as_ref()
             .and_then(|r| r.tint())
             .unwrap_or(rgb(210, 210, 215));
-        let is_liquid_glass = style == settings::BG_STYLE_LIQUID_GLASS;
-        let (color, blur) = (
-            style_rgb(style, tint),
-            settings::effective_bg_blur(style, self.settings.bg_blur),
-        );
+        let color = style_rgb(style, tint);
         let opacity = self.settings.bg_opacity.clamp(50, 100);
         let alpha = opacity * 255 / 100;
         if worker
@@ -516,6 +541,7 @@ impl State {
                 alpha,
                 opacity,
                 liquid_glass: is_liquid_glass,
+                seen,
                 capture_screen,
                 force_output,
                 wake_on_ready,

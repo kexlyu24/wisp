@@ -678,6 +678,7 @@ pub(crate) fn create_test_state() -> State {
         backdrop_worker: None,
         backdrop_has_frame: false,
         backdrop_capture_h: 0,
+        backdrop_seen: Default::default(),
         backdrop_params_dirty: false,
         backdrop_at: None,
         backdrop_active_until: None,
@@ -850,6 +851,121 @@ fn test_frost_blurs_and_tints() {
     assert!(frost(&src, w, h, 16, (10, 20, 30), 255)
         .iter()
         .all(|&p| p == 0xff0a141e));
+}
+
+#[test]
+fn liquid_glass_diffuses_the_middle_and_keeps_the_rim_clearer() {
+    // A white square in the middle of black. Odd sizes must not read past the capture.
+    let (w, h) = (161, 81);
+    let src: Vec<u32> = (0..w * h)
+        .map(|i| {
+            if (60..100).contains(&(i % w)) && (20..60).contains(&(i / w)) {
+                0xffffff
+            } else {
+                0
+            }
+        })
+        .collect();
+    let (mut body, mut rim, mut scratch) = (vec![], vec![], GlassScratch::default());
+    let mut spread = |blur| {
+        liquid_glass_into(&src, w, h, blur, 80, &mut body, &mut rim, &mut scratch);
+        assert_eq!((body.len(), rim.len()), (w * h, (w / 2) * (h / 2)));
+        assert!(body.iter().chain(&rim).all(|p| p >> 24 == 255));
+        let far = rim[2 * (w / 2) + 2] & 255;
+        assert_eq!(rim[20 * (w / 2) + 27] & 255, far, "the rim is not blurred");
+        assert!(rim[20 * (w / 2) + 40] & 255 > body[40 * w + 80] & 255);
+        (body[40 * w + 54] & 255) - (body[4 * w + 4] & 255)
+    };
+    let (thin, thick) = (spread(6), spread(24));
+    assert!(thick > thin && thick > 20, "{thin} {thick}");
+
+    liquid_glass_into(&src[..6], 3, 2, 16, 80, &mut body, &mut rim, &mut scratch);
+    assert_eq!((body.len(), rim.len()), (6, 1));
+}
+
+#[test]
+fn changes_out_of_sight_never_show_through_liquid_glass() {
+    let (w, h, win_w, win_h) = (400, 200, 140, 36);
+    let process = |src: &[u32], blur| {
+        let (mut body, mut rim) = (vec![], vec![]);
+        let mut scratch = GlassScratch::default();
+        let rows = src.len() / w;
+        liquid_glass_into(src, w, rows, blur, 80, &mut body, &mut rim, &mut scratch);
+        (body, rim)
+    };
+    for blur in [4, 8, 16, 27, 54] {
+        let seen = BackdropView::behind(win_w, win_h, liquid_glass_reach(blur), w, h);
+        let dark = vec![0u32; w * h];
+        let lit: Vec<u32> = (0..w * h)
+            .map(|i| {
+                if (seen.x0..seen.x1).contains(&(i % w)) && i / w < seen.y1 {
+                    0
+                } else {
+                    0xffffff
+                }
+            })
+            .collect();
+        assert!(!seen.differs(&dark, &lit, w));
+        let ((body_a, rim_a), (body_b, rim_b)) = (process(&dark, blur), process(&lit, blur));
+        // The worker processes only the top of the picture for a closed pill.
+        let top = seen.y1.next_multiple_of(4);
+        let (body_top, rim_top) = process(&lit[..w * top], blur);
+        let left = (w - win_w) / 2;
+        for y in 0..win_h {
+            let row = y * w + left..y * w + left + win_w;
+            assert_eq!(
+                body_a[row.clone()],
+                body_top[row.clone()],
+                "{blur}, row {y}"
+            );
+            assert_eq!(body_a[row.clone()], body_b[row], "blur {blur}, row {y}");
+            let row = y / 2 * (w / 2) + left / 2..y / 2 * (w / 2) + (left + win_w) / 2;
+            assert_eq!(rim_a[row.clone()], rim_top[row.clone()], "{blur}, row {y}");
+            assert_eq!(rim_a[row.clone()], rim_b[row], "blur {blur}, row {y}");
+        }
+        assert_ne!(body_a, body_b);
+    }
+
+    let seen = BackdropView::behind(win_w, win_h, 10, w, h);
+    let mut shot = vec![0u32; w * h];
+    shot[(win_h + 9) * w + seen.x1 - 1] = 1;
+    assert!(seen.differs(&vec![0; w * h], &shot, w));
+    let whole = BackdropView {
+        x0: 0,
+        x1: w,
+        y1: h,
+    };
+    assert!(whole.contains(seen) && !seen.contains(whole) && seen.contains(seen));
+    assert_eq!(BackdropView::behind(w, h, 10, w, h), whole);
+}
+
+#[test]
+fn newer_top_rows_replace_only_the_top_of_a_frame() {
+    let mut frame = BackdropFrame {
+        w: 4,
+        h: 4,
+        glass: vec![1; 16],
+        rim_raw: Some(vec![2; 4]),
+    };
+    assert!(!frame.update_top(&[1; 8], &[2; 2]));
+    assert!(frame.update_top(&[1; 8], &[3; 2]));
+    assert!(frame.update_top(&[5; 8], &[3; 2]));
+    assert_eq!(frame.glass, [[5; 8], [1; 8]].concat());
+    assert_eq!(frame.rim_raw.as_deref(), Some(&[3, 3, 2, 2][..]));
+}
+
+#[test]
+fn glass_labels_turn_white_and_keep_their_hierarchy() {
+    assert_eq!(vibrant_grey(WHITE), (WHITE, 1.));
+    let (color, secondary) = vibrant_grey(SECONDARY);
+    assert_eq!(color, WHITE);
+    let (_, tertiary) = vibrant_grey(TERTIARY);
+    let (_, fill) = vibrant_grey(rgb(28, 28, 30));
+    assert!(1. > secondary && secondary > tertiary && tertiary > fill && fill > 0.);
+    // Shadows and real colours keep their meaning.
+    for color in [rgb(0, 0, 0), BLUE, RED] {
+        assert_eq!(vibrant_grey(color), (color, 1.));
+    }
 }
 
 #[test]
