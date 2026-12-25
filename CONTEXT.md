@@ -74,7 +74,7 @@ feat/… or fix/…  ──PR──▶  dev  ──PR at release──▶  main 
 ```
 
 - **CI** (`.github/workflows/rust.yml`) runs the tests, the release build and the smoke test on Windows for every push and PR to `main` and `dev`.
-- **Releases** (`.github/workflows/release.yml`) build a draft from a version tag with the zip, bare exe, and (for stable tags) `wisp-update.json`. The owner reviews the draft, adds release notes, and publishes.
+- **Releases** (`.github/workflows/release.yml`) build a draft from a version tag with the zip, bare exe, and `wisp-update.json`. The owner reviews the draft, adds release notes, and publishes.
 - **`UNRELEASED.md`** is the owner's git-ignored notes on changes since the last release. `CHANGELOG.md` is the public history.
 
 ## Open questions

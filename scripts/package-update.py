@@ -14,9 +14,9 @@ def main():
     parser.add_argument('--version', required=True)
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
-    parts = args.version.split('.')
+    parts = args.version.removesuffix('+hf').split('.')
     if len(parts) != 3 or any(not p.isascii() or not p.isdigit() or str(int(p)) != p for p in parts):
-        parser.error('version must be a canonical stable major.minor.patch')
+        parser.error('version must be a canonical stable major.minor.patch, or major.minor.patch+hf')
     repo = Path(__file__).resolve().parents[1]
     import tomllib
     package_version = tomllib.loads((repo / 'Cargo.toml').read_text())['package']['version']

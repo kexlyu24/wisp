@@ -1,9 +1,8 @@
 name: Release
 
 # Pushing a version tag (v0.2.2, or a hotfix like v0.2.2hf) builds Wisp on Windows and attaches
-# the portable zip, the bare exe, and (for non-hotfix stable tags) the SHA-256 updater manifest
-# wisp-update.json to a *draft* GitHub Release. Review the draft on GitHub, add the notes, then
-# publish it.
+# the portable zip, the bare exe, and the SHA-256 updater manifest wisp-update.json to a *draft*
+# GitHub Release. Review the draft on GitHub, add the notes, then publish it.
 on:
   push:
     tags: [ "v*" ]
@@ -78,10 +77,9 @@ jobs:
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
         Copy-Item target/release/wisp.exe out/wisp-windows-x64.exe
-        if ($env:VERSION -notmatch 'hf$') {
-          python scripts/package-update.py --exe target/release/wisp.exe --version $env:VERSION --out out/update
-          Copy-Item out/update/wisp-update.json out/wisp-update.json
-        }
+        python scripts/package-update.py --exe target/release/wisp.exe --version $cargo --out out/update
+        if ($LASTEXITCODE -ne 0) { throw "package-update.py failed with exit code $LASTEXITCODE" }
+        Copy-Item out/update/wisp-update.json out/wisp-update.json
         Get-FileHash "out/$name-setup.exe", "out/$name.zip", out/wisp-windows-x64.exe -Algorithm SHA256 | Format-Table Hash, Path -AutoSize | Out-String -Width 200
 
     - name: Draft the GitHub Release
@@ -90,10 +88,7 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: |
         $tag = "${{ github.ref_name }}"
-        $assets = @("out/Wisp-$env:VERSION-windows-x64-setup.exe", "out/Wisp-$env:VERSION-windows-x64.zip", "out/wisp-windows-x64.exe")
-        if (Test-Path out/wisp-update.json) {
-          $assets += "out/wisp-update.json"
-        }
+        $assets = @("out/Wisp-$env:VERSION-windows-x64-setup.exe", "out/Wisp-$env:VERSION-windows-x64.zip", "out/wisp-windows-x64.exe", "out/wisp-update.json")
         $draft = gh release view $tag --json isDraft --jq .isDraft 2>$null
         if ($LASTEXITCODE -eq 0) {
           # Re-running only refreshes a draft; a published release is never overwritten.

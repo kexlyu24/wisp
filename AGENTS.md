@@ -63,7 +63,7 @@ Never move the user's mouse or keyboard to test. To check something on screen, p
 ## Releasing (owner only)
 
 1. Bump `Cargo.toml` and merge `dev` → `main`.
-2. Tag from `main` (`git tag vX.Y.Z` and `git push origin vX.Y.Z`). `.github/workflows/release.yml` then builds, tests, packages `wisp-update.json` (for stable tags) via `scripts/package-update.py`, and drafts a Release with the zip, exe, and manifest.
+2. Tag from `main` (`git tag vX.Y.Z` and `git push origin vX.Y.Z`). `.github/workflows/release.yml` then builds, tests, packages `wisp-update.json` via `scripts/package-update.py`, and drafts a Release with the zip, exe, and manifest.
 3. The owner reviews the draft on GitHub, adds the release notes, and publishes (or uses `python scripts/sign-release.py vX.Y.Z` as a manual fallback to re-attach `wisp-update.json`).
 
-Hotfix tags are `vX.Y.Zhf`, with Cargo version `X.Y.Z+hf`.
+Hotfix tags are `vX.Y.Zhf`, with Cargo version `X.Y.Z+hf`. The in-app updater orders them after `X.Y.Z` and before the next version.
